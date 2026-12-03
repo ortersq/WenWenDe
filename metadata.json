@@ -1,0 +1,6 @@
+{
+  "name": "Crypto Hedged LP & Bot Terminal",
+  "description": "Professional Web Dashboard and Strategy Simulator for Delta-Neutral Hedged LP, Uniswap V3 Narrow Range Pools, and Automated Python Bot Generator.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

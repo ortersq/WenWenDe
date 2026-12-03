@@ -1,0 +1,18 @@
+version: '3.8'
+
+services:
+  hedged-lp-terminal:
+    build: .
+    container_name: hedged-lp-terminal
+    restart: always
+    ports:
+      - "3005:3005"
+    environment:
+      - PORT=3005
+      - NODE_ENV=production
+    networks:
+      - app-net
+
+networks:
+  app-net:
+    driver: bridge
