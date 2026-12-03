@@ -1,38 +1,53 @@
 #!/bin/bash
 # ==============================================================================
-# OpenCloudOS 9 系统 Docker 一键部署脚本 (deploy.sh)
-# 针对新加坡服务器优化，端口号: 3005，与现有原生程序完全隔离
+# OpenCloudOS 9 原生 Node.js + PM2 一键部署脚本 (deploy.sh)
+# 针对新加坡服务器优化，不使用 Docker，运行在 3005 端口，与现有项目完全隔离
 # ==============================================================================
 
 set -e
 
 echo "=================================================================="
-echo "🚀 正在开始在 OpenCloudOS 9 上通过 Docker 部署对冲量化终端..."
+echo "🚀 正在开始在 OpenCloudOS 9 上原生部署对冲量化终端..."
 echo "=================================================================="
 
-# 1. 检查并安装 Docker 与 Docker Compose (OpenCloudOS 9 使用 dnf)
-if ! command -v docker &> /dev/null; then
-    echo "[1/4] 正在安装 Docker..."
-    sudo dnf remove -y docker docker-client docker-client-latest docker-common docker-latest docker-latest-logrotate docker-logrotate docker-engine || true
-    sudo dnf install -y dnf-plugins-core
-    sudo dnf config-manager --add-repo https://download.docker.com/linux/centos/docker-ce.repo
-    sudo dnf install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
-    sudo systemctl start docker
-    sudo systemctl enable docker
+# 1. 检查并安装 Node.js v20 (LTS)
+if ! command -v node &> /dev/null || [[ "$(node -v | cut -d'.' -f1 | tr -d 'v')" -lt 18 ]]; then
+    echo "[1/5] 正在安装 Node.js v20 LTS..."
+    sudo dnf install -y curl git
+    curl -fsSL https://rpm.nodesource.com/setup_20.x | sudo bash -
+    sudo dnf install -y nodejs
 else
-    echo "[1/4] Docker 已安装，跳过。"
+    echo "[1/5] Node.js 已安装: $(node -v)"
 fi
 
-# 2. 克隆或进入项目目录
+# 2. 安装 PM2 进程守护工具
+if ! command -v pm2 &> /dev/null; then
+    echo "[2/5] 正在全局安装 PM2 进程守护工具..."
+    sudo npm install -g pm2
+else
+    echo "[2/5] PM2 已安装。"
+fi
+
+# 3. 克隆或更新项目代码
 WORK_DIR="$HOME/WenWenDe"
 if [ ! -d "$WORK_DIR" ]; then
-    echo "[2/4] 正在克隆 GitHub 仓库..."
+    echo "[3/5] 正在克隆 GitHub 仓库..."
     git clone https://github.com/ortersq/WenWenDe.git "$WORK_DIR"
+else
+    echo "[3/5] 仓库已存在，正在拉取最新代码..."
+    cd "$WORK_DIR"
+    git pull origin main || true
 fi
+
 cd "$WORK_DIR"
 
-# 3. 检查或生成 .env 配置文件
-echo "[3/4] 检查环境变量配置..."
+# 4. 安装依赖并打包
+echo "[4/5] 正在安装项目依赖并构建前端..."
+npm install
+npm run build
+
+# 5. 配置环境变量并使用 PM2 在 3005 端口启动
+echo "[5/5] 正在配置环境变量并在 3005 端口启动服务..."
 if [ ! -f .env ]; then
     cat << 'EOF' > .env
 PORT=3005
@@ -41,19 +56,24 @@ EOF
     echo "✅ 已生成默认 .env 配置文件。"
 fi
 
-# 4. 通过 Docker Compose 在 3005 端口启动容器
-echo "[4/4] 正在构建并启动 Docker 容器 (端口 3005)..."
-sudo docker compose down || true
-sudo docker compose up -d --build
+# 停止旧的 PM2 进程（如果存在）
+pm2 delete hedged-lp-terminal || true
+
+# 使用 PM2 启动 server.ts (通过 tsx)
+PORT=3005 pm2 start server.ts --interpreter ./node_modules/.bin/tsx --name "hedged-lp-terminal"
+
+pm2 save
+pm2 startup || true
 
 echo "=================================================================="
-echo "🎉 部署成功！"
+echo "🎉 原生部署成功！"
 echo "=================================================================="
 echo "🌍 您现在可以通过外网访问："
 echo "   http://<您的服务器IP>:3005"
 echo "=================================================================="
-echo "💡 常用 Docker 管理命令："
-echo "   - 查看运行状态: sudo docker ps"
-echo "   - 查看实时日志: sudo docker logs -f hedged-lp-terminal"
-echo "   - 停止并重启:   sudo docker compose restart"
+echo "💡 常用 PM2 管理命令："
+echo "   - 查看运行状态: pm2 status"
+echo "   - 查看实时日志: pm2 logs hedged-lp-terminal"
+echo "   - 重启服务:     pm2 restart hedged-lp-terminal"
+echo "   - 停止服务:     pm2 stop hedged-lp-terminal"
 echo "=================================================================="
