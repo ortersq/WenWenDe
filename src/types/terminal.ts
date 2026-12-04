@@ -1,0 +1,113 @@
+export interface ServerConfigStatus {
+  dryRun: boolean;
+  pollIntervalSeconds: number;
+  rpcConfigured: boolean;
+  rpcIsEthMainnetError: boolean;
+  hasArbPrivateKey: boolean;
+  unifiedKeyMode: boolean;
+  hasHlMainAddress: boolean;
+  hlMainAddress: string | null;
+  hasHlAgentKey: boolean;
+  hasExplicitAgentKey: boolean;
+  hasTgConfig: boolean;
+  ethUsdcNftId: string;
+  usdcUsdtNftId: string;
+  initialCapitalUsd: number;
+  allocPcts: {
+    stable: number;
+    hedgedLp: number;
+    hlMargin: number;
+  };
+  rebalanceThresholdUsd: number;
+}
+
+export interface BotStatePayload {
+  timestamp?: string;
+  mode?: string;
+  status?: string;
+  wallet_address?: string;
+  guard_status?: string;
+  effective_threshold_usd?: number;
+  trades_24h?: number;
+  eth_usdc_nft_id?: number;
+  usdc_usdt_nft_id?: number;
+  target_short_eth?: number;
+  pnl?: {
+    initial_capital_usd: number;
+    total_portfolio_usd: number;
+    net_pnl_usd: number;
+    net_pnl_pct: number;
+    total_unclaimed_fees_usd: number;
+    eth_lp_fees_usd: number;
+    stable_pool_fees_usd: number;
+    hl_unrealized_pnl_usd: number;
+    arb_gas_eth: number;
+    arb_idle_usdc: number;
+  };
+  uniswap?: {
+    nft_id: number;
+    eth_amt: number;
+    usdc_amt: number;
+    lp_value_usd: number;
+    eth_price: number;
+    price_lower: number;
+    price_upper: number;
+    in_range: boolean;
+    unclaimed_fees_eth: number;
+    unclaimed_fees_usdc: number;
+  };
+  stable_pool?: {
+    nft_id?: number;
+    amount0?: number;
+    amount1?: number;
+    sym0?: string;
+    sym1?: string;
+    price?: number;
+    in_range?: boolean;
+    value_usd?: number;
+    unclaimed_fees_usd?: number;
+  };
+  hyperliquid?: {
+    account_val: number;
+    margin_ratio_pct: number;
+    eth_szi: number;
+    entry_px?: number;
+    unrealized_pnl?: number;
+    liquidation_px?: number | null;
+    mark_px: number;
+    annual_funding_pct: number;
+  };
+  delta?: {
+    delta_eth: number;
+    delta_usd: number;
+  };
+}
+
+export interface ServerStatusResponse {
+  serverTime: string;
+  envExists: boolean;
+  config: ServerConfigStatus;
+  botState: BotStatePayload | null;
+  botStateUpdatedAt: string | null;
+  logs: string[];
+}
+
+export interface LiveHlResponse {
+  configured: boolean;
+  address?: string;
+  reason?: string;
+  error?: string;
+  fetchedAt?: string;
+  accountValue?: number;
+  marginUsed?: number;
+  marginRatioPct?: number;
+  withdrawable?: number;
+  ethMarkPx?: number;
+  annualFundingPct?: number;
+  ethPosition?: {
+    szi: number;
+    entryPx: number;
+    unrealizedPnl: number;
+    liquidationPx: number | null;
+  } | null;
+}

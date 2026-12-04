@@ -1,0 +1,498 @@
+import React, { useState, useMemo } from 'react';
+import { RefreshCw, AlertTriangle, CheckCircle2, XCircle, Search, Terminal } from 'lucide-react';
+import type { LiveHlResponse, ServerStatusResponse } from '../types/terminal';
+
+interface MonitorViewProps {
+  status: ServerStatusResponse | null;
+  liveHl: LiveHlResponse | null;
+  loading: boolean;
+  error: string | null;
+  customHlAddress: string;
+  onCustomHlAddressChange: (addr: string) => void;
+  onLookupHl: (addr: string) => void;
+  onRefresh: () => void;
+}
+
+export function MonitorView({
+  status,
+  liveHl,
+  loading,
+  error,
+  customHlAddress,
+  onCustomHlAddressChange,
+  onLookupHl,
+  onRefresh,
+}: MonitorViewProps) {
+  const [addressError, setAddressError] = useState<string | null>(null);
+  const [logFilter, setLogFilter] = useState<'all' | 'alerts'>('all');
+
+  const cfg = status?.config;
+  const botState = status?.botState;
+  const pnl = botState?.pnl;
+  const uni = botState?.uniswap;
+  const stablePool = botState?.stable_pool;
+  const hlSummary = liveHl?.configured && !liveHl.error ? liveHl : null;
+
+  const hlEquity = hlSummary?.accountValue ?? botState?.hyperliquid?.account_val ?? null;
+  const hlShortEth = hlSummary?.ethPosition?.szi ?? botState?.hyperliquid?.eth_szi ?? null;
+  const hlUnrealizedPnl = hlSummary?.ethPosition?.unrealizedPnl ?? botState?.hyperliquid?.unrealized_pnl ?? pnl?.hl_unrealized_pnl_usd ?? null;
+  const lpValUsd = uni?.lp_value_usd ?? null;
+  const stableValUsd = stablePool?.value_usd ?? (stablePool?.amount0 !== undefined && stablePool?.amount1 !== undefined ? stablePool.amount0 + stablePool.amount1 : null);
+  const deltaUsd = botState?.delta?.delta_usd ?? null;
+  const deltaEth = botState?.delta?.delta_eth ?? null;
+
+  const totalPortfolioUsd =
+    pnl?.total_portfolio_usd ??
+    (hlEquity !== null || lpValUsd !== null || stableValUsd !== null
+      ? (hlEquity ?? 0) + (lpValUsd ?? 0) + (stableValUsd ?? 0)
+      : null);
+
+  const baselineCap = pnl?.initial_capital_usd || cfg?.initialCapitalUsd || null;
+  const netPnlUsd =
+    pnl?.net_pnl_usd ??
+    (totalPortfolioUsd !== null && baselineCap ? totalPortfolioUsd - baselineCap : null);
+  const netPnlPct =
+    pnl?.net_pnl_pct ??
+    (netPnlUsd !== null && baselineCap && baselineCap > 0 ? (netPnlUsd / baselineCap) * 100 : null);
+
+  const filteredLogs = useMemo(() => {
+    const raw = status?.logs || [];
+    if (logFilter === 'all') return raw;
+    return raw.filter((line) => /\[WARNING\]|\[ERROR\]|❌|⚠️|🚨|🛑/.test(line));
+  }, [status?.logs, logFilter]);
+
+  const handleAddressSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = customHlAddress.trim();
+    if (!/^0x[a-fA-F0-9]{40}$/.test(trimmed)) {
+      setAddressError('请输入正确的 42 位 0x 钱包地址（例如 0x...）');
+      return;
+    }
+    setAddressError(null);
+    onLookupHl(trimmed);
+  };
+
+  const readinessItems = cfg
+    ? [
+        {
+          label: '.env 配置文件',
+          ok: status?.envExists ?? false,
+          detail: status?.envExists ? '已创建 .env' : '未创建（需在服务器执行 cp .env.example .env）',
+        },
+        {
+          label: 'Arbitrum One RPC',
+          ok: cfg.rpcConfigured && !cfg.rpcIsEthMainnetError,
+          detail: cfg.rpcIsEthMainnetError
+            ? '错误：填成了 eth-mainnet，必须改为 Arbitrum One RPC'
+            : cfg.rpcConfigured
+              ? '已配置 Arbitrum 节点'
+              : '待配置 ARBITRUM_RPC_URL',
+        },
+        {
+          label: '统一策略私钥 (ARBITRUM_PRIVATE_KEY)',
+          ok: cfg.hasArbPrivateKey,
+          detail: cfg.hasArbPrivateKey ? '已配置（链上建仓与 HL 同钱包签名就绪）' : '待填入 ARBITRUM_PRIVATE_KEY',
+        },
+        {
+          label: 'Hyperliquid 账户与签名',
+          ok: cfg.hasHlMainAddress && cfg.hasHlAgentKey,
+          detail: cfg.unifiedKeyMode
+            ? cfg.hlMainAddress
+              ? `单私钥模式 · ${cfg.hlMainAddress}`
+              : '单私钥模式（运行 allocate.py/bot.py 后自动绑定地址）'
+            : cfg.hlMainAddress
+              ? `${cfg.hlMainAddress}${cfg.hasExplicitAgentKey ? ' · 代理密钥' : ''}`
+              : '待配置 HL_MAIN_ADDRESS',
+        },
+        {
+          label: 'Uniswap V3 LP NFT ID',
+          ok: Boolean(cfg.ethUsdcNftId && cfg.ethUsdcNftId !== '0'),
+          detail: cfg.ethUsdcNftId
+            ? `ETH池 #${cfg.ethUsdcNftId}${cfg.usdcUsdtNftId ? ` · 稳定池 #${cfg.usdcUsdtNftId}` : ''}`
+            : '运行 allocate.py 实盘后自动写入',
+        },
+      ]
+    : [];
+
+  return (
+    <div className="space-y-8">
+      {/* 顶部标题与状态概要 */}
+      <div id="overview" className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 border-b border-slate-800 pb-6">
+        <div>
+          <p className="text-xs text-slate-400">
+            {cfg ? (cfg.dryRun ? '运行模式：模拟演练 (DRY_RUN=true)' : '运行模式：实盘交易 (DRY_RUN=false)') : '等待读取服务器配置'}
+            {botState?.guard_status ? ` · 风控状态：${botState.guard_status}` : ''}
+            {botState?.trades_24h !== undefined ? ` · 24h 调仓 ${botState.trades_24h} 次` : ''}
+          </p>
+          <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-50 mt-1">
+            对冲监控与实时盈亏看板
+          </h1>
+        </div>
+        <button
+          type="button"
+          onClick={onRefresh}
+          disabled={loading}
+          className="px-4 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-sm font-semibold transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0 self-start sm:self-auto disabled:opacity-50"
+        >
+          <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
+          {loading ? '同步中...' : '同步最新数据'}
+        </button>
+      </div>
+
+      {/* 高优先级告警 */}
+      {cfg?.rpcIsEthMainnetError && (
+        <div role="alert" className="rounded-xl border border-rose-500/40 bg-rose-950/30 p-4 flex items-start gap-3">
+          <AlertTriangle className="h-5 w-5 text-rose-400 shrink-0 mt-0.5" />
+          <div className="text-sm text-rose-100 space-y-1">
+            <p className="font-semibold">检测到 .env 中的 ARBITRUM_RPC_URL 填写了 eth-mainnet（以太坊主网）</p>
+            <p className="text-xs text-rose-200/80">
+              本系统所有 Uniswap V3 池子运行在 Arbitrum One (chainId=42161)。请将 Alchemy 链接中的 eth-mainnet 改为 arb-mainnet，或使用 https://arb1.arbitrum.io/rpc。
+            </p>
+          </div>
+        </div>
+      )}
+
+      {error && (
+        <div role="alert" className="rounded-xl border border-amber-500/40 bg-amber-950/30 p-4 text-sm text-amber-100 flex items-center justify-between gap-4">
+          <span>状态接口提示：{error}</span>
+          <button
+            type="button"
+            onClick={onRefresh}
+            className="px-3 py-1.5 rounded-lg bg-amber-500 text-slate-950 text-xs font-semibold whitespace-nowrap shrink-0"
+          >
+            重试
+          </button>
+        </div>
+      )}
+
+      {/* 4 格核心总览与盈亏卡片 */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        <div className="rounded-xl border border-slate-800 bg-slate-900 p-5">
+          <div className="text-xs text-slate-400">组合总资产估值</div>
+          <div className="text-2xl font-bold text-slate-50 font-mono tabular-nums mt-2">
+            {totalPortfolioUsd !== null ? `$${totalPortfolioUsd.toFixed(2)}` : '--'}
+          </div>
+          <div className="text-xs text-slate-400 font-mono tabular-nums mt-2">
+            {baselineCap ? `初始本金 $${baselineCap.toFixed(2)}` : '待建仓后记录初始本金'}
+          </div>
+        </div>
+
+        <div className="rounded-xl border border-slate-800 bg-slate-900 p-5">
+          <div className="text-xs text-slate-400">实时净盈亏 (含待领手续费)</div>
+          <div
+            className={`text-2xl font-bold font-mono tabular-nums mt-2 ${
+              netPnlUsd === null ? 'text-slate-50' : netPnlUsd >= 0 ? 'text-emerald-400' : 'text-rose-400'
+            }`}
+          >
+            {netPnlUsd !== null ? `${netPnlUsd >= 0 ? '+' : ''}$${netPnlUsd.toFixed(2)}` : '--'}
+          </div>
+          <div className="text-xs text-slate-400 font-mono tabular-nums mt-2">
+            {netPnlPct !== null
+              ? `收益率 ${netPnlPct >= 0 ? '+' : ''}${netPnlPct.toFixed(2)}% · 未领费 $${(pnl?.total_unclaimed_fees_usd ?? 0).toFixed(2)}`
+              : '等待 bot.py 写入实时盈亏'}
+          </div>
+        </div>
+
+        <div className="rounded-xl border border-slate-800 bg-slate-900 p-5">
+          <div className="text-xs text-slate-400">Uniswap V3 持仓 (ETH/USDC + 稳健池)</div>
+          <div className="text-2xl font-bold text-slate-50 font-mono tabular-nums mt-2">
+            {lpValUsd !== null || stableValUsd !== null
+              ? `$${((lpValUsd ?? 0) + (stableValUsd ?? 0)).toFixed(2)}`
+              : '--'}
+          </div>
+          <div className="text-xs text-slate-400 font-mono tabular-nums mt-2">
+            {uni
+              ? `${uni.eth_amt.toFixed(4)} ETH + ${uni.usdc_amt.toFixed(2)} USDC · ${uni.in_range ? '区间内' : '已出圈'}`
+              : '尚未检测到活跃 LP 持仓'}
+          </div>
+        </div>
+
+        <div className="rounded-xl border border-slate-800 bg-slate-900 p-5">
+          <div className="text-xs text-slate-400">Hyperliquid 净值与 ETH 空单</div>
+          <div className="text-2xl font-bold text-slate-50 font-mono tabular-nums mt-2">
+            {hlEquity !== null ? `$${hlEquity.toFixed(2)}` : '--'}
+          </div>
+          <div className="text-xs text-slate-400 font-mono tabular-nums mt-2">
+            {hlShortEth !== null
+              ? `空单 ${hlShortEth.toFixed(4)} ETH · 浮盈 ${hlUnrealizedPnl !== null ? `${hlUnrealizedPnl >= 0 ? '+' : ''}$${hlUnrealizedPnl.toFixed(2)}` : '--'}`
+              : '等待 Hyperliquid 账户数据'}
+          </div>
+        </div>
+      </div>
+
+      {/* 盈亏与仓位逐项拆解表 */}
+      <section id="pnl" className="rounded-xl border border-slate-800 bg-slate-900 p-6 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b border-slate-800">
+          <h2 className="text-base font-semibold text-slate-100">各策略仓位与实时盈亏明细</h2>
+          <span className="text-xs text-slate-400 font-mono tabular-nums">
+            {deltaUsd !== null && deltaEth !== null
+              ? `当前对冲偏差：${deltaEth >= 0 ? '+' : ''}${deltaEth.toFixed(4)} ETH ($${deltaUsd.toFixed(2)}) · 触发阈值 $${botState?.effective_threshold_usd ?? 11}`
+              : '由 bot.py 每 30 秒自动核对'}
+          </span>
+        </div>
+
+        <div className="overflow-x-auto">
+          <table className="w-full text-sm text-left">
+            <thead>
+              <tr className="border-b border-slate-800 text-xs text-slate-400">
+                <th className="py-2.5 pr-4 font-medium">资产 / 策略模块</th>
+                <th className="py-2.5 pr-4 font-medium">实时持仓与区间状态</th>
+                <th className="py-2.5 pr-4 font-medium text-right">当前估值 (USD)</th>
+                <th className="py-2.5 font-medium text-right">浮盈 / 待领手续费</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-800/80 font-mono tabular-nums text-xs sm:text-sm">
+              <tr>
+                <td className="py-3 pr-4 font-sans text-slate-200">
+                  策略一 · USDC/USDT 稳健池 {stablePool?.nft_id ? `(#${stablePool.nft_id})` : ''}
+                </td>
+                <td className="py-3 pr-4 text-slate-300">
+                  {stablePool?.nft_id
+                    ? `${stablePool.amount0 ?? 0} ${stablePool.sym0 ?? 'USDC'} + ${stablePool.amount1 ?? 0} ${stablePool.sym1 ?? 'USDT'} · ${stablePool.in_range ? '正常' : '偏离'}`
+                    : '暂无持仓数据'}
+                </td>
+                <td className="py-3 pr-4 text-right text-slate-100">
+                  {stableValUsd !== null ? `$${stableValUsd.toFixed(2)}` : '--'}
+                </td>
+                <td className="py-3 text-right text-emerald-400">
+                  {pnl?.stable_pool_fees_usd !== undefined ? `+$${pnl.stable_pool_fees_usd.toFixed(4)} 费` : '--'}
+                </td>
+              </tr>
+
+              <tr>
+                <td className="py-3 pr-4 font-sans text-slate-200">
+                  策略二 · WETH/USDC 做市 LP {uni?.nft_id ? `(#${uni.nft_id})` : ''}
+                </td>
+                <td className="py-3 pr-4 text-slate-300">
+                  {uni
+                    ? `${uni.eth_amt.toFixed(4)} ETH + ${uni.usdc_amt.toFixed(2)} USDC · 区间 [$${uni.price_lower.toFixed(0)}, $${uni.price_upper.toFixed(0)}]`
+                    : '暂无持仓数据'}
+                </td>
+                <td className="py-3 pr-4 text-right text-slate-100">
+                  {lpValUsd !== null ? `$${lpValUsd.toFixed(2)}` : '--'}
+                </td>
+                <td className="py-3 text-right text-emerald-400">
+                  {pnl?.eth_lp_fees_usd !== undefined
+                    ? `+$${pnl.eth_lp_fees_usd.toFixed(4)} 费`
+                    : uni
+                      ? `${uni.unclaimed_fees_eth.toFixed(5)} ETH + $${uni.unclaimed_fees_usdc.toFixed(2)}`
+                      : '--'}
+                </td>
+              </tr>
+
+              <tr>
+                <td className="py-3 pr-4 font-sans text-slate-200">策略二对冲 · Hyperliquid ETH 空单</td>
+                <td className="py-3 pr-4 text-slate-300">
+                  {hlShortEth !== null
+                    ? `${hlShortEth.toFixed(4)} ETH · 保证金占用 ${(hlSummary?.marginRatioPct ?? botState?.hyperliquid?.margin_ratio_pct ?? 0).toFixed(1)}% · 资金费年化 ${(hlSummary?.annualFundingPct ?? botState?.hyperliquid?.annual_funding_pct ?? 0).toFixed(1)}%`
+                    : '暂无合约数据'}
+                </td>
+                <td className="py-3 pr-4 text-right text-slate-100">
+                  {hlEquity !== null ? `$${hlEquity.toFixed(2)}` : '--'}
+                </td>
+                <td
+                  className={`py-3 text-right ${
+                    hlUnrealizedPnl === null ? 'text-slate-400' : hlUnrealizedPnl >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                  }`}
+                >
+                  {hlUnrealizedPnl !== null ? `${hlUnrealizedPnl >= 0 ? '+' : ''}$${hlUnrealizedPnl.toFixed(2)}` : '--'}
+                </td>
+              </tr>
+
+              <tr>
+                <td className="py-3 pr-4 font-sans text-slate-200">Arbitrum 钱包闲置与 Gas</td>
+                <td className="py-3 pr-4 text-slate-300">
+                  {pnl
+                    ? `Gas 余额 ${pnl.arb_gas_eth.toFixed(5)} ETH · 闲置 ${pnl.arb_idle_usdc.toFixed(2)} USDC`
+                    : '等待 bot.py 读取链上余额'}
+                </td>
+                <td className="py-3 pr-4 text-right text-slate-100">
+                  {pnl ? `$${pnl.arb_idle_usdc.toFixed(2)}` : '--'}
+                </td>
+                <td className="py-3 text-right text-slate-400">Gas 燃料</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      {/* 环境就绪检查 + Hyperliquid 公开账户只读核验 */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-stretch">
+        <section className="rounded-xl border border-slate-800 bg-slate-900 p-6 flex flex-col justify-between">
+          <div>
+            <div className="flex items-center justify-between gap-4 pb-4 border-b border-slate-800">
+              <h2 className="text-base font-semibold text-slate-100">服务器配置与运行就绪检查</h2>
+              <span className="text-xs text-slate-400 font-mono">
+                {readinessItems.filter((i) => i.ok).length}/{readinessItems.length} 项就绪
+              </span>
+            </div>
+
+            {readinessItems.length === 0 ? (
+              <p className="text-sm text-slate-400 py-6">正在加载配置状态...</p>
+            ) : (
+              <ul className="divide-y divide-slate-800/80 mt-2">
+                {readinessItems.map((item) => (
+                  <li key={item.label} className="py-3 flex items-start justify-between gap-4">
+                    <div className="flex items-start gap-2.5 min-w-0">
+                      {item.ok ? (
+                        <CheckCircle2 className="h-4 w-4 text-emerald-400 shrink-0 mt-0.5" />
+                      ) : (
+                        <XCircle className="h-4 w-4 text-amber-400 shrink-0 mt-0.5" />
+                      )}
+                      <span className="text-sm font-medium text-slate-200">{item.label}</span>
+                    </div>
+                    <span className="text-xs text-slate-400 font-mono text-right break-all">{item.detail}</span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+
+          <div className="pt-4 mt-4 border-t border-slate-800 text-xs text-slate-400 font-mono">
+            分配比例：{cfg?.allocPcts.stable ?? 40}% 稳健池 / {cfg?.allocPcts.hedgedLp ?? 40}% ETH LP / {cfg?.allocPcts.hlMargin ?? 20}% HL 保证金
+          </div>
+        </section>
+
+        <section className="rounded-xl border border-slate-800 bg-slate-900 p-6 flex flex-col justify-between space-y-5">
+          <div>
+            <div className="pb-4 border-b border-slate-800">
+              <h2 className="text-base font-semibold text-slate-100">Hyperliquid 实时账户只读核验</h2>
+              <p className="text-xs text-slate-400 mt-1">
+                直接查询 Hyperliquid 官方接口，支持填写任意 0x 公开地址即时核对。
+              </p>
+            </div>
+
+            <form onSubmit={handleAddressSubmit} className="mt-4 space-y-2">
+              <label htmlFor="hl-lookup-address" className="block text-xs font-medium text-slate-300">
+                Hyperliquid 钱包公开地址 (0x...)
+              </label>
+              <div className="flex items-center gap-2">
+                <input
+                  id="hl-lookup-address"
+                  type="text"
+                  value={customHlAddress}
+                  onChange={(e) => onCustomHlAddressChange(e.target.value)}
+                  placeholder="输入 0x 开头的 42 位公开地址查询"
+                  className="flex-1 min-w-0 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 font-mono placeholder:text-slate-600 focus:outline-none focus:border-emerald-500"
+                />
+                <button
+                  type="submit"
+                  className="px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-100 text-sm font-medium transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                >
+                  <Search className="h-4 w-4" />
+                  查询
+                </button>
+              </div>
+              {addressError && <p className="text-xs text-rose-400">{addressError}</p>}
+            </form>
+
+            <div className="mt-5">
+              {liveHl?.error ? (
+                <p className="text-sm text-rose-300 py-4">{liveHl.error}</p>
+              ) : !liveHl?.configured ? (
+                <p className="text-sm text-slate-400 py-4">
+                  {liveHl?.reason || '未配置公开地址。运行一次 allocate.py / bot.py 或在上方输入 0x 地址即可读取实时数据。'}
+                </p>
+              ) : (
+                <dl className="grid grid-cols-2 gap-4 pt-2 text-sm">
+                  <div>
+                    <dt className="text-xs text-slate-400">当前账户地址</dt>
+                    <dd className="font-mono text-xs text-slate-200 truncate mt-1">{liveHl.address}</dd>
+                  </div>
+                  <div>
+                    <dt className="text-xs text-slate-400">ETH 标价 / 可提现</dt>
+                    <dd className="font-mono tabular-nums text-slate-100 mt-1">
+                      ${liveHl.ethMarkPx?.toFixed(2)} / ${liveHl.withdrawable?.toFixed(2)}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="text-xs text-slate-400">ETH 永续仓位 / 开仓均价</dt>
+                    <dd className="font-mono tabular-nums text-slate-100 mt-1">
+                      {liveHl.ethPosition
+                        ? `${liveHl.ethPosition.szi.toFixed(4)} ETH @ $${liveHl.ethPosition.entryPx.toFixed(2)}`
+                        : '当前无 ETH 持仓'}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="text-xs text-slate-400">未实现盈亏 / 强平价</dt>
+                    <dd className="font-mono tabular-nums text-slate-100 mt-1">
+                      {liveHl.ethPosition
+                        ? `${liveHl.ethPosition.unrealizedPnl >= 0 ? '+' : ''}$${liveHl.ethPosition.unrealizedPnl.toFixed(2)} / ${liveHl.ethPosition.liquidationPx ? `$${liveHl.ethPosition.liquidationPx.toFixed(0)}` : '安全无强平'}`
+                        : '--'}
+                    </dd>
+                  </div>
+                </dl>
+              )}
+            </div>
+          </div>
+        </section>
+      </div>
+
+      {/* 底部：真实 bot.log 运行日志 */}
+      <section id="logs" className="rounded-xl border border-slate-800 bg-slate-900 p-6 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-slate-800">
+          <div className="flex items-center gap-2">
+            <Terminal className="h-4 w-4 text-emerald-400 shrink-0" />
+            <h2 className="text-base font-semibold text-slate-100">实时运行日志 (bot.log)</h2>
+          </div>
+
+          <div className="flex items-center gap-3">
+            <div className="flex items-center gap-1 p-1 rounded-lg bg-slate-950 border border-slate-800">
+              <button
+                type="button"
+                onClick={() => setLogFilter('all')}
+                className={`px-3 py-1 rounded text-xs font-medium transition-colors ${
+                  logFilter === 'all' ? 'bg-slate-800 text-slate-100' : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                全部 ({status?.logs.length ?? 0})
+              </button>
+              <button
+                type="button"
+                onClick={() => setLogFilter('alerts')}
+                className={`px-3 py-1 rounded text-xs font-medium transition-colors ${
+                  logFilter === 'alerts' ? 'bg-slate-800 text-slate-100' : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                仅警告与报错
+              </button>
+            </div>
+            <span className="text-xs text-slate-400 font-mono hidden md:inline">
+              {status?.botStateUpdatedAt ? `更新于 ${new Date(status.botStateUpdatedAt).toLocaleString('zh-CN')}` : '尚未生成 bot_state.json'}
+            </span>
+          </div>
+        </div>
+
+        <div className="rounded-lg border border-slate-800 bg-slate-950 p-4 font-mono text-xs text-slate-300 h-80 overflow-y-auto space-y-1.5">
+          {filteredLogs.length > 0 ? (
+            filteredLogs.map((line, index) => (
+              <div
+                key={index}
+                className={`leading-relaxed break-all ${
+                  /\[ERROR\]|❌|🚨|🛑/.test(line)
+                    ? 'text-rose-300'
+                    : /\[WARNING\]|⚠️/.test(line)
+                      ? 'text-amber-300'
+                      : 'text-slate-300'
+                }`}
+              >
+                {line}
+              </div>
+            ))
+          ) : (
+            <div className="h-full flex flex-col items-center justify-center text-center text-slate-400 space-y-2 px-4">
+              <p className="text-sm font-medium text-slate-300">
+                {logFilter === 'alerts' ? '当前日志中无警告或报错记录' : '当前尚无 bot.log 日志记录'}
+              </p>
+              <p className="text-xs text-slate-500 max-w-lg">
+                {logFilter === 'alerts'
+                  ? '系统运行正常，无熔断或异常记录。'
+                  : '请在服务器 SSH 中运行 allocate.py 与 bot.py 后，此处将每 30 秒自动同步真实链上、盈亏与调仓日志。'}
+              </p>
+            </div>
+          )}
+        </div>
+      </section>
+    </div>
+  );
+}

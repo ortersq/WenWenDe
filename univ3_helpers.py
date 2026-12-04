@@ -1,0 +1,607 @@
+# -*- coding: utf-8 -*-
+"""
+Arbitrum One Uniswap V3 智能合约交互与精确数学工具模块
+"""
+
+import os
+import time
+import math
+import json
+import logging
+from typing import Dict, Any, Tuple, Optional
+from decimal import Decimal, ROUND_DOWN
+from web3 import Web3
+
+logger = logging.getLogger("Univ3Helpers")
+
+# ================= Arbitrum One 官方不可变合约地址 =================
+ARB_CHAIN_ID = 42161
+ARB_WETH = Web3.to_checksum_address("0x82aF49447D8a07e3bd95BD0d56f35241523fBab1")  # 18 decimals
+ARB_USDC = Web3.to_checksum_address("0xaf88d065e77c8cC2239327C5EDb3A432268e5831")  # 6 decimals (Native USDC)
+ARB_USDT = Web3.to_checksum_address("0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9")  # 6 decimals (Native USDT)
+
+UNISWAP_V3_FACTORY = Web3.to_checksum_address("0x1F98431c8aD98523631AE4a59f267346ea31F984")
+UNISWAP_V3_POS_MANAGER = Web3.to_checksum_address("0xC36442b4a4522E871399CD717aBDD847Ab11FE88")
+UNISWAP_V3_SWAP_ROUTER_02 = Web3.to_checksum_address("0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45")
+
+# ================= 标准合约 ABI =================
+ERC20_ABI = [
+    {"inputs": [], "name": "decimals", "outputs": [{"internalType": "uint8", "name": "", "type": "uint8"}], "stateMutability": "view", "type": "function"},
+    {"inputs": [], "name": "symbol", "outputs": [{"internalType": "string", "name": "", "type": "string"}], "stateMutability": "view", "type": "function"},
+    {"inputs": [{"internalType": "address", "name": "account", "type": "address"}], "name": "balanceOf", "outputs": [{"internalType": "uint256", "name": "", "type": "uint256"}], "stateMutability": "view", "type": "function"},
+    {"inputs": [{"internalType": "address", "name": "owner", "type": "address"}, {"internalType": "address", "name": "spender", "type": "address"}], "name": "allowance", "outputs": [{"internalType": "uint256", "name": "", "type": "uint256"}], "stateMutability": "view", "type": "function"},
+    {"inputs": [{"internalType": "address", "name": "spender", "type": "address"}, {"internalType": "uint256", "name": "amount", "type": "uint256"}], "name": "approve", "outputs": [{"internalType": "bool", "name": "", "type": "bool"}], "stateMutability": "nonpayable", "type": "function"},
+]
+
+FACTORY_ABI = [
+    {
+        "inputs": [
+            {"internalType": "address", "name": "tokenA", "type": "address"},
+            {"internalType": "address", "name": "tokenB", "type": "address"},
+            {"internalType": "uint24", "name": "fee", "type": "uint24"},
+        ],
+        "name": "getPool",
+        "outputs": [{"internalType": "address", "name": "pool", "type": "address"}],
+        "stateMutability": "view",
+        "type": "function",
+    }
+]
+
+POOL_ABI = [
+    {
+        "inputs": [],
+        "name": "slot0",
+        "outputs": [
+            {"internalType": "uint160", "name": "sqrtPriceX96", "type": "uint160"},
+            {"internalType": "int24", "name": "tick", "type": "int24"},
+            {"internalType": "uint16", "name": "observationIndex", "type": "uint16"},
+            {"internalType": "uint16", "name": "observationCardinality", "type": "uint16"},
+            {"internalType": "uint16", "name": "observationCardinalityNext", "type": "uint16"},
+            {"internalType": "uint8", "name": "feeProtocol", "type": "uint8"},
+            {"internalType": "bool", "name": "unlocked", "type": "bool"},
+        ],
+        "stateMutability": "view",
+        "type": "function",
+    },
+    {
+        "inputs": [],
+        "name": "tickSpacing",
+        "outputs": [{"internalType": "int24", "name": "", "type": "int24"}],
+        "stateMutability": "view",
+        "type": "function",
+    },
+]
+
+# SwapRouter02 (IV3SwapRouter) ExactInputSingleParams 无 deadline 字段 (7 个字段)
+SWAP_ROUTER_02_ABI = [
+    {
+        "inputs": [
+            {
+                "components": [
+                    {"internalType": "address", "name": "tokenIn", "type": "address"},
+                    {"internalType": "address", "name": "tokenOut", "type": "address"},
+                    {"internalType": "uint24", "name": "fee", "type": "uint24"},
+                    {"internalType": "address", "name": "recipient", "type": "address"},
+                    {"internalType": "uint256", "name": "amountIn", "type": "uint256"},
+                    {"internalType": "uint256", "name": "amountOutMinimum", "type": "uint256"},
+                    {"internalType": "uint160", "name": "sqrtPriceLimitX96", "type": "uint160"},
+                ],
+                "internalType": "struct IV3SwapRouter.ExactInputSingleParams",
+                "name": "params",
+                "type": "tuple",
+            }
+        ],
+        "name": "exactInputSingle",
+        "outputs": [{"internalType": "uint256", "name": "amountOut", "type": "uint256"}],
+        "stateMutability": "payable",
+        "type": "function",
+    }
+]
+
+POS_MANAGER_ABI = [
+    {
+        "inputs": [{"internalType": "uint256", "name": "tokenId", "type": "uint256"}],
+        "name": "ownerOf",
+        "outputs": [{"internalType": "address", "name": "", "type": "address"}],
+        "stateMutability": "view",
+        "type": "function",
+    },
+    {
+        "inputs": [{"internalType": "uint256", "name": "tokenId", "type": "uint256"}],
+        "name": "positions",
+        "outputs": [
+            {"internalType": "uint96", "name": "nonce", "type": "uint96"},
+            {"internalType": "address", "name": "operator", "type": "address"},
+            {"internalType": "address", "name": "token0", "type": "address"},
+            {"internalType": "address", "name": "token1", "type": "address"},
+            {"internalType": "uint24", "name": "fee", "type": "uint24"},
+            {"internalType": "int24", "name": "tickLower", "type": "int24"},
+            {"internalType": "int24", "name": "tickUpper", "type": "int24"},
+            {"internalType": "uint128", "name": "liquidity", "type": "uint128"},
+            {"internalType": "uint256", "name": "feeGrowthInside0LastX128", "type": "uint256"},
+            {"internalType": "uint256", "name": "feeGrowthInside1LastX128", "type": "uint256"},
+            {"internalType": "uint128", "name": "tokensOwed0", "type": "uint128"},
+            {"internalType": "uint128", "name": "tokensOwed1", "type": "uint128"},
+        ],
+        "stateMutability": "view",
+        "type": "function",
+    },
+    {
+        "inputs": [
+            {
+                "components": [
+                    {"internalType": "address", "name": "token0", "type": "address"},
+                    {"internalType": "address", "name": "token1", "type": "address"},
+                    {"internalType": "uint24", "name": "fee", "type": "uint24"},
+                    {"internalType": "int24", "name": "tickLower", "type": "int24"},
+                    {"internalType": "int24", "name": "tickUpper", "type": "int24"},
+                    {"internalType": "uint256", "name": "amount0Desired", "type": "uint256"},
+                    {"internalType": "uint256", "name": "amount1Desired", "type": "uint256"},
+                    {"internalType": "uint256", "name": "amount0Min", "type": "uint256"},
+                    {"internalType": "uint256", "name": "amount1Min", "type": "uint256"},
+                    {"internalType": "address", "name": "recipient", "type": "address"},
+                    {"internalType": "uint256", "name": "deadline", "type": "uint256"},
+                ],
+                "internalType": "struct INonfungiblePositionManager.MintParams",
+                "name": "params",
+                "type": "tuple",
+            }
+        ],
+        "name": "mint",
+        "outputs": [
+            {"internalType": "uint256", "name": "tokenId", "type": "uint256"},
+            {"internalType": "uint128", "name": "liquidity", "type": "uint128"},
+            {"internalType": "uint256", "name": "amount0", "type": "uint256"},
+            {"internalType": "uint256", "name": "amount1", "type": "uint256"},
+        ],
+        "stateMutability": "payable",
+        "type": "function",
+    },
+    {
+        "inputs": [
+            {
+                "components": [
+                    {"internalType": "uint256", "name": "tokenId", "type": "uint256"},
+                    {"internalType": "uint128", "name": "liquidity", "type": "uint128"},
+                    {"internalType": "uint256", "name": "amount0Min", "type": "uint256"},
+                    {"internalType": "uint256", "name": "amount1Min", "type": "uint256"},
+                    {"internalType": "uint256", "name": "deadline", "type": "uint256"},
+                ],
+                "internalType": "struct INonfungiblePositionManager.DecreaseLiquidityParams",
+                "name": "params",
+                "type": "tuple",
+            }
+        ],
+        "name": "decreaseLiquidity",
+        "outputs": [
+            {"internalType": "uint256", "name": "amount0", "type": "uint256"},
+            {"internalType": "uint256", "name": "amount1", "type": "uint256"},
+        ],
+        "stateMutability": "payable",
+        "type": "function",
+    },
+    {
+        "inputs": [
+            {
+                "components": [
+                    {"internalType": "uint256", "name": "tokenId", "type": "uint256"},
+                    {"internalType": "address", "name": "recipient", "type": "address"},
+                    {"internalType": "uint128", "name": "amount0Max", "type": "uint128"},
+                    {"internalType": "uint128", "name": "amount1Max", "type": "uint128"},
+                ],
+                "internalType": "struct INonfungiblePositionManager.CollectParams",
+                "name": "params",
+                "type": "tuple",
+            }
+        ],
+        "name": "collect",
+        "outputs": [
+            {"internalType": "uint256", "name": "amount0", "type": "uint256"},
+            {"internalType": "uint256", "name": "amount1", "type": "uint256"},
+        ],
+        "stateMutability": "payable",
+        "type": "function",
+    },
+    {
+        "anonymous": False,
+        "inputs": [
+            {"indexed": True, "internalType": "uint256", "name": "tokenId", "type": "uint256"},
+            {"indexed": False, "internalType": "uint128", "name": "liquidity", "type": "uint128"},
+            {"indexed": False, "internalType": "uint256", "name": "amount0", "type": "uint256"},
+            {"indexed": False, "internalType": "uint256", "name": "amount1", "type": "uint256"},
+        ],
+        "name": "IncreaseLiquidity",
+        "type": "event",
+    },
+]
+
+
+def order_tokens(token_a: str, token_b: str) -> Tuple[str, str]:
+    a = Web3.to_checksum_address(token_a)
+    b = Web3.to_checksum_address(token_b)
+    return (a, b) if int(a, 16) < int(b, 16) else (b, a)
+
+
+def get_erc20_balance(w3: Web3, token_addr: str, owner: str) -> Tuple[int, int]:
+    c = w3.eth.contract(address=Web3.to_checksum_address(token_addr), abi=ERC20_ABI)
+    dec = c.functions.decimals().call()
+    bal = c.functions.balanceOf(Web3.to_checksum_address(owner)).call()
+    return bal, dec
+
+
+def send_tx(w3: Web3, account: Any, tx_fn: Any, dry_run: bool = False) -> Optional[Dict[str, Any]]:
+    if w3.eth.chain_id != ARB_CHAIN_ID:
+        raise RuntimeError(f"链 ID 错误: 期望 {ARB_CHAIN_ID} (Arbitrum One), 当前为 {w3.eth.chain_id}")
+
+    nonce = w3.eth.get_transaction_count(account.address, "pending")
+    gas_price = int(w3.eth.gas_price * 1.25)
+
+    tx_params = {
+        "from": account.address,
+        "nonce": nonce,
+        "gasPrice": gas_price,
+        "chainId": ARB_CHAIN_ID,
+    }
+    estimated_gas = tx_fn.estimate_gas(tx_params)
+    tx_params["gas"] = int(estimated_gas * 1.30)
+
+    if dry_run:
+        logger.info(f"[DRY_RUN] 模拟交易通过 estimate_gas={estimated_gas}, gasPrice={gas_price}")
+        return None
+
+    built_tx = tx_fn.build_transaction(tx_params)
+    signed = w3.eth.account.sign_transaction(built_tx, account.key)
+    raw_tx = getattr(signed, "raw_transaction", None) or getattr(signed, "rawTransaction")
+    tx_hash = w3.eth.send_raw_transaction(raw_tx)
+    logger.info(f"⛓️ 交易已广播: {tx_hash.hex()}，等待链上确认...")
+    receipt = w3.eth.wait_for_transaction_receipt(tx_hash, timeout=120)
+    if receipt["status"] != 1:
+        raise RuntimeError(f"链上交易失败 (reverted): {tx_hash.hex()}")
+    logger.info(f"✅ 交易确认成功 (区块 #{receipt['blockNumber']})")
+    return receipt
+
+
+def ensure_allowance(
+    w3: Web3, account: Any, token_addr: str, spender_addr: str, needed_raw: int, dry_run: bool = False
+) -> None:
+    token = w3.eth.contract(address=Web3.to_checksum_address(token_addr), abi=ERC20_ABI)
+    spender = Web3.to_checksum_address(spender_addr)
+    current = token.functions.allowance(account.address, spender).call()
+    if current >= needed_raw:
+        return
+    approve_amt = int(needed_raw * 1.05) + 1000
+    if dry_run:
+        logger.info(f"[DRY_RUN] 需要授权 {token_addr} 给 {spender}, 额度={approve_amt}")
+        return
+    logger.info(f"🔓 授权代币 {token_addr} 给合约 {spender}...")
+    if current > 0 and token_addr.lower() == ARB_USDT.lower():
+        send_tx(w3, account, token.functions.approve(spender, 0), dry_run=False)
+    send_tx(w3, account, token.functions.approve(spender, approve_amt), dry_run=False)
+
+
+def get_pool_state(w3: Web3, token_a: str, token_b: str, fee: int) -> Dict[str, Any]:
+    token0, token1 = order_tokens(token_a, token_b)
+    factory = w3.eth.contract(address=UNISWAP_V3_FACTORY, abi=FACTORY_ABI)
+    pool_addr = factory.functions.getPool(token0, token1, fee).call()
+    if int(pool_addr, 16) == 0:
+        raise RuntimeError(f"Uniswap V3 池子不存在: {token0}/{token1} fee={fee}")
+
+    c0 = w3.eth.contract(address=token0, abi=ERC20_ABI)
+    c1 = w3.eth.contract(address=token1, abi=ERC20_ABI)
+    dec0 = c0.functions.decimals().call()
+    dec1 = c1.functions.decimals().call()
+
+    pool = w3.eth.contract(address=pool_addr, abi=POOL_ABI)
+    slot0 = pool.functions.slot0().call()
+    tick_spacing = pool.functions.tickSpacing().call()
+
+    sqrt_p = slot0[0] / (2 ** 96)
+    price_1_per_0 = (sqrt_p ** 2) * (10 ** (dec0 - dec1))
+
+    return {
+        "pool_addr": pool_addr,
+        "token0": token0,
+        "token1": token1,
+        "dec0": dec0,
+        "dec1": dec1,
+        "sqrt_price_x96": slot0[0],
+        "sqrt_p": sqrt_p,
+        "current_tick": slot0[1],
+        "tick_spacing": tick_spacing,
+        "price_1_per_0": price_1_per_0,
+    }
+
+
+def compute_ticks_for_range(current_tick: int, tick_spacing: int, pct_width: float) -> Tuple[int, int]:
+    """根据当前 tick 与目标百分比区间计算对齐 tickSpacing 的上下边界"""
+    delta_lower = math.log(1.0 - pct_width) / math.log(1.0001)
+    delta_upper = math.log(1.0 + pct_width) / math.log(1.0001)
+    tick_lower = math.floor((current_tick + delta_lower) / tick_spacing) * tick_spacing
+    tick_upper = math.ceil((current_tick + delta_upper) / tick_spacing) * tick_spacing
+    if tick_lower >= tick_upper:
+        tick_upper = tick_lower + tick_spacing
+    return tick_lower, tick_upper
+
+
+def compute_optimal_token0_value_fraction(sqrt_p: float, tick_lower: int, tick_upper: int) -> float:
+    """精确计算在 [tick_lower, tick_upper] 区间内，token0 应该占总价值的精确比例 (0.0 ~ 1.0)"""
+    sqrt_pa = 1.0001 ** (tick_lower / 2.0)
+    sqrt_pb = 1.0001 ** (tick_upper / 2.0)
+    if sqrt_p <= sqrt_pa:
+        return 1.0
+    if sqrt_p >= sqrt_pb:
+        return 0.0
+    # 单位 L 对应的 token0 以 token1 计价的价值 vs token1 价值
+    val0_in_1 = (1.0 / sqrt_p - 1.0 / sqrt_pb) * (sqrt_p ** 2)
+    val1 = sqrt_p - sqrt_pa
+    total = val0_in_1 + val1
+    return val0_in_1 / total if total > 0 else 0.5
+
+
+def swap_exact_input_single(
+    w3: Web3,
+    account: Any,
+    token_in: str,
+    token_out: str,
+    fee: int,
+    amount_in_raw: int,
+    max_slippage: float,
+    dry_run: bool = False,
+) -> int:
+    if amount_in_raw <= 0:
+        return 0
+
+    pool = get_pool_state(w3, token_in, token_out, fee)
+    sqrt_p = pool["sqrt_p"]
+    # token0 -> token1: raw_out = raw_in * (sqrt_p^2); token1 -> token0: raw_out = raw_in / (sqrt_p^2)
+    raw_price_1_per_0 = sqrt_p ** 2
+    if Web3.to_checksum_address(token_in) == pool["token0"]:
+        expected_out_raw = amount_in_raw * raw_price_1_per_0
+    else:
+        expected_out_raw = amount_in_raw / raw_price_1_per_0
+
+    fee_factor = 1.0 - (fee / 1_000_000.0)
+    amount_out_min = int(expected_out_raw * fee_factor * (1.0 - max_slippage))
+
+    ensure_allowance(w3, account, token_in, UNISWAP_V3_SWAP_ROUTER_02, amount_in_raw, dry_run=dry_run)
+
+    router = w3.eth.contract(address=UNISWAP_V3_SWAP_ROUTER_02, abi=SWAP_ROUTER_02_ABI)
+    params = (
+        Web3.to_checksum_address(token_in),
+        Web3.to_checksum_address(token_out),
+        int(fee),
+        account.address,
+        int(amount_in_raw),
+        int(amount_out_min),
+        0,
+    )
+
+    if dry_run:
+        logger.info(
+            f"[DRY_RUN] Swap {amount_in_raw} ({token_in}) -> >= {amount_out_min} ({token_out}), fee={fee}"
+        )
+        return int(expected_out_raw * fee_factor)
+
+    bal_before, _ = get_erc20_balance(w3, token_out, account.address)
+    send_tx(w3, account, router.functions.exactInputSingle(params), dry_run=False)
+    bal_after, _ = get_erc20_balance(w3, token_out, account.address)
+    received = max(0, bal_after - bal_before)
+    logger.info(f"💱 Swap 完成: 收到 {received} 最小单位代币 ({token_out})")
+    return received
+
+
+def mint_v3_position(
+    w3: Web3,
+    account: Any,
+    token0: str,
+    token1: str,
+    fee: int,
+    tick_lower: int,
+    tick_upper: int,
+    amount0_desired: int,
+    amount1_desired: int,
+    dry_run: bool = False,
+) -> int:
+    token0 = Web3.to_checksum_address(token0)
+    token1 = Web3.to_checksum_address(token1)
+    if int(token0, 16) > int(token1, 16):
+        raise ValueError("token0 必须按地址小于 token1")
+
+    if not dry_run:
+        bal0, _ = get_erc20_balance(w3, token0, account.address)
+        bal1, _ = get_erc20_balance(w3, token1, account.address)
+        amount0_desired = min(amount0_desired, bal0)
+        amount1_desired = min(amount1_desired, bal1)
+
+    if amount0_desired <= 0 and amount1_desired <= 0:
+        raise RuntimeError("铸造 LP 的代币余额为 0")
+
+    ensure_allowance(w3, account, token0, UNISWAP_V3_POS_MANAGER, amount0_desired, dry_run=dry_run)
+    ensure_allowance(w3, account, token1, UNISWAP_V3_POS_MANAGER, amount1_desired, dry_run=dry_run)
+
+    amount0_min = int(amount0_desired * 0.75)
+    amount1_min = int(amount1_desired * 0.75)
+    deadline = int(time.time()) + 600
+
+    pos_mgr = w3.eth.contract(address=UNISWAP_V3_POS_MANAGER, abi=POS_MANAGER_ABI)
+    mint_params = (
+        token0,
+        token1,
+        int(fee),
+        int(tick_lower),
+        int(tick_upper),
+        int(amount0_desired),
+        int(amount1_desired),
+        int(amount0_min),
+        int(amount1_min),
+        account.address,
+        deadline,
+    )
+
+    if dry_run:
+        logger.info(
+            f"[DRY_RUN] Mint LP {token0}/{token1} ticks=[{tick_lower}, {tick_upper}] "
+            f"amt0={amount0_desired}, amt1={amount1_desired}"
+        )
+        return 9999999
+
+    receipt = send_tx(w3, account, pos_mgr.functions.mint(mint_params), dry_run=False)
+    logs = pos_mgr.events.IncreaseLiquidity().process_receipt(receipt)
+    if not logs:
+        raise RuntimeError("Mint 成功但未解析到 IncreaseLiquidity 事件中的 tokenId")
+    token_id = int(logs[0]["args"]["tokenId"])
+    logger.info(f"🎉 成功铸造 Uniswap V3 LP NFT! Token ID = {token_id}")
+    return token_id
+
+
+def get_uniswap_position_details(w3: Web3, token_id: int) -> Dict[str, Any]:
+    pos_mgr = w3.eth.contract(address=UNISWAP_V3_POS_MANAGER, abi=POS_MANAGER_ABI)
+    factory = w3.eth.contract(address=UNISWAP_V3_FACTORY, abi=FACTORY_ABI)
+
+    pos = pos_mgr.functions.positions(int(token_id)).call()
+    token0 = Web3.to_checksum_address(pos[2])
+    token1 = Web3.to_checksum_address(pos[3])
+    fee = int(pos[4])
+    tick_lower = int(pos[5])
+    tick_upper = int(pos[6])
+    liquidity = int(pos[7])
+    tokens_owed0_raw = int(pos[10])
+    tokens_owed1_raw = int(pos[11])
+
+    c0 = w3.eth.contract(address=token0, abi=ERC20_ABI)
+    c1 = w3.eth.contract(address=token1, abi=ERC20_ABI)
+    dec0 = int(c0.functions.decimals().call())
+    dec1 = int(c1.functions.decimals().call())
+    sym0 = str(c0.functions.symbol().call())
+    sym1 = str(c1.functions.symbol().call())
+
+    pool_addr = factory.functions.getPool(token0, token1, fee).call()
+    pool = w3.eth.contract(address=pool_addr, abi=POOL_ABI)
+    slot0 = pool.functions.slot0().call()
+    sqrt_price_x96 = int(slot0[0])
+    current_tick = int(slot0[1])
+
+    sqrt_p = sqrt_price_x96 / (2 ** 96)
+    sqrt_pa = 1.0001 ** (tick_lower / 2.0)
+    sqrt_pb = 1.0001 ** (tick_upper / 2.0)
+    if sqrt_pa > sqrt_pb:
+        sqrt_pa, sqrt_pb = sqrt_pb, sqrt_pa
+
+    if sqrt_p <= sqrt_pa:
+        amount0_raw = liquidity * (sqrt_pb - sqrt_pa) / (sqrt_pa * sqrt_pb)
+        amount1_raw = 0.0
+    elif sqrt_p >= sqrt_pb:
+        amount0_raw = 0.0
+        amount1_raw = liquidity * (sqrt_pb - sqrt_pa)
+    else:
+        amount0_raw = liquidity * (sqrt_pb - sqrt_p) / (sqrt_p * sqrt_pb)
+        amount1_raw = liquidity * (sqrt_p - sqrt_pa)
+
+    amount0 = amount0_raw / (10 ** dec0)
+    amount1 = amount1_raw / (10 ** dec1)
+    scale = 10 ** (dec0 - dec1)
+    price_1_per_0 = (sqrt_p ** 2) * scale
+    price_lower = (sqrt_pa ** 2) * scale
+    price_upper = (sqrt_pb ** 2) * scale
+    in_range = (tick_lower <= current_tick < tick_upper)
+
+    # 通过 staticcall 模拟 collect 扣除当前池内未结算手续费（无 Gas 消耗），精确获取真实累计待领手续费
+    unclaimed_fees0_raw = tokens_owed0_raw
+    unclaimed_fees1_raw = tokens_owed1_raw
+    try:
+        owner = pos_mgr.functions.ownerOf(int(token_id)).call()
+        max_u128 = (2 ** 128) - 1
+        # 先扣除当前本金对应的预期可领金额（若只查纯手续费，必须用 decreaseLiquidity=0 时的 collect 结果，
+        # 注意未调用 decreaseLiquidity 前直接 staticcall collect 只会返回累计未领手续费！）
+        c0_fee, c1_fee = pos_mgr.functions.collect((int(token_id), owner, max_u128, max_u128)).call({"from": owner})
+        unclaimed_fees0_raw = int(c0_fee)
+        unclaimed_fees1_raw = int(c1_fee)
+    except Exception:
+        pass
+
+    return {
+        "token_id": int(token_id),
+        "token0": token0,
+        "token1": token1,
+        "dec0": dec0,
+        "dec1": dec1,
+        "sym0": sym0,
+        "sym1": sym1,
+        "fee": fee,
+        "amount0": amount0,
+        "amount1": amount1,
+        "amount0_raw": int(amount0_raw),
+        "amount1_raw": int(amount1_raw),
+        "unclaimed_fees0": unclaimed_fees0_raw / (10 ** dec0),
+        "unclaimed_fees1": unclaimed_fees1_raw / (10 ** dec1),
+        "price_1_per_0": price_1_per_0,
+        "price_lower": price_lower,
+        "price_upper": price_upper,
+        "liquidity": liquidity,
+        "in_range": in_range,
+        "tick": current_tick,
+        "tick_lower": tick_lower,
+        "tick_upper": tick_upper,
+    }
+
+
+def close_and_collect_position(w3: Web3, account: Any, token_id: int, dry_run: bool = False) -> Tuple[int, int]:
+    """撤出 100% 流动性并领取全部本金与手续费回钱包"""
+    details = get_uniswap_position_details(w3, token_id)
+    pos_mgr = w3.eth.contract(address=UNISWAP_V3_POS_MANAGER, abi=POS_MANAGER_ABI)
+
+    if details["liquidity"] > 0:
+        amt0_min = int(details["amount0_raw"] * 0.95)
+        amt1_min = int(details["amount1_raw"] * 0.95)
+        deadline = int(time.time()) + 600
+        dec_params = (int(token_id), int(details["liquidity"]), amt0_min, amt1_min, deadline)
+        logger.info(f"📤 正在从 LP #{token_id} 撤出 100% 流动性 (liquidity={details['liquidity']})...")
+        send_tx(w3, account, pos_mgr.functions.decreaseLiquidity(dec_params), dry_run=dry_run)
+
+    max_u128 = (2 ** 128) - 1
+    collect_params = (int(token_id), account.address, max_u128, max_u128)
+    logger.info(f"💰 正在领取 LP #{token_id} 全部本金与累计手续费...")
+    send_tx(w3, account, pos_mgr.functions.collect(collect_params), dry_run=dry_run)
+
+    if dry_run:
+        return details["amount0_raw"], details["amount1_raw"]
+    bal0, _ = get_erc20_balance(w3, details["token0"], account.address)
+    bal1, _ = get_erc20_balance(w3, details["token1"], account.address)
+    return bal0, bal1
+
+
+def update_env_file(updates: Dict[str, str], env_path: str = ".env") -> None:
+    lines = []
+    if os.path.exists(env_path):
+        with open(env_path, "r", encoding="utf-8") as f:
+            lines = f.readlines()
+
+    seen = set()
+    new_lines = []
+    for line in lines:
+        stripped = line.strip()
+        replaced = False
+        for k, v in updates.items():
+            if stripped.startswith(f"{k}="):
+                new_lines.append(f'{k}="{v}"\n')
+                seen.add(k)
+                replaced = True
+                break
+        if not replaced:
+            new_lines.append(line)
+
+    for k, v in updates.items():
+        if k not in seen:
+            new_lines.append(f'{k}="{v}"\n')
+
+    tmp_path = f"{env_path}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        f.writelines(new_lines)
+    os.replace(tmp_path, env_path)
+
+
+def write_state_atomic(state: Dict[str, Any], path: str = "bot_state.json") -> None:
+    tmp_path = f"{path}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(state, f, ensure_ascii=False, indent=2)
+    os.replace(tmp_path, path)

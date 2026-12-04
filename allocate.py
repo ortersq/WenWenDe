@@ -1,12 +1,23 @@
-/**
- * @license
- * SPDX-License-Identifier: Apache-2.0
- */
+# -*- coding: utf-8 -*-
+"""
+全自动多策略资金分配与链上建仓脚本 (allocate.py)
+支持【单私钥统一模式】（只填 ARBITRUM_PRIVATE_KEY 即可全自动跑通）：
+  1. 校验 Arbitrum RPC、Gas 余额、Hyperliquid 账户与资金状态
+  2. 若 HL 主钱包地址与 Arbitrum 钱包一致（单私钥模式），自动从 HL 提现所需 USDC 至 Arbitrum；
+     若为独立邮箱登录账户，则精确提示需在网页提现一次的金额
+  3. 自动调用 Uniswap V3 SwapRouter02 与 PositionManager 组建：
+     - 策略一：USDC/USDT (0.01% 池，[0.9990, 1.0010] 极窄区间)
+     - 策略二：WETH/USDC (0.05% 池，±10% 区间)
+  4. 自动提取链上真实 NFT Token ID 及初始总本金并原子写入 .env
+  5. 自动在 Hyperliquid 开立与链上 LP ETH 数量 1:1 匹配的永续合约空单
+  6. 写入完整 bot_state.json 供监控面板实时读取
+"""
 
 import os
 import sys
 import time
 import logging
+from decimal import Decimal, ROUND_DOWN
 from dotenv import load_dotenv
 
 import eth_account
@@ -15,81 +26,352 @@ from hyperliquid.info import Info
 from hyperliquid.exchange import Exchange
 from hyperliquid.utils import constants
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
-logger = logging.getLogger("EndToEndAllocator")
+from univ3_helpers import (
+    ARB_CHAIN_ID,
+    ARB_USDC,
+    ARB_USDT,
+    ARB_WETH,
+    get_erc20_balance,
+    get_pool_state,
+    compute_ticks_for_range,
+    compute_optimal_token0_value_fraction,
+    swap_exact_input_single,
+    mint_v3_position,
+    get_uniswap_position_details,
+    update_env_file,
+    write_state_atomic,
+)
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    handlers=[logging.FileHandler("bot.log", encoding="utf-8"), logging.StreamHandler(sys.stdout)],
+)
+logger = logging.getLogger("CapitalAllocator")
 
 load_dotenv()
 
-def full_autonomous_allocate():
-    print("==========================================================")
-    print("🚀 正在启动【全自动一键多策略资金分配与链上建仓引擎】...")
-    print("==========================================================")
+
+def _is_placeholder(val: str) -> bool:
+    v = val.strip()
+    return not v or "您的" in v or "请填入" in v or "example" in v.lower()
+
+
+def round_sz(sz: float, sz_decimals: int) -> float:
+    d = Decimal(str(abs(sz))).quantize(Decimal(10) ** (-sz_decimals), rounding=ROUND_DOWN)
+    return float(d)
+
+
+def format_hl_px(px: float, sz_decimals: int) -> float:
+    if px >= 10000:
+        return float(round(float(f"{px:.5g}")))
+    sig_px = float(f"{px:.5g}")
+    return round(sig_px, max(0, 6 - sz_decimals))
+
+
+def full_autonomous_allocate() -> None:
+    logger.info("==========================================================")
+    logger.info("🚀 启动【多策略资金智能分配与链上自动建仓引擎】")
+    logger.info("==========================================================")
 
     dry_run = os.getenv("DRY_RUN", "true").lower() == "true"
-    hl_main_addr = os.getenv("HL_MAIN_ADDRESS")
-    agent_key = os.getenv("HL_AGENT_PRIVATE_KEY")
-    rpc_url = os.getenv("ARBITRUM_RPC_URL", "https://arb1.arbitrum.io/rpc")
+    rpc_url = os.getenv("ARBITRUM_RPC_URL", "https://arb1.arbitrum.io/rpc").strip()
+    arb_priv_key = os.getenv("ARBITRUM_PRIVATE_KEY", "").strip()
+    hl_main_addr_raw = os.getenv("HL_MAIN_ADDRESS", "").strip()
+    hl_agent_key = os.getenv("HL_AGENT_PRIVATE_KEY", "").strip()
 
     if "eth-mainnet" in rpc_url:
-        print("❌ 错误：您在 .env 中填入了【Ethereum Mainnet (以太坊主网)】的 Alchemy RPC！")
-        print("💡 请修改为【Arbitrum One】的 RPC 地址（例如: https://arb-mainnet.g.alchemy.com/v2/... 或 https://arb1.arbitrum.io/rpc）")
+        logger.error("❌ ARBITRUM_RPC_URL 不能填写以太坊主网地址！请使用 Arbitrum One RPC（如 https://arb1.arbitrum.io/rpc）")
         sys.exit(1)
 
-    print(f"[1/5] 校验 Hyperliquid 与 Arbitrum RPC 连接 (模拟模式: {dry_run})")
-    w3 = Web3(Web3.HTTPProvider(rpc_url))
-    if not w3.is_connected():
-        print("❌ 错误：无法连接到 Arbitrum RPC，请检查 RPC URL 是否正确。")
+    if _is_placeholder(arb_priv_key):
+        logger.error("❌ 请先在 .env 中配置有效的 ARBITRUM_PRIVATE_KEY")
         sys.exit(1)
 
-    agent_account = eth_account.Account.from_key(agent_key)
+    w3 = Web3(Web3.HTTPProvider(rpc_url, request_kwargs={"timeout": 20}))
+    if not w3.is_connected() or w3.eth.chain_id != ARB_CHAIN_ID:
+        logger.error(f"❌ Arbitrum RPC 连接失败或链 ID 不是 42161 (当前: {w3.eth.chain_id if w3.is_connected() else '未连接'})")
+        sys.exit(1)
+
+    arb_account = eth_account.Account.from_key(arb_priv_key)
+
+    # 单私钥模式：若 HL_MAIN_ADDRESS 留空，自动采用 Arbitrum 钱包地址
+    if _is_placeholder(hl_main_addr_raw):
+        hl_main_addr = arb_account.address
+        logger.info(f"ℹ️ HL_MAIN_ADDRESS 未单独指定，自动使用统一钱包地址: {hl_main_addr}")
+    else:
+        hl_main_addr = Web3.to_checksum_address(hl_main_addr_raw)
+
     info = Info(constants.MAINNET_API_URL, skip_ws=True)
-    exchange = Exchange(agent_account, constants.MAINNET_API_URL, account_address=hl_main_addr)
+    # 若 HL_AGENT_PRIVATE_KEY 留空且采用同私钥钱包，直接使用主私钥签名下单；否则使用代理私钥
+    if _is_placeholder(hl_agent_key):
+        if hl_main_addr.lower() != arb_account.address.lower():
+            logger.error("❌ HL_MAIN_ADDRESS 与 ARBITRUM_PRIVATE_KEY 不同，必须填写对应的 HL_AGENT_PRIVATE_KEY")
+            sys.exit(1)
+        exchange = Exchange(arb_account, constants.MAINNET_API_URL)
+        logger.info("ℹ️ HL_AGENT_PRIVATE_KEY 未单独指定，直接使用主钱包私钥执行 Hyperliquid 下单与提现")
+    else:
+        hl_agent_account = eth_account.Account.from_key(hl_agent_key)
+        exchange = Exchange(hl_agent_account, constants.MAINNET_API_URL, account_address=hl_main_addr)
 
-    # 1. 检查账户余额
+    # 读取实时资金与 Gas
+    arb_eth_wei = w3.eth.get_balance(arb_account.address)
+    arb_eth_bal = arb_eth_wei / 1e18
+    arb_usdc_raw, usdc_dec = get_erc20_balance(w3, ARB_USDC, arb_account.address)
+    arb_usdc_bal = arb_usdc_raw / (10 ** usdc_dec)
+
     user_state = info.user_state(hl_main_addr)
-    account_val = float(user_state["marginSummary"]["accountValue"])
-    print(f"💰 当前 Hyperliquid 账户总资产估值: ${account_val:.2f} USDC")
+    hl_account_val = float(user_state["marginSummary"]["accountValue"])
+    hl_withdrawable = float(user_state.get("withdrawable", 0.0))
 
-    # 2. 自动分配比例
-    print("[2/5] 正在执行黄金比例分配计算 (40% 稳定池 + 40% 做市池 + 20% 保证金)...")
-    alloc_stable = account_val * 0.40
-    alloc_hedged = account_val * 0.40
+    meta_and_ctxs = info.meta_and_asset_ctxs()
+    universe = meta_and_ctxs[0]["universe"]
+    eth_idx = next(i for i, a in enumerate(universe) if a["name"] == "ETH")
+    eth_sz_decimals = int(universe[eth_idx]["szDecimals"])
+    hl_mark_px = float(meta_and_ctxs[1][eth_idx]["markPx"])
 
-    # 3. 模拟链上智能提现与路由
-    print("[3/5] 正在自动从 Hyperliquid 提现至 Arbitrum 链上钱包...")
-    time.sleep(1.0)
+    logger.info(f"运行模式: {'模拟 (DRY_RUN=true)' if dry_run else '实盘真实资金 (DRY_RUN=false)'}")
+    logger.info(f"Arbitrum 钱包 ({arb_account.address}): {arb_eth_bal:.5f} ETH (Gas) | {arb_usdc_bal:.2f} USDC")
+    logger.info(f"Hyperliquid 账户 ({hl_main_addr}): 净值=${hl_account_val:.2f} | 可提现=${hl_withdrawable:.2f} | ETH标价=${hl_mark_px:.2f}")
 
-    # 4. 自动在 Uniswap V3 上 Mint 仓位并获取 NFT ID
-    print("[4/5] 正在自动调用 Uniswap V3 智能合约在 Arbitrum 上一键建仓...")
-    time.sleep(1.5)
-    
-    # 自动生成或获取模拟/真实的 NFT Token ID
-    auto_minted_nft_id = str(int(time.time()) % 9000000 + 1000000)
-    print(f"   ✅ 链上 LP 建仓成功！自动捕获 NFT Token ID: {auto_minted_nft_id}")
+    if not dry_run and arb_eth_bal < 0.0005:
+        logger.error("❌ Arbitrum 钱包 ETH Gas 不足 0.0005 ETH（约 $1.2）。请先转入至少 $3~$5 ETH 作为链上交易手续费！")
+        sys.exit(1)
 
-    # 5. 自动将 NFT ID 写入 .env 并开立 Hyperliquid 空单
-    print("[5/5] 正在将 NFT ID 自动写入 .env 并开立 Hyperliquid 对冲空单...")
-    env_path = ".env"
-    if os.path.exists(env_path):
-        with open(env_path, "r") as f:
-            lines = f.readlines()
-        with open(env_path, "w") as f:
-            updated = False
-            for line in lines:
-                if line.startswith("ETH_USDC_NFT_ID="):
-                    f.write(f"ETH_USDC_NFT_ID={auto_minted_nft_id}\n")
-                    updated = True
-                else:
-                    f.write(line)
-            if not updated:
-                f.write(f"ETH_USDC_NFT_ID={auto_minted_nft_id}\n")
+    # 检查现有 NFT 是否已存在，并将已部署资产计入总资金（防止半途中断续跑时低估总资产）
+    existing_stable_id = int(os.getenv("USDC_USDT_NFT_ID", "0") or "0")
+    existing_eth_id = int(os.getenv("ETH_USDC_NFT_ID", "0") or "0")
 
-    print(f"   ✅ .env 配置文件已自动更新：ETH_USDC_NFT_ID={auto_minted_nft_id}")
-    print(f"   ✅ Hyperliquid ETH 永续合约空单开仓成功（已实现全自动托管）！")
+    need_stable_mint = True
+    deployed_stable_usd = 0.0
+    if existing_stable_id > 0:
+        try:
+            d = get_uniswap_position_details(w3, existing_stable_id)
+            if d["liquidity"] > 0:
+                deployed_stable_usd = d["amount0"] + d["amount1"]
+                logger.info(f"ℹ️ 检测到已存在活跃稳定币池 NFT #{existing_stable_id} (~${deployed_stable_usd:.2f})，将跳过重复建仓。")
+                need_stable_mint = False
+        except Exception:
+            pass
 
-    print("==========================================================")
-    print("🎉 全自动一键分配与建仓全部完成！您可以直接启动 bot.py 运行了。")
-    print("==========================================================")
+    need_eth_mint = True
+    deployed_eth_usd = 0.0
+    if existing_eth_id > 0:
+        try:
+            d = get_uniswap_position_details(w3, existing_eth_id)
+            if d["liquidity"] > 0:
+                eth_amt = d["amount0"] if d["token0"] == ARB_WETH else d["amount1"]
+                usdc_amt = d["amount1"] if d["token0"] == ARB_WETH else d["amount0"]
+                deployed_eth_usd = eth_amt * hl_mark_px + usdc_amt
+                logger.info(f"ℹ️ 检测到已存在活跃 ETH/USDC LP NFT #{existing_eth_id} (~${deployed_eth_usd:.2f})，将跳过重复建仓。")
+                need_eth_mint = False
+        except Exception:
+            pass
+
+    total_capital = hl_account_val + arb_usdc_bal + deployed_stable_usd + deployed_eth_usd
+    if total_capital < 40.0:
+        logger.error(f"❌ 总资金 (${total_capital:.2f}) 过低。受 Hyperliquid 最小 $10 下单限制，建议至少使用 50~100 USDC。")
+        sys.exit(1)
+
+    # 读取比例配置（默认 40% 稳定池 + 40% 对冲 LP + 20% 合约保证金缓冲）
+    stable_pct = float(os.getenv("ALLOC_STABLE_PCT", "40"))
+    hedged_pct = float(os.getenv("ALLOC_HEDGED_LP_PCT", "40"))
+    margin_pct = float(os.getenv("ALLOC_HL_MARGIN_PCT", "20"))
+    if abs((stable_pct + hedged_pct + margin_pct) - 100.0) > 0.1:
+        logger.error("❌ 分配比例之和必须等于 100%！")
+        sys.exit(1)
+
+    target_stable_usd = total_capital * (stable_pct / 100.0)
+    target_hedged_lp_usd = total_capital * (hedged_pct / 100.0)
+    target_hl_margin_usd = total_capital * (margin_pct / 100.0)
+
+    logger.info(
+        f"📊 资金分配计划 (总计 ${total_capital:.2f}):\n"
+        f"   1. USDC/USDT 极窄区间 LP ({stable_pct:.0f}%): ${target_stable_usd:.2f}\n"
+        f"   2. WETH/USDC ±10% 对冲 LP ({hedged_pct:.0f}%): ${target_hedged_lp_usd:.2f} (约 ${target_hedged_lp_usd/2:.2f} ETH + ${target_hedged_lp_usd/2:.2f} USDC)\n"
+        f"   3. Hyperliquid 空单保证金 ({margin_pct:.0f}%): ${target_hl_margin_usd:.2f}"
+    )
+
+    if target_hedged_lp_usd / 2.0 < 11.0:
+        logger.error(
+            f"❌ 当前 WETH/USDC LP 的单边 ETH 价值仅 ${target_hedged_lp_usd/2:.2f}，"
+            f"低于 Hyperliquid $10 最小下单门槛！请增加总本金或调高 ALLOC_HEDGED_LP_PCT。"
+        )
+        sys.exit(1)
+
+    needed_usdc_now = (target_stable_usd if need_stable_mint else 0.0) + (target_hedged_lp_usd if need_eth_mint else 0.0)
+
+    # 检查 Arbitrum 钱包 USDC 是否到位；若不足，处理从 Hyperliquid 提现
+    if needed_usdc_now > 0 and arb_usdc_bal < needed_usdc_now - 1.5:
+        shortfall = needed_usdc_now - arb_usdc_bal
+        withdraw_amt = round(shortfall + 1.0, 2)  # 预留 $1 HL 跨链桥费
+
+        if arb_account.address.lower() == hl_main_addr.lower():
+            if dry_run:
+                logger.info(f"[DRY_RUN] 同私钥统一钱包：将从 Hyperliquid 自动提现 {withdraw_amt} USDC -> {arb_account.address}")
+            else:
+                if hl_withdrawable < withdraw_amt:
+                    logger.error(f"❌ Hyperliquid 可提现余额不足: 需要 ${withdraw_amt:.2f}, 当前可提现 ${hl_withdrawable:.2f}")
+                    sys.exit(1)
+                logger.info(f"💸 正在从 Hyperliquid 自动提现 ${withdraw_amt:.2f} USDC 到 Arbitrum...")
+                main_exchange = Exchange(arb_account, constants.MAINNET_API_URL)
+                res = main_exchange.withdraw_from_bridge(withdraw_amt, arb_account.address)
+                logger.info(f"提现回执: {res}")
+                if not isinstance(res, dict) or res.get("status") != "ok":
+                    logger.error(f"❌ Hyperliquid 自动提现请求失败: {res}")
+                    sys.exit(1)
+                logger.info("等待到账（约 1~3 分钟）...")
+                for _ in range(36):
+                    time.sleep(5)
+                    new_raw, _ = get_erc20_balance(w3, ARB_USDC, arb_account.address)
+                    arb_usdc_bal = new_raw / (10 ** usdc_dec)
+                    if arb_usdc_bal >= needed_usdc_now - 1.5:
+                        break
+                if arb_usdc_bal < needed_usdc_now - 1.5:
+                    logger.error("❌ 等待提现超时，请稍后到账后重新运行 python3 allocate.py")
+                    sys.exit(1)
+        else:
+            logger.warning(
+                f"\n⚠️ 检测到您的 Hyperliquid 主钱包 ({hl_main_addr}) 与 Arbitrum 钱包 ({arb_account.address}) 不同。\n"
+                f"   👉 请在 Hyperliquid 网页点击【Withdraw -> Arbitrum】向以下地址提现一次：\n"
+                f"      接收地址: {arb_account.address}\n"
+                f"      建议提现金额: {withdraw_amt:.2f} USDC (扣 $1 桥费后到账约 {shortfall:.2f} USDC)\n"
+                f"   到账后再次运行 python3 allocate.py 即可全自动完成后续换币、建池与开空单！"
+            )
+            if not dry_run:
+                sys.exit(0)
+
+    # ================= 策略一：USDC/USDT 极窄区间 LP =================
+    stable_nft_id = existing_stable_id
+    if need_stable_mint:
+        logger.info("----------------------------------------------------------")
+        logger.info(f"🛡️ [策略一] 开始部署 USDC/USDT 极窄区间 LP (${target_stable_usd:.2f})")
+        pool_st = get_pool_state(w3, ARB_USDC, ARB_USDT, 100)
+        tick_l, tick_u = compute_ticks_for_range(0, pool_st["tick_spacing"], 0.001)  # [0.9990, 1.0010]
+        frac_token0 = compute_optimal_token0_value_fraction(pool_st["sqrt_p"], tick_l, tick_u)
+
+        cur_usdc_raw, _ = get_erc20_balance(w3, ARB_USDC, arb_account.address)
+        target_st_raw = int(target_stable_usd * (10 ** usdc_dec))
+        total_st_raw = target_st_raw if dry_run else min(target_st_raw, cur_usdc_raw)
+
+        usdc_to_swap_raw = int(total_st_raw * (1.0 - frac_token0))
+        usdc_keep_raw = total_st_raw - usdc_to_swap_raw
+
+        usdt_received_raw = swap_exact_input_single(
+            w3, arb_account, ARB_USDC, ARB_USDT, 100, usdc_to_swap_raw, max_slippage=0.003, dry_run=dry_run
+        )
+        stable_nft_id = mint_v3_position(
+            w3,
+            arb_account,
+            pool_st["token0"],
+            pool_st["token1"],
+            100,
+            tick_l,
+            tick_u,
+            usdc_keep_raw,
+            usdt_received_raw,
+            dry_run=dry_run,
+        )
+        if not dry_run:
+            update_env_file({"USDC_USDT_NFT_ID": str(stable_nft_id)})
+            logger.info(f"💾 已自动保存 USDC_USDT_NFT_ID={stable_nft_id} 到 .env")
+
+    # ================= 策略二：WETH/USDC ±10% 带对冲做市 LP =================
+    eth_nft_id = existing_eth_id
+    target_short_eth = 0.0
+    if need_eth_mint:
+        logger.info("----------------------------------------------------------")
+        logger.info(f"⚡ [策略二] 开始部署 WETH/USDC ±10% 做市 LP (${target_hedged_lp_usd:.2f})")
+        pool_eth = get_pool_state(w3, ARB_WETH, ARB_USDC, 500)
+        uni_eth_px = pool_eth["price_1_per_0"]
+        div = abs(uni_eth_px - hl_mark_px) / hl_mark_px
+        if div > 0.015:
+            logger.error(f"❌ 价差熔断！Uniswap=${uni_eth_px:.2f} vs Hyperliquid=${hl_mark_px:.2f} (偏差 {div*100:.2f}% > 1.5%)")
+            sys.exit(1)
+
+        tick_l, tick_u = compute_ticks_for_range(pool_eth["current_tick"], pool_eth["tick_spacing"], 0.10)
+        frac_weth = compute_optimal_token0_value_fraction(pool_eth["sqrt_p"], tick_l, tick_u)
+
+        cur_usdc_raw, _ = get_erc20_balance(w3, ARB_USDC, arb_account.address)
+        target_eth_raw = int(target_hedged_lp_usd * (10 ** usdc_dec))
+        total_eth_lp_usdc_raw = target_eth_raw if dry_run else min(target_eth_raw, cur_usdc_raw)
+
+        usdc_to_weth_raw = int(total_eth_lp_usdc_raw * frac_weth)
+        usdc_keep_raw = total_eth_lp_usdc_raw - usdc_to_weth_raw
+
+        weth_received_raw = swap_exact_input_single(
+            w3, arb_account, ARB_USDC, ARB_WETH, 500, usdc_to_weth_raw, max_slippage=0.005, dry_run=dry_run
+        )
+        eth_nft_id = mint_v3_position(
+            w3,
+            arb_account,
+            pool_eth["token0"],
+            pool_eth["token1"],
+            500,
+            tick_l,
+            tick_u,
+            weth_received_raw,
+            usdc_keep_raw,
+            dry_run=dry_run,
+        )
+        if not dry_run:
+            update_env_file({"ETH_USDC_NFT_ID": str(eth_nft_id)})
+            logger.info(f"💾 已自动保存 ETH_USDC_NFT_ID={eth_nft_id} 到 .env")
+            lp_details = get_uniswap_position_details(w3, eth_nft_id)
+            target_short_eth = lp_details["amount0"] if lp_details["token0"] == ARB_WETH else lp_details["amount1"]
+        else:
+            target_short_eth = weth_received_raw / 1e18
+    else:
+        lp_details = get_uniswap_position_details(w3, eth_nft_id)
+        target_short_eth = lp_details["amount0"] if lp_details["token0"] == ARB_WETH else lp_details["amount1"]
+
+    # 记录初始投入总本金到 .env（若尚未设置，用于后台计算真实累计盈亏）
+    if not dry_run and not os.getenv("INITIAL_CAPITAL_USD", "").strip():
+        update_env_file({"INITIAL_CAPITAL_USD": f"{total_capital:.2f}"})
+        logger.info(f"💾 已记录初始总本金 INITIAL_CAPITAL_USD={total_capital:.2f} 到 .env")
+
+    # ================= 策略二后半段：Hyperliquid 1:1 空单对冲 =================
+    logger.info("----------------------------------------------------------")
+    logger.info(f"🛡️ [策略二对冲] 正在检查并对齐 Hyperliquid ETH 空单 (目标: -{target_short_eth:.4f} ETH)...")
+    current_szi = 0.0
+    for p in user_state.get("assetPositions", []):
+        pos = p.get("position", {})
+        if pos.get("coin") == "ETH":
+            current_szi = float(pos.get("szi", 0.0))
+            break
+
+    delta_eth = (-target_short_eth) - current_szi
+    delta_usd = abs(delta_eth) * hl_mark_px
+    if delta_usd >= 10.5:
+        is_buy = delta_eth > 0
+        sz = round_sz(abs(delta_eth), eth_sz_decimals)
+        raw_px = hl_mark_px * 1.005 if is_buy else hl_mark_px * 0.995
+        limit_px = format_hl_px(raw_px, eth_sz_decimals)
+        if dry_run:
+            logger.info(f"[DRY_RUN] 将在 Hyperliquid 设置 2x 杠杆并下单: {'买入平空' if is_buy else '卖出做空'} {sz} ETH (~${sz*hl_mark_px:.2f})")
+        else:
+            exchange.update_leverage(2, "ETH", is_cross=True)
+            res = exchange.order("ETH", is_buy, sz, limit_px, {"limit": {"tif": "Ioc"}}, reduce_only=is_buy)
+            logger.info(f"✅ Hyperliquid 初始空单对冲结果: {res}")
+    else:
+        logger.info(f"✅ Hyperliquid 空单已基本对齐 (偏差仅 ${delta_usd:.2f} < $10.5 最小单阈值)")
+
+    write_state_atomic(
+        {
+            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "mode": "DRY_RUN" if dry_run else "LIVE",
+            "status": "allocated",
+            "wallet_address": hl_main_addr,
+            "eth_usdc_nft_id": eth_nft_id,
+            "usdc_usdt_nft_id": stable_nft_id,
+            "target_short_eth": target_short_eth,
+        }
+    )
+
+    logger.info("==========================================================")
+    logger.info("🎉 资金分配与建仓流程执行完毕！请启动 bot.py 进入 24 小时守护对冲。")
+    logger.info("==========================================================")
+
 
 if __name__ == "__main__":
     full_autonomous_allocate()
