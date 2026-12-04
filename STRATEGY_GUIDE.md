@@ -42,10 +42,12 @@
 ### 1. 同私钥全自动资金流向 (`allocate.py`)
 当您使用**同一个专用钱包**连接 Hyperliquid 并填入 `.env` 的 `ARBITRUM_PRIVATE_KEY` 后，您只需往 Hyperliquid 存入 **100 USDC**，同时往该钱包的 **Arbitrum One 网络** 转入 **$3~$5 等值 ETH** 作为链上 Gas 费：
 
-1. **自动校验**：验证 RPC 为 `chainId=42161`、Arbitrum ETH ≥ `0.0005 ETH`、Hyperliquid 账户净值读取正常。
-2. **自动提现 (`withdraw_from_bridge`)**：检测到 `HL_MAIN_ADDRESS == Arbitrum钱包地址` 且 Arbitrum 里暂无 USDC，脚本自动发起提现 **`81.00 USDC`**（扣除 `$1.00` 官方桥费后，Arbitrum 钱包到账 **`80.00 USDC`**；Hyperliquid 内保留约 **`19.00 USDC`** 作为空单保证金）并等待到账。
+1. **自动校验**：验证 RPC 为 `chainId=42161`、Arbitrum ETH ≥ `0.0005 ETH`、Hyperliquid 与 Arbitrum 实时余额读取正常。
+2. **双向全自动资金调度（同私钥模式下无需手动跨链）**：
+   - 若您把 100 USDC 充在 **Arbitrum 钱包** 里：脚本自动调用 `USDC.transfer` 向 Hyperliquid 官方跨链桥 (`0x2Df1c51E09aECF9cacB7bc98cB1742757f163dF7`) 转入 **20% (~20 USDC)** 作为空单保证金（0 桥费），剩余 **80%** 留在 Arbitrum 建双池。
+   - 若您把 100 USDC 充在 **Hyperliquid** 里：脚本自动调用 `withdraw_from_bridge` 提现 **81 USDC**（扣 $1 桥费后到账 **80 USDC**）到 Arbitrum 建双池，Hyperliquid 留约 **19 USDC** 作保证金。
 3. **策略一（40% ≈ $40）· `USDC/USDT` 极窄区间 LP**：
-   - 在 Arbitrum Uniswap V3 `0.01%` 费率池中，用精确数学比例 `compute_optimal_token0_value_fraction` 兑换部分 USDC 为 USDT，并在 `[0.9990, 1.0010]` 区间铸造 LP，随后自动保存 `USDC_USDT_NFT_ID`。
+   - 在 Arbitrum Uniswap V3 `0.01%` 费率池中，用精确数学比例 `compute_optimal_token0_value_fraction` 兑换部分 USDC 为 USDT，并以当前市场 `tick` 为中心在 `±0.2%` 极窄区间铸造 LP，随后自动保存 `USDC_USDT_NFT_ID`。
 4. **策略二（40% ≈ $40）· `WETH/USDC` ±10% 集中流动性 LP**：
    - 先核对 Uniswap 池价与 Hyperliquid 标记价偏差 ≤ `1.5%`。
    - 按 `±10%` 区间精确兑换约 `$20` WETH + 保留约 `$20` USDC，在 `0.05%` 费率池铸造 LP，随后自动保存 `ETH_USDC_NFT_ID`。

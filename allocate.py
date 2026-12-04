@@ -32,6 +32,7 @@ from univ3_helpers import (
     ARB_USDT,
     ARB_WETH,
     get_erc20_balance,
+    deposit_usdc_to_hyperliquid,
     get_pool_state,
     compute_ticks_for_range,
     compute_optimal_token0_value_fraction,
@@ -199,6 +200,42 @@ def full_autonomous_allocate() -> None:
         )
         sys.exit(1)
 
+    # 检查 Hyperliquid 保证金是否已就位；若同私钥钱包且 Arbitrum 有 USDC，全自动充值进 Hyperliquid！
+    min_required_hl_margin = max(12.0, target_hl_margin_usd - 1.5)
+    if hl_account_val < min_required_hl_margin:
+        deposit_needed = round(max(6.0, target_hl_margin_usd - hl_account_val), 2)
+        if arb_account.address.lower() == hl_main_addr.lower() and arb_usdc_bal >= deposit_needed:
+            if dry_run:
+                deposit_usdc_to_hyperliquid(w3, arb_account, deposit_needed, dry_run=True)
+                hl_account_val += deposit_needed
+                arb_usdc_bal -= deposit_needed
+            else:
+                deposit_usdc_to_hyperliquid(w3, arb_account, deposit_needed, dry_run=False)
+                logger.info("等待 Hyperliquid 跨链充值入账（约 1~2 分钟）...")
+                for _ in range(36):
+                    time.sleep(5)
+                    user_state = info.user_state(hl_main_addr)
+                    hl_account_val = float(user_state["marginSummary"]["accountValue"])
+                    if hl_account_val >= min_required_hl_margin:
+                        break
+                if hl_account_val < min_required_hl_margin:
+                    logger.error("❌ 等待 Hyperliquid 充值入账超时，请稍后到账后重新运行 python3 allocate.py")
+                    sys.exit(1)
+                new_arb_raw, _ = get_erc20_balance(w3, ARB_USDC, arb_account.address)
+                arb_usdc_bal = new_arb_raw / (10 ** usdc_dec)
+                hl_withdrawable = float(user_state.get("withdrawable", 0.0))
+                logger.info(f"✅ Hyperliquid 充值到账！当前 HL 净值=${hl_account_val:.2f} | Arbitrum 剩余 {arb_usdc_bal:.2f} USDC")
+        else:
+            msg = (
+                f"Hyperliquid 账户保证金不足：当前净值 ${hl_account_val:.2f}，开立 2x 对冲空单需要约 ${target_hl_margin_usd:.2f} 保证金！\n"
+                f"   👉 请先打开 Hyperliquid 网页点击【Deposit】，存入约 {deposit_needed:.2f} USDC 到 Hyperliquid ({hl_main_addr})。"
+            )
+            if dry_run:
+                logger.warning(f"⚠️ [DRY_RUN 阻断预警] {msg}")
+            else:
+                logger.error(f"❌ {msg}")
+                sys.exit(1)
+
     needed_usdc_now = (target_stable_usd if need_stable_mint else 0.0) + (target_hedged_lp_usd if need_eth_mint else 0.0)
 
     # 检查 Arbitrum 钱包 USDC 是否到位；若不足，处理从 Hyperliquid 提现
@@ -247,7 +284,7 @@ def full_autonomous_allocate() -> None:
         logger.info("----------------------------------------------------------")
         logger.info(f"🛡️ [策略一] 开始部署 USDC/USDT 极窄区间 LP (${target_stable_usd:.2f})")
         pool_st = get_pool_state(w3, ARB_USDC, ARB_USDT, 100)
-        tick_l, tick_u = compute_ticks_for_range(0, pool_st["tick_spacing"], 0.001)  # [0.9990, 1.0010]
+        tick_l, tick_u = compute_ticks_for_range(pool_st["current_tick"], pool_st["tick_spacing"], 0.002)  # 以当前市场 tick 为中心 ±0.2%
         frac_token0 = compute_optimal_token0_value_fraction(pool_st["sqrt_p"], tick_l, tick_u)
 
         cur_usdc_raw, _ = get_erc20_balance(w3, ARB_USDC, arb_account.address)

@@ -23,6 +23,7 @@ ARB_USDT = Web3.to_checksum_address("0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9"
 UNISWAP_V3_FACTORY = Web3.to_checksum_address("0x1F98431c8aD98523631AE4a59f267346ea31F984")
 UNISWAP_V3_POS_MANAGER = Web3.to_checksum_address("0xC36442b4a4522E871399CD717aBDD847Ab11FE88")
 UNISWAP_V3_SWAP_ROUTER_02 = Web3.to_checksum_address("0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45")
+HL_ARB_BRIDGE2 = Web3.to_checksum_address("0x2Df1c51E09aECF9cacB7bc98cB1742757f163dF7")
 
 # ================= 标准合约 ABI =================
 ERC20_ABI = [
@@ -31,6 +32,7 @@ ERC20_ABI = [
     {"inputs": [{"internalType": "address", "name": "account", "type": "address"}], "name": "balanceOf", "outputs": [{"internalType": "uint256", "name": "", "type": "uint256"}], "stateMutability": "view", "type": "function"},
     {"inputs": [{"internalType": "address", "name": "owner", "type": "address"}, {"internalType": "address", "name": "spender", "type": "address"}], "name": "allowance", "outputs": [{"internalType": "uint256", "name": "", "type": "uint256"}], "stateMutability": "view", "type": "function"},
     {"inputs": [{"internalType": "address", "name": "spender", "type": "address"}, {"internalType": "uint256", "name": "amount", "type": "uint256"}], "name": "approve", "outputs": [{"internalType": "bool", "name": "", "type": "bool"}], "stateMutability": "nonpayable", "type": "function"},
+    {"inputs": [{"internalType": "address", "name": "to", "type": "address"}, {"internalType": "uint256", "name": "value", "type": "uint256"}], "name": "transfer", "outputs": [{"internalType": "bool", "name": "", "type": "bool"}], "stateMutability": "nonpayable", "type": "function"},
 ]
 
 FACTORY_ABI = [
@@ -277,6 +279,22 @@ def ensure_allowance(
     if current > 0 and token_addr.lower() == ARB_USDT.lower():
         send_tx(w3, account, token.functions.approve(spender, 0), dry_run=False)
     send_tx(w3, account, token.functions.approve(spender, approve_amt), dry_run=False)
+
+
+def deposit_usdc_to_hyperliquid(w3: Web3, account: Any, amount_usdc: float, dry_run: bool = False) -> None:
+    """将 Arbitrum 原生 USDC 转入 Hyperliquid Bridge2 合约，自动充值到 msg.sender 对应 HL 账户（最低 5 USDC）"""
+    if amount_usdc < 5.5:
+        raise ValueError(f"Hyperliquid Bridge2 最低充值 5 USDC，当前请求 ${amount_usdc:.2f} 过小")
+    usdc = w3.eth.contract(address=ARB_USDC, abi=ERC20_ABI)
+    amount_raw = int(round(amount_usdc * 1_000_000))
+    if dry_run:
+        logger.info(f"[DRY_RUN] 将从 Arbitrum ({account.address}) 向 Hyperliquid Bridge2 ({HL_ARB_BRIDGE2}) 转入 {amount_usdc:.2f} USDC")
+        return
+    bal_raw = usdc.functions.balanceOf(account.address).call()
+    if bal_raw < amount_raw:
+        raise RuntimeError(f"Arbitrum USDC 余额不足以转入 Hyperliquid: 需 {amount_usdc:.2f}, 当前 {bal_raw/1e6:.2f}")
+    logger.info(f"💸 正在向 Hyperliquid 官方跨链桥 ({HL_ARB_BRIDGE2}) 转入 {amount_usdc:.2f} USDC...")
+    send_tx(w3, account, usdc.functions.transfer(HL_ARB_BRIDGE2, amount_raw), dry_run=False)
 
 
 def get_pool_state(w3: Web3, token_a: str, token_b: str, fee: int) -> Dict[str, Any]:
