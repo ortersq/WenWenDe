@@ -1,7 +1,9 @@
 import express from 'express';
 import fs from 'fs';
 import path from 'path';
+import crypto from 'crypto';
 import dotenv from 'dotenv';
+import { spawn } from 'child_process';
 import { fileURLToPath } from 'url';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -11,6 +13,30 @@ dotenv.config({ path: path.join(__dirname, '.env') });
 
 const ETH_ADDRESS_RE = /^0x[a-fA-F0-9]{40}$/;
 const HL_INFO_URL = 'https://api.hyperliquid.xyz/info';
+const AUTH_STORE_PATH = path.resolve(__dirname, '.dashboard_auth.json');
+const SESSION_TTL_MS = 12 * 60 * 60 * 1000; // 12 小时有效期
+const SESSION_SIGNING_KEY = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+
+const ALLOWED_ACTIONS = new Set(['deploy', 'emergency', 'restart'] as const);
+type AllowedAction = 'deploy' | 'emergency' | 'restart';
+
+interface ActionTaskState {
+  id: string;
+  action: AllowedAction;
+  status: 'running' | 'succeeded' | 'failed';
+  startedAt: string;
+  finishedAt: string | null;
+  exitCode: number | null;
+  outputLines: string[];
+}
+
+interface StoredFallbackAuth {
+  salt: string;
+  hash: string;
+}
+
+const loginFailures = new Map<string, { count: number; blockedUntil: number }>();
+let currentTask: ActionTaskState | null = null;
 
 function readEnvSnapshot(): Record<string, string> {
   const envPath = path.resolve(__dirname, '.env');
@@ -33,6 +59,95 @@ function isPlaceholder(val: string | undefined): boolean {
   if (!val) return true;
   const trimmed = val.trim();
   return trimmed === '' || trimmed.includes('您的') || trimmed.includes('请填入') || trimmed.includes('example');
+}
+
+function getConfiguredEnvPassword(): string {
+  const env = readEnvSnapshot();
+  const pw = (env.DASHBOARD_PASSWORD || '').trim();
+  return isPlaceholder(pw) ? '' : pw;
+}
+
+function readFallbackAuth(): StoredFallbackAuth | null {
+  if (!fs.existsSync(AUTH_STORE_PATH)) return null;
+  try {
+    const raw = JSON.parse(fs.readFileSync(AUTH_STORE_PATH, 'utf-8')) as Partial<StoredFallbackAuth>;
+    if (typeof raw.salt === 'string' && typeof raw.hash === 'string' && raw.salt && raw.hash) {
+      return { salt: raw.salt, hash: raw.hash };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function verifyPasswordConstantTime(candidate: string, expected: string): boolean {
+  const a = crypto.createHash('sha256').update(candidate).digest();
+  const b = crypto.createHash('sha256').update(expected).digest();
+  return crypto.timingSafeEqual(a, b);
+}
+
+function verifyScryptHash(candidate: string, stored: StoredFallbackAuth): boolean {
+  try {
+    const derived = crypto.scryptSync(candidate, stored.salt, 64);
+    const expected = Buffer.from(stored.hash, 'hex');
+    if (derived.length !== expected.length) return false;
+    return crypto.timingSafeEqual(derived, expected);
+  } catch {
+    return false;
+  }
+}
+
+function issueSessionToken(): { token: string; expiresAt: string } {
+  const expMs = Date.now() + SESSION_TTL_MS;
+  const payload = Buffer.from(
+    JSON.stringify({ exp: expMs, nonce: crypto.randomBytes(12).toString('hex') }),
+    'utf-8',
+  ).toString('base64url');
+  const sig = crypto.createHmac('sha256', SESSION_SIGNING_KEY).update(payload).digest('base64url');
+  return {
+    token: `${payload}.${sig}`,
+    expiresAt: new Date(expMs).toISOString(),
+  };
+}
+
+function verifySessionToken(token: string): boolean {
+  const parts = token.split('.');
+  if (parts.length !== 2) return false;
+  const [payload, sig] = parts;
+  if (!payload || !sig) return false;
+
+  const expectedSig = crypto.createHmac('sha256', SESSION_SIGNING_KEY).update(payload).digest('base64url');
+  const sigBuf = Buffer.from(sig);
+  const expectedBuf = Buffer.from(expectedSig);
+  if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
+    return false;
+  }
+
+  try {
+    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf-8')) as { exp?: number };
+    return typeof parsed.exp === 'number' && parsed.exp > Date.now();
+  } catch {
+    return false;
+  }
+}
+
+function requireAuth(req: express.Request, res: express.Response, next: express.NextFunction): void {
+  const authHeader = req.headers.authorization || '';
+  const match = /^Bearer\s+(.+)$/i.exec(authHeader.trim());
+  const token = match ? match[1].trim() : '';
+  if (!token || !verifySessionToken(token)) {
+    res.status(401).json({ error: '未登录或登录已过期，请先输入访问密码' });
+    return;
+  }
+  next();
+}
+
+function resolvePythonExecutable(): string {
+  const unixVenv = path.resolve(__dirname, 'venv', 'bin', 'python');
+  if (fs.existsSync(unixVenv)) return unixVenv;
+  const winVenv = path.resolve(__dirname, 'venv', 'Scripts', 'python.exe');
+  if (fs.existsSync(winVenv)) return winVenv;
+  return 'python3';
 }
 
 function readTailLines(filePath: string, maxLines = 120): string[] {
@@ -75,10 +190,91 @@ function readBotState(): { botState: Record<string, unknown> | null; botStateUpd
 
 async function createServer() {
   const app = express();
-  app.use(express.json());
+  app.use(express.json({ limit: '64kb' }));
 
-  // Strictly read-only status endpoint: NEVER exposes private keys, bot tokens, or RPC API keys
-  app.get('/api/status', (_req, res) => {
+  // Public auth status check (exposes zero secrets or trading data)
+  app.get('/api/auth/state', (_req, res) => {
+    const envPw = getConfiguredEnvPassword();
+    const hasEnvPassword = envPw.length > 0;
+    const hasFallback = Boolean(readFallbackAuth());
+    res.json({
+      envPasswordConfigured: hasEnvPassword,
+      needsSetup: !hasEnvPassword && !hasFallback,
+    });
+  });
+
+  // First-run fallback password claim (locked immediately once claimed or when DASHBOARD_PASSWORD is set in .env)
+  app.post('/api/auth/setup', (req, res) => {
+    if (getConfiguredEnvPassword().length > 0) {
+      res.status(403).json({ error: '服务器 .env 已配置 DASHBOARD_PASSWORD，请直接登录' });
+      return;
+    }
+    if (readFallbackAuth()) {
+      res.status(403).json({ error: '初始化密码已设置，请直接输入密码登录' });
+      return;
+    }
+
+    const password = typeof req.body?.password === 'string' ? req.body.password.trim() : '';
+    if (password.length < 6 || password.length > 128) {
+      res.status(400).json({ error: '请设置 6 至 128 位的强访问密码' });
+      return;
+    }
+
+    const salt = crypto.randomBytes(16).toString('hex');
+    const hash = crypto.scryptSync(password, salt, 64).toString('hex');
+    fs.writeFileSync(AUTH_STORE_PATH, JSON.stringify({ salt, hash }), { encoding: 'utf-8', mode: 0o600 });
+
+    const session = issueSessionToken();
+    res.json(session);
+  });
+
+  // Password login with constant-time comparison and per-IP failure throttling
+  app.post('/api/auth/login', (req, res) => {
+    const clientIp = req.ip || 'unknown';
+    const now = Date.now();
+    const record = loginFailures.get(clientIp);
+    if (record && record.blockedUntil > now) {
+      const waitSec = Math.ceil((record.blockedUntil - now) / 1000);
+      res.status(429).json({ error: `密码连续错误次数过多，请 ${waitSec} 秒后再试` });
+      return;
+    }
+
+    const password = typeof req.body?.password === 'string' ? req.body.password.trim() : '';
+    if (!password) {
+      res.status(400).json({ error: '请输入访问密码' });
+      return;
+    }
+
+    const envPw = getConfiguredEnvPassword();
+    let valid = false;
+    if (envPw.length > 0) {
+      valid = verifyPasswordConstantTime(password, envPw);
+    } else {
+      const fallback = readFallbackAuth();
+      if (!fallback) {
+        res.status(400).json({ error: '尚未设置访问密码，请先完成首次密码设置' });
+        return;
+      }
+      valid = verifyScryptHash(password, fallback);
+    }
+
+    if (!valid) {
+      const nextCount = (record?.count || 0) + 1;
+      loginFailures.set(clientIp, {
+        count: nextCount,
+        blockedUntil: nextCount >= 8 ? now + 5 * 60 * 1000 : 0,
+      });
+      res.status(401).json({ error: '密码错误，拒绝访问' });
+      return;
+    }
+
+    loginFailures.delete(clientIp);
+    const session = issueSessionToken();
+    res.json(session);
+  });
+
+  // Strictly authenticated & read-only status endpoint (NEVER exposes private keys, tokens, or raw RPC URLs)
+  app.get('/api/status', requireAuth, (_req, res) => {
     const env = readEnvSnapshot();
     const envPath = path.resolve(__dirname, '.env');
     const logPath = path.resolve(__dirname, 'bot.log');
@@ -109,6 +305,7 @@ async function createServer() {
       config: {
         dryRun: (env.DRY_RUN || 'true').toLowerCase() === 'true',
         pollIntervalSeconds: Number(env.POLL_INTERVAL_SECONDS) || 30,
+        hasDashboardPassword: getConfiguredEnvPassword().length > 0,
         rpcConfigured: Boolean(rpcUrl) && !rpcUrl.includes('eth-mainnet'),
         rpcIsEthMainnetError: rpcUrl.includes('eth-mainnet'),
         hasArbPrivateKey,
@@ -134,8 +331,8 @@ async function createServer() {
     });
   });
 
-  // Read-only Hyperliquid Info API proxy (strictly validated 0x address + hardcoded HL endpoint)
-  app.get('/api/live-hl', async (req, res) => {
+  // Authenticated & read-only Hyperliquid Info API proxy
+  app.get('/api/live-hl', requireAuth, async (req, res) => {
     const env = readEnvSnapshot();
     const { botState } = readBotState();
     const stateWalletAddr = typeof botState?.wallet_address === 'string' ? botState.wallet_address : '';
@@ -238,6 +435,86 @@ async function createServer() {
     } finally {
       clearTimeout(timer);
     }
+  });
+
+  // Authenticated action status & single-flight Python ops launcher (zero shell interpolation)
+  app.get('/api/actions/status', requireAuth, (_req, res) => {
+    res.json({ task: currentTask });
+  });
+
+  app.post('/api/actions/run', requireAuth, (req, res) => {
+    const rawAction = typeof req.body?.action === 'string' ? req.body.action.trim() : '';
+    if (!ALLOWED_ACTIONS.has(rawAction as AllowedAction)) {
+      res.status(400).json({ error: '无效的操作指令，仅允许 deploy / emergency / restart' });
+      return;
+    }
+    const action = rawAction as AllowedAction;
+
+    if (currentTask && currentTask.status === 'running') {
+      res.status(409).json({ error: `当前正在执行「${currentTask.action}」任务，请等待其完成后再操作` });
+      return;
+    }
+
+    const pythonBin = resolvePythonExecutable();
+    const opsScript = path.resolve(__dirname, 'ops.py');
+    if (!fs.existsSync(opsScript)) {
+      res.status(500).json({ error: '服务器缺少 ops.py 控制脚本' });
+      return;
+    }
+
+    const task: ActionTaskState = {
+      id: crypto.randomBytes(8).toString('hex'),
+      action,
+      status: 'running',
+      startedAt: new Date().toISOString(),
+      finishedAt: null,
+      exitCode: null,
+      outputLines: [`▶ 正在启动 Python 执行器: ${action} ...`],
+    };
+    currentTask = task;
+
+    const child = spawn(pythonBin, ['-u', opsScript, action], {
+      cwd: __dirname,
+      shell: false,
+      env: process.env,
+    });
+
+    const appendLines = (chunk: Buffer) => {
+      const lines = chunk
+        .toString('utf-8')
+        .split(/\r?\n/)
+        .map((l) => l.trimEnd())
+        .filter((l) => l.length > 0);
+      if (lines.length === 0) return;
+      task.outputLines = [...task.outputLines, ...lines].slice(-160);
+    };
+
+    child.stdout.on('data', appendLines);
+    child.stderr.on('data', appendLines);
+
+    const killTimer = setTimeout(() => {
+      if (task.status === 'running') {
+        task.outputLines = [...task.outputLines, '⏱️ 执行超时（超过 6 分钟），已终止进程。'].slice(-160);
+        child.kill('SIGTERM');
+      }
+    }, 6 * 60 * 1000);
+
+    child.on('error', (err) => {
+      clearTimeout(killTimer);
+      task.status = 'failed';
+      task.finishedAt = new Date().toISOString();
+      task.exitCode = -1;
+      task.outputLines = [...task.outputLines, `❌ 无法启动执行进程: ${err.message}`].slice(-160);
+    });
+
+    child.on('close', (code) => {
+      clearTimeout(killTimer);
+      task.exitCode = code ?? -1;
+      task.status = code === 0 ? 'succeeded' : 'failed';
+      task.finishedAt = new Date().toISOString();
+    });
+
+    res.status(202).json({ task });
   });
 
   const isProd = process.env.NODE_ENV === 'production';

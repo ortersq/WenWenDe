@@ -6,3 +6,7 @@ coverage/
 *.log
 .env*
 !.env.example
+.dashboard_auth.json
+bot_state.json*
+venv/
+

@@ -1,6 +1,17 @@
 import React, { useState, useMemo } from 'react';
-import { RefreshCw, AlertTriangle, CheckCircle2, XCircle, Search, Terminal } from 'lucide-react';
-import type { LiveHlResponse, ServerStatusResponse } from '../types/terminal';
+import {
+  RefreshCw,
+  AlertTriangle,
+  CheckCircle2,
+  XCircle,
+  Search,
+  Terminal,
+  Play,
+  ShieldAlert,
+  RotateCcw,
+  Lock,
+} from 'lucide-react';
+import type { ActionName, ActionTaskState, LiveHlResponse, ServerStatusResponse } from '../types/terminal';
 
 interface MonitorViewProps {
   status: ServerStatusResponse | null;
@@ -11,7 +22,42 @@ interface MonitorViewProps {
   onCustomHlAddressChange: (addr: string) => void;
   onLookupHl: (addr: string) => void;
   onRefresh: () => void;
+  onLogout: () => void;
+  actionTask: ActionTaskState | null;
+  actionSubmitting: boolean;
+  actionError: string | null;
+  onClearActionError: () => void;
+  onTriggerAction: (action: ActionName) => Promise<void>;
 }
+
+const ACTION_META: Record<
+  ActionName,
+  {
+    title: string;
+    subtitle: string;
+    confirmText: string;
+    buttonLabel: string;
+  }
+> = {
+  deploy: {
+    title: '一键执行 · 建仓 / 追加投入',
+    subtitle: '未建仓时全自动按 40/40/20 建双池并开空单；已建仓且钱包新转入 USDC 时自动原地加池、补齐保证金、累加初始本金并启动 24 小时守护。',
+    confirmText: '确认执行一键建仓 / 追加资金并启动 24 小时守护机器人？',
+    buttonLabel: '一键执行',
+  },
+  emergency: {
+    title: '黑天鹅 / 极端行情一键避险',
+    subtitle: '立即暂停守护机器人，以市场可成交滑点全平 Hyperliquid 空单、撤出两个 Uniswap V3 LP 并将所有 WETH/USDT0 换回安全 USDC，彻底清零敞口。',
+    confirmText: '高危确认：将立即全平所有合约空单并撤出双池 LP 全部换回 USDC（同时暂停 24 小时机器人）！确定执行吗？',
+    buttonLabel: '一键避险平仓',
+  },
+  restart: {
+    title: '一键重新开始 · 清仓并重开',
+    subtitle: '先安全撤出全部旧池并平掉旧空单，清空旧 NFT 与旧基线后，按当前钱包 + HL 总资金及最新市价重新建双池开空单并重启守护。',
+    confirmText: '确认清空全部现有仓位并按当前总资产与最新市价重新建仓开单吗？',
+    buttonLabel: '一键重新开始',
+  },
+};
 
 export function MonitorView({
   status,
@@ -22,9 +68,16 @@ export function MonitorView({
   onCustomHlAddressChange,
   onLookupHl,
   onRefresh,
+  onLogout,
+  actionTask,
+  actionSubmitting,
+  actionError,
+  onClearActionError,
+  onTriggerAction,
 }: MonitorViewProps) {
   const [addressError, setAddressError] = useState<string | null>(null);
   const [logFilter, setLogFilter] = useState<'all' | 'alerts'>('all');
+  const [pendingConfirm, setPendingConfirm] = useState<ActionName | null>(null);
 
   const cfg = status?.config;
   const botState = status?.botState;
@@ -72,12 +125,21 @@ export function MonitorView({
     onLookupHl(trimmed);
   };
 
+  const handleConfirmExecute = async () => {
+    if (!pendingConfirm) return;
+    const action = pendingConfirm;
+    setPendingConfirm(null);
+    await onTriggerAction(action);
+  };
+
+  const isTaskRunning = actionTask?.status === 'running' || actionSubmitting;
+
   const readinessItems = cfg
     ? [
         {
-          label: '.env 配置文件',
-          ok: status?.envExists ?? false,
-          detail: status?.envExists ? '已创建 .env' : '未创建（需在服务器执行 cp .env.example .env）',
+          label: '.env 访问密码 (DASHBOARD_PASSWORD)',
+          ok: Boolean(cfg.hasDashboardPassword),
+          detail: cfg.hasDashboardPassword ? '已在 .env 中维护访问密码' : '当前使用首次初始化密码（建议写入 .env）',
         },
         {
           label: 'Arbitrum One RPC',
@@ -109,7 +171,7 @@ export function MonitorView({
           ok: Boolean(cfg.ethUsdcNftId && cfg.ethUsdcNftId !== '0'),
           detail: cfg.ethUsdcNftId
             ? `ETH池 #${cfg.ethUsdcNftId}${cfg.usdcUsdtNftId ? ` · 稳定池 #${cfg.usdcUsdtNftId}` : ''}`
-            : '运行 allocate.py 实盘后自动写入',
+            : '待建仓或已避险空仓',
         },
       ]
     : [];
@@ -128,15 +190,25 @@ export function MonitorView({
             对冲监控与实时盈亏看板
           </h1>
         </div>
-        <button
-          type="button"
-          onClick={onRefresh}
-          disabled={loading}
-          className="px-4 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-sm font-semibold transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0 self-start sm:self-auto disabled:opacity-50"
-        >
-          <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
-          {loading ? '同步中...' : '同步最新数据'}
-        </button>
+        <div className="flex items-center gap-2 self-start sm:self-auto">
+          <button
+            type="button"
+            onClick={onLogout}
+            className="px-3.5 py-2 rounded-lg border border-slate-700 hover:bg-slate-800 text-slate-200 text-sm font-medium transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+          >
+            <Lock className="h-3.5 w-3.5" />
+            锁定退出
+          </button>
+          <button
+            type="button"
+            onClick={onRefresh}
+            disabled={loading}
+            className="px-4 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-sm font-semibold transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0 disabled:opacity-50"
+          >
+            <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
+            {loading ? '同步中...' : '同步最新数据'}
+          </button>
+        </div>
       </div>
 
       {/* 高优先级告警 */}
@@ -203,7 +275,7 @@ export function MonitorView({
           <div className="text-xs text-slate-400 font-mono tabular-nums mt-2">
             {uni
               ? `${uni.eth_amt.toFixed(4)} ETH + ${uni.usdc_amt.toFixed(2)} USDC · ${uni.in_range ? '区间内' : '已出圈'}`
-              : '尚未检测到活跃 LP 持仓'}
+              : '当前无活跃 LP 持仓'}
           </div>
         </div>
 
@@ -219,6 +291,156 @@ export function MonitorView({
           </div>
         </div>
       </div>
+
+      {/* 一键策略调度与极端行情控制面板 */}
+      <section id="actions" className="rounded-xl border border-slate-800 bg-slate-900 p-6 space-y-5">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b border-slate-800">
+          <div>
+            <h2 className="text-base font-semibold text-slate-100">一键调度与极端行情应急控制</h2>
+            <p className="text-xs text-slate-400 mt-1">
+              {cfg?.dryRun
+                ? '当前为模拟演练模式 (DRY_RUN=true)，点击执行仅在日志中推演，不会扣费或移动真实资金。'
+                : '当前为实盘真实资金模式 (DRY_RUN=false)，以下操作将真实调用 Arbitrum 链上合约与 Hyperliquid 交易接口。'}
+            </p>
+          </div>
+          <span className="text-xs font-mono text-slate-400">
+            {isTaskRunning ? '后台指令执行中...' : '全流程单线程防误触锁就绪'}
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+          <div className="rounded-lg border border-slate-800 bg-slate-950 p-4 flex flex-col justify-between gap-4">
+            <div className="space-y-1.5">
+              <h3 className="text-sm font-semibold text-emerald-400">{ACTION_META.deploy.title}</h3>
+              <p className="text-xs text-slate-400 leading-relaxed">{ACTION_META.deploy.subtitle}</p>
+            </div>
+            <button
+              type="button"
+              disabled={isTaskRunning}
+              onClick={() => {
+                onClearActionError();
+                setPendingConfirm('deploy');
+              }}
+              className="w-full py-2.5 px-4 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs sm:text-sm font-semibold transition-colors inline-flex items-center justify-center gap-2 whitespace-nowrap disabled:opacity-50"
+            >
+              <Play className="h-4 w-4" />
+              {ACTION_META.deploy.buttonLabel}
+            </button>
+          </div>
+
+          <div className="rounded-lg border border-rose-500/30 bg-slate-950 p-4 flex flex-col justify-between gap-4">
+            <div className="space-y-1.5">
+              <h3 className="text-sm font-semibold text-rose-400">{ACTION_META.emergency.title}</h3>
+              <p className="text-xs text-slate-400 leading-relaxed">{ACTION_META.emergency.subtitle}</p>
+            </div>
+            <button
+              type="button"
+              disabled={isTaskRunning}
+              onClick={() => {
+                onClearActionError();
+                setPendingConfirm('emergency');
+              }}
+              className="w-full py-2.5 px-4 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs sm:text-sm font-semibold transition-colors inline-flex items-center justify-center gap-2 whitespace-nowrap disabled:opacity-50"
+            >
+              <ShieldAlert className="h-4 w-4" />
+              {ACTION_META.emergency.buttonLabel}
+            </button>
+          </div>
+
+          <div className="rounded-lg border border-amber-500/30 bg-slate-950 p-4 flex flex-col justify-between gap-4">
+            <div className="space-y-1.5">
+              <h3 className="text-sm font-semibold text-amber-400">{ACTION_META.restart.title}</h3>
+              <p className="text-xs text-slate-400 leading-relaxed">{ACTION_META.restart.subtitle}</p>
+            </div>
+            <button
+              type="button"
+              disabled={isTaskRunning}
+              onClick={() => {
+                onClearActionError();
+                setPendingConfirm('restart');
+              }}
+              className="w-full py-2.5 px-4 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs sm:text-sm font-semibold transition-colors inline-flex items-center justify-center gap-2 whitespace-nowrap disabled:opacity-50"
+            >
+              <RotateCcw className="h-4 w-4" />
+              {ACTION_META.restart.buttonLabel}
+            </button>
+          </div>
+        </div>
+
+        {/* 二次确认栏 */}
+        {pendingConfirm && (
+          <div
+            role="region"
+            aria-label="操作二次确认"
+            className="rounded-lg border border-amber-500/50 bg-amber-950/30 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
+          >
+            <div className="space-y-1">
+              <p className="text-sm font-semibold text-amber-200">{ACTION_META[pendingConfirm].title}</p>
+              <p className="text-xs text-amber-100/90">{ACTION_META[pendingConfirm].confirmText}</p>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setPendingConfirm(null)}
+                className="px-3.5 py-2 rounded-lg border border-slate-700 hover:bg-slate-800 text-slate-200 text-xs font-medium whitespace-nowrap"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmExecute}
+                className={`px-4 py-2 rounded-lg text-xs font-semibold whitespace-nowrap ${
+                  pendingConfirm === 'emergency'
+                    ? 'bg-rose-600 hover:bg-rose-500 text-white'
+                    : pendingConfirm === 'restart'
+                      ? 'bg-amber-500 hover:bg-amber-400 text-slate-950'
+                      : 'bg-emerald-500 hover:bg-emerald-400 text-slate-950'
+                }`}
+              >
+                确认立即执行
+              </button>
+            </div>
+          </div>
+        )}
+
+        {actionError && (
+          <div role="alert" className="rounded-lg border border-rose-500/40 bg-rose-950/40 p-3 text-xs text-rose-200">
+            指令启动提示：{actionError}
+          </div>
+        )}
+
+        {actionTask && (
+          <div className="rounded-lg border border-slate-800 bg-slate-950 p-4 space-y-2">
+            <div className="flex items-center justify-between gap-3 text-xs">
+              <span className="font-semibold text-slate-200">
+                当前任务：{ACTION_META[actionTask.action].title}
+              </span>
+              <span
+                className={`font-mono ${
+                  actionTask.status === 'running'
+                    ? 'text-amber-400'
+                    : actionTask.status === 'succeeded'
+                      ? 'text-emerald-400'
+                      : 'text-rose-400'
+                }`}
+              >
+                {actionTask.status === 'running'
+                  ? '执行中...'
+                  : actionTask.status === 'succeeded'
+                    ? '执行成功'
+                    : `执行失败 (退出码 ${actionTask.exitCode})`}
+              </span>
+            </div>
+            <div className="max-h-44 overflow-y-auto font-mono text-xs text-slate-300 space-y-1 pt-2 border-t border-slate-800/80">
+              {actionTask.outputLines.map((line, i) => (
+                <div key={i} className="break-all leading-relaxed">
+                  {line}
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+      </section>
 
       {/* 盈亏与仓位逐项拆解表 */}
       <section id="pnl" className="rounded-xl border border-slate-800 bg-slate-900 p-6 space-y-4">
@@ -487,7 +709,7 @@ export function MonitorView({
               <p className="text-xs text-slate-500 max-w-lg">
                 {logFilter === 'alerts'
                   ? '系统运行正常，无熔断或异常记录。'
-                  : '请在服务器 SSH 中运行 allocate.py 与 bot.py 后，此处将每 30 秒自动同步真实链上、盈亏与调仓日志。'}
+                  : '您可以直接点击上方「一键执行」启动部署与守护，此处将每 30 秒自动同步真实链上、盈亏与调仓日志。'}
               </p>
             </div>
           )}

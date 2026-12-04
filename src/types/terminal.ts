@@ -1,6 +1,7 @@
 export interface ServerConfigStatus {
   dryRun: boolean;
   pollIntervalSeconds: number;
+  hasDashboardPassword?: boolean;
   rpcConfigured: boolean;
   rpcIsEthMainnetError: boolean;
   hasArbPrivateKey: boolean;
@@ -114,3 +115,21 @@ export interface LiveHlResponse {
     liquidationPx: number | null;
   } | null;
 }
+
+export interface AuthStateResponse {
+  envPasswordConfigured: boolean;
+  needsSetup: boolean;
+}
+
+export type ActionName = 'deploy' | 'emergency' | 'restart';
+
+export interface ActionTaskState {
+  id: string;
+  action: ActionName;
+  status: 'running' | 'succeeded' | 'failed';
+  startedAt: string;
+  finishedAt: string | null;
+  exitCode: number | null;
+  outputLines: string[];
+}
+

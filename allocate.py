@@ -71,6 +71,7 @@ def format_hl_px(px: float, sz_decimals: int) -> float:
 
 
 def full_autonomous_allocate() -> None:
+    load_dotenv(override=True)
     logger.info("==========================================================")
     logger.info("🚀 启动【多策略资金智能分配与链上自动建仓引擎】")
     logger.info("==========================================================")

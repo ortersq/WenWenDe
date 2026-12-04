@@ -90,6 +90,7 @@ def format_hl_px(px: float, sz_decimals: int) -> float:
 
 class AutonomousHedgedLPBot:
     def __init__(self) -> None:
+        load_dotenv(override=True)
         self.dry_run = os.getenv("DRY_RUN", "true").lower() == "true"
         self.poll_interval = int(os.getenv("POLL_INTERVAL_SECONDS", "30"))
         self.eth_usdc_nft_id = int(os.getenv("ETH_USDC_NFT_ID", "0") or "0")

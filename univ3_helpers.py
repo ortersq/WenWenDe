@@ -164,6 +164,31 @@ POS_MANAGER_ABI = [
             {
                 "components": [
                     {"internalType": "uint256", "name": "tokenId", "type": "uint256"},
+                    {"internalType": "uint256", "name": "amount0Desired", "type": "uint256"},
+                    {"internalType": "uint256", "name": "amount1Desired", "type": "uint256"},
+                    {"internalType": "uint256", "name": "amount0Min", "type": "uint256"},
+                    {"internalType": "uint256", "name": "amount1Min", "type": "uint256"},
+                    {"internalType": "uint256", "name": "deadline", "type": "uint256"},
+                ],
+                "internalType": "struct INonfungiblePositionManager.IncreaseLiquidityParams",
+                "name": "params",
+                "type": "tuple",
+            }
+        ],
+        "name": "increaseLiquidity",
+        "outputs": [
+            {"internalType": "uint128", "name": "liquidity", "type": "uint128"},
+            {"internalType": "uint256", "name": "amount0", "type": "uint256"},
+            {"internalType": "uint256", "name": "amount1", "type": "uint256"},
+        ],
+        "stateMutability": "payable",
+        "type": "function",
+    },
+    {
+        "inputs": [
+            {
+                "components": [
+                    {"internalType": "uint256", "name": "tokenId", "type": "uint256"},
                     {"internalType": "uint128", "name": "liquidity", "type": "uint128"},
                     {"internalType": "uint256", "name": "amount0Min", "type": "uint256"},
                     {"internalType": "uint256", "name": "amount1Min", "type": "uint256"},
@@ -472,6 +497,62 @@ def mint_v3_position(
     return token_id
 
 
+def increase_v3_position(
+    w3: Web3,
+    account: Any,
+    token_id: int,
+    token0: str,
+    token1: str,
+    amount0_desired: int,
+    amount1_desired: int,
+    dry_run: bool = False,
+) -> Tuple[int, int]:
+    """向已有 Uniswap V3 LP NFT 原地追加流动性"""
+    token0 = Web3.to_checksum_address(token0)
+    token1 = Web3.to_checksum_address(token1)
+    if int(token0, 16) > int(token1, 16):
+        raise ValueError("token0 必须按地址小于 token1")
+
+    if not dry_run:
+        bal0, _ = get_erc20_balance(w3, token0, account.address)
+        bal1, _ = get_erc20_balance(w3, token1, account.address)
+        amount0_desired = min(amount0_desired, bal0)
+        amount1_desired = min(amount1_desired, bal1)
+
+    if amount0_desired <= 0 and amount1_desired <= 0:
+        raise RuntimeError("追加 LP 的代币余额为 0")
+
+    ensure_allowance(w3, account, token0, UNISWAP_V3_POS_MANAGER, amount0_desired, dry_run=dry_run)
+    ensure_allowance(w3, account, token1, UNISWAP_V3_POS_MANAGER, amount1_desired, dry_run=dry_run)
+
+    amount0_min = int(amount0_desired * 0.75)
+    amount1_min = int(amount1_desired * 0.75)
+    deadline = int(time.time()) + 600
+    pos_mgr = w3.eth.contract(address=UNISWAP_V3_POS_MANAGER, abi=POS_MANAGER_ABI)
+    inc_params = (
+        int(token_id),
+        int(amount0_desired),
+        int(amount1_desired),
+        int(amount0_min),
+        int(amount1_min),
+        deadline,
+    )
+
+    if dry_run:
+        logger.info(f"[DRY_RUN] IncreaseLiquidity LP #{token_id} amt0={amount0_desired}, amt1={amount1_desired}")
+        return amount0_desired, amount1_desired
+
+    receipt = send_tx(w3, account, pos_mgr.functions.increaseLiquidity(inc_params), dry_run=False)
+    logs = pos_mgr.events.IncreaseLiquidity().process_receipt(receipt)
+    if logs:
+        added0 = int(logs[0]["args"]["amount0"])
+        added1 = int(logs[0]["args"]["amount1"])
+        logger.info(f"✅ 成功向 LP #{token_id} 追加流动性: amt0={added0}, amt1={added1}")
+        return added0, added1
+    logger.info(f"✅ 成功向 LP #{token_id} 追加流动性")
+    return amount0_desired, amount1_desired
+
+
 def get_uniswap_position_details(w3: Web3, token_id: int) -> Dict[str, Any]:
     pos_mgr = w3.eth.contract(address=UNISWAP_V3_POS_MANAGER, abi=POS_MANAGER_ABI)
     factory = w3.eth.contract(address=UNISWAP_V3_FACTORY, abi=FACTORY_ABI)
@@ -563,23 +644,33 @@ def get_uniswap_position_details(w3: Web3, token_id: int) -> Dict[str, Any]:
     }
 
 
-def close_and_collect_position(w3: Web3, account: Any, token_id: int, dry_run: bool = False) -> Tuple[int, int]:
+def close_and_collect_position(
+    w3: Web3, account: Any, token_id: int, dry_run: bool = False, min_ratio: float = 0.88
+) -> Tuple[int, int]:
     """撤出 100% 流动性并领取全部本金与手续费回钱包"""
     details = get_uniswap_position_details(w3, token_id)
     pos_mgr = w3.eth.contract(address=UNISWAP_V3_POS_MANAGER, abi=POS_MANAGER_ABI)
 
     if details["liquidity"] > 0:
-        amt0_min = int(details["amount0_raw"] * 0.95)
-        amt1_min = int(details["amount1_raw"] * 0.95)
+        amt0_min = int(details["amount0_raw"] * min_ratio)
+        amt1_min = int(details["amount1_raw"] * min_ratio)
         deadline = int(time.time()) + 600
         dec_params = (int(token_id), int(details["liquidity"]), amt0_min, amt1_min, deadline)
         logger.info(f"📤 正在从 LP #{token_id} 撤出 100% 流动性 (liquidity={details['liquidity']})...")
         send_tx(w3, account, pos_mgr.functions.decreaseLiquidity(dec_params), dry_run=dry_run)
 
-    max_u128 = (2 ** 128) - 1
-    collect_params = (int(token_id), account.address, max_u128, max_u128)
-    logger.info(f"💰 正在领取 LP #{token_id} 全部本金与累计手续费...")
-    send_tx(w3, account, pos_mgr.functions.collect(collect_params), dry_run=dry_run)
+    has_collectable = (
+        details["liquidity"] > 0
+        or details["unclaimed_fees0"] > 0
+        or details["unclaimed_fees1"] > 0
+    )
+    if has_collectable:
+        max_u128 = (2 ** 128) - 1
+        collect_params = (int(token_id), account.address, max_u128, max_u128)
+        logger.info(f"💰 正在领取 LP #{token_id} 全部本金与累计手续费...")
+        send_tx(w3, account, pos_mgr.functions.collect(collect_params), dry_run=dry_run)
+    else:
+        logger.info(f"ℹ️ LP #{token_id} 流动性与待领手续费均为 0，跳过领取。")
 
     if dry_run:
         return details["amount0_raw"], details["amount1_raw"]

@@ -1,0 +1,548 @@
+# -*- coding: utf-8 -*-
+"""
+一键全生命周期调度引擎 (ops.py)
+提供三种安全、原子化的一键执行模式：
+  1. deploy    : 一键执行（无仓位时自动全额建仓；已有仓位且钱包新转入 USDC 时自动 40/40/20 原地追加资金并重启守护）
+  2. emergency : 黑天鹅/极端行情一键避险（立即停止机器人 -> 市价平掉 HL 空单 -> 撤出双池 LP -> 全部兑换回安全 USDC）
+  3. restart   : 一键重新开始（清理旧仓位与旧空单 -> 重置基线 -> 按当前总资金重新建仓并启动 24h 守护）
+"""
+
+import os
+import sys
+import time
+import shutil
+import logging
+import subprocess
+from datetime import datetime, timezone
+from decimal import Decimal, ROUND_DOWN
+from typing import Dict, Any, Tuple
+from dotenv import load_dotenv
+
+import eth_account
+from web3 import Web3
+from hyperliquid.info import Info
+from hyperliquid.exchange import Exchange
+from hyperliquid.utils import constants
+
+from univ3_helpers import (
+    ARB_CHAIN_ID,
+    ARB_USDC,
+    ARB_USDT,
+    ARB_WETH,
+    get_erc20_balance,
+    deposit_usdc_to_hyperliquid,
+    get_pool_state,
+    compute_ticks_for_range,
+    compute_optimal_token0_value_fraction,
+    swap_exact_input_single,
+    mint_v3_position,
+    increase_v3_position,
+    get_uniswap_position_details,
+    close_and_collect_position,
+    update_env_file,
+    write_state_atomic,
+)
+from allocate import full_autonomous_allocate
+from bot import AutonomousHedgedLPBot, send_tg
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    handlers=[logging.FileHandler("bot.log", encoding="utf-8"), logging.StreamHandler(sys.stdout)],
+)
+logger = logging.getLogger("OpsController")
+
+
+def _is_placeholder(val: str) -> bool:
+    v = val.strip()
+    return not v or "您的" in v or "请填入" in v or "example" in v.lower()
+
+
+def _round_sz(sz: float, sz_decimals: int) -> float:
+    d = Decimal(str(abs(sz))).quantize(Decimal(10) ** (-sz_decimals), rounding=ROUND_DOWN)
+    return float(d)
+
+
+def _format_hl_px(px: float, sz_decimals: int) -> float:
+    if px >= 10000:
+        return float(round(float(f"{px:.5g}")))
+    sig_px = float(f"{px:.5g}")
+    return round(sig_px, max(0, 6 - sz_decimals))
+
+
+def stop_daemon_if_running() -> None:
+    if not shutil.which("pm2"):
+        logger.info("ℹ️ 当前环境未安装 PM2，跳过进程暂停。")
+        return
+    res = subprocess.run(["pm2", "stop", "hedged-lp-bot"], capture_output=True, text=True, check=False)
+    if res.returncode == 0:
+        logger.info("⏸️ 已暂停 24 小时守护进程 (hedged-lp-bot)，防止操作冲突。")
+        time.sleep(1.5)
+
+
+def start_daemon_if_available() -> None:
+    if not shutil.which("pm2"):
+        logger.info("ℹ️ 当前环境未安装 PM2，请手动运行 python3 bot.py 启动守护。")
+        return
+    res = subprocess.run(["pm2", "restart", "hedged-lp-bot"], capture_output=True, text=True, check=False)
+    if res.returncode != 0:
+        logger.info("🚀 首次注册并启动 PM2 守护进程 hedged-lp-bot...")
+        start_res = subprocess.run(
+            ["pm2", "start", "bot.py", "-f", "--interpreter", sys.executable, "--name", "hedged-lp-bot"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if start_res.returncode != 0:
+            logger.warning(f"⚠️ PM2 启动 hedged-lp-bot 返回异常: {start_res.stderr or start_res.stdout}")
+            return
+    subprocess.run(["pm2", "save"], capture_output=True, text=True, check=False)
+    logger.info("✅ 24 小时守护机器人 (hedged-lp-bot) 已在后台运行并固化。")
+
+
+def _build_clients() -> Dict[str, Any]:
+    load_dotenv(override=True)
+    dry_run = os.getenv("DRY_RUN", "true").lower() == "true"
+    rpc_url = os.getenv("ARBITRUM_RPC_URL", "https://arb1.arbitrum.io/rpc").strip()
+    if "eth-mainnet" in rpc_url:
+        raise RuntimeError("ARBITRUM_RPC_URL 不能为 eth-mainnet，请使用 Arbitrum One RPC")
+
+    priv_key = os.getenv("ARBITRUM_PRIVATE_KEY", "").strip()
+    if _is_placeholder(priv_key):
+        raise RuntimeError("未配置 ARBITRUM_PRIVATE_KEY")
+
+    w3 = Web3(Web3.HTTPProvider(rpc_url, request_kwargs={"timeout": 20}))
+    if not w3.is_connected() or w3.eth.chain_id != ARB_CHAIN_ID:
+        raise RuntimeError("无法连接 Arbitrum One (chainId=42161) RPC")
+
+    arb_account = eth_account.Account.from_key(priv_key)
+    hl_main_raw = os.getenv("HL_MAIN_ADDRESS", "").strip()
+    hl_main_addr = arb_account.address if _is_placeholder(hl_main_raw) else Web3.to_checksum_address(hl_main_raw)
+
+    hl_agent_key = os.getenv("HL_AGENT_PRIVATE_KEY", "").strip()
+    if _is_placeholder(hl_agent_key):
+        if hl_main_addr.lower() != arb_account.address.lower():
+            raise RuntimeError("分离钱包模式必须在 .env 中配置 HL_AGENT_PRIVATE_KEY")
+        exchange = Exchange(arb_account, constants.MAINNET_API_URL)
+    else:
+        agent_acc = eth_account.Account.from_key(hl_agent_key)
+        exchange = Exchange(agent_acc, constants.MAINNET_API_URL, account_address=hl_main_addr)
+
+    info = Info(constants.MAINNET_API_URL, skip_ws=True)
+    meta_and_ctxs = info.meta_and_asset_ctxs()
+    universe = meta_and_ctxs[0]["universe"]
+    eth_idx = next(i for i, a in enumerate(universe) if a["name"] == "ETH")
+    eth_sz_decimals = int(universe[eth_idx]["szDecimals"])
+    mark_px = float(meta_and_ctxs[1][eth_idx]["markPx"])
+
+    return {
+        "dry_run": dry_run,
+        "w3": w3,
+        "arb_account": arb_account,
+        "hl_main_addr": hl_main_addr,
+        "info": info,
+        "exchange": exchange,
+        "eth_sz_decimals": eth_sz_decimals,
+        "mark_px": mark_px,
+    }
+
+
+def _close_hl_eth_position(ctx: Dict[str, Any], slippage: float) -> None:
+    dry_run = ctx["dry_run"]
+    info: Info = ctx["info"]
+    exchange: Exchange = ctx["exchange"]
+    hl_main_addr: str = ctx["hl_main_addr"]
+    sz_dec: int = ctx["eth_sz_decimals"]
+    mark_px: float = ctx["mark_px"]
+
+    user_state = info.user_state(hl_main_addr)
+    eth_szi = 0.0
+    for p in user_state.get("assetPositions", []):
+        pos = p.get("position", {})
+        if pos.get("coin") == "ETH":
+            eth_szi = float(pos.get("szi", 0.0))
+            break
+
+    if abs(eth_szi) < (10 ** (-sz_dec)):
+        logger.info("ℹ️ Hyperliquid 当前无 ETH 永续持仓，跳过平仓。")
+        return
+
+    is_buy = eth_szi < 0
+    sz = _round_sz(abs(eth_szi), sz_dec)
+    raw_px = mark_px * (1 + slippage) if is_buy else mark_px * (1 - slippage)
+    limit_px = _format_hl_px(raw_px, sz_dec)
+
+    if dry_run:
+        logger.info(f"[DRY_RUN] 将在 Hyperliquid {'买入平空' if is_buy else '卖出平多'} {sz} ETH (滑点上限 {slippage*100:.1f}%, 限价=${limit_px})")
+        return
+
+    logger.info(f"⚡ 正在市价级滑点平掉 Hyperliquid ETH 仓位: {sz} ETH (限价=${limit_px})...")
+    res = exchange.order("ETH", is_buy, sz, limit_px, {"limit": {"tif": "Ioc"}}, reduce_only=True)
+    logger.info(f"✅ Hyperliquid 平仓响应: {res}")
+    if res.get("status") != "ok":
+        raise RuntimeError(f"Hyperliquid 平仓失败: {res}")
+    statuses = res.get("response", {}).get("data", {}).get("statuses", [])
+    for st in statuses:
+        if isinstance(st, dict) and "error" in st:
+            raise RuntimeError(f"Hyperliquid 平仓被拒: {st['error']}")
+
+
+def unwind_all_to_usdc(emergency: bool = False) -> Dict[str, Any]:
+    """安全撤出所有策略仓位：先平 Hyperliquid 空单 -> 撤双池 LP -> 将 WETH/USDT0 换回安全 USDC"""
+    ctx = _build_clients()
+    dry_run = ctx["dry_run"]
+    w3: Web3 = ctx["w3"]
+    arb_account = ctx["arb_account"]
+    info: Info = ctx["info"]
+    hl_main_addr: str = ctx["hl_main_addr"]
+
+    hl_slip = 0.02 if emergency else max(float(os.getenv("MAX_SLIPPAGE", "0.005")), 0.008)
+    swap_slip = 0.015 if emergency else max(float(os.getenv("MAX_SLIPPAGE", "0.005")), 0.008)
+    min_ratio = 0.75 if emergency else 0.88
+
+    # 1. 先平 Hyperliquid 空单，避免撤出 LP 后出现反向裸空/强平风险
+    _close_hl_eth_position(ctx, slippage=hl_slip)
+
+    # 2. 撤出策略二 (WETH/USDC) 与策略一 (USDC/USDT0) LP 并领取全部本金与手续费
+    eth_nft_id = int(os.getenv("ETH_USDC_NFT_ID", "0") or "0")
+    stable_nft_id = int(os.getenv("USDC_USDT_NFT_ID", "0") or "0")
+
+    if eth_nft_id > 0:
+        try:
+            close_and_collect_position(w3, arb_account, eth_nft_id, dry_run=dry_run, min_ratio=min_ratio)
+        except Exception as e:
+            logger.warning(f"⚠️ 撤出 WETH/USDC LP #{eth_nft_id} 时提示: {e}")
+
+    if stable_nft_id > 0:
+        try:
+            close_and_collect_position(w3, arb_account, stable_nft_id, dry_run=dry_run, min_ratio=min_ratio)
+        except Exception as e:
+            logger.warning(f"⚠️ 撤出 USDC/USDT0 LP #{stable_nft_id} 时提示: {e}")
+
+    # 3. 将钱包中的 WETH 与 USDT0 全部兑换回原生 USDC
+    weth_raw, _ = get_erc20_balance(w3, ARB_WETH, arb_account.address)
+    if weth_raw > 10 ** 14:  # > 0.0001 WETH
+        logger.info(f"🔄 正在将 {weth_raw / 1e18:.6f} WETH 兑换为安全 USDC...")
+        swap_exact_input_single(w3, arb_account, ARB_WETH, ARB_USDC, 500, weth_raw, max_slippage=swap_slip, dry_run=dry_run)
+
+    usdt_raw, usdt_dec = get_erc20_balance(w3, ARB_USDT, arb_account.address)
+    if usdt_raw > 10 ** (usdt_dec - 1):  # > 0.1 USDT0
+        logger.info(f"🔄 正在将 {usdt_raw / (10 ** usdt_dec):.4f} USDT0 兑换为安全 USDC...")
+        swap_exact_input_single(w3, arb_account, ARB_USDT, ARB_USDC, 100, usdt_raw, max_slippage=swap_slip, dry_run=dry_run)
+
+    # 4. 读取最新安全港余额并更新 .env / bot_state.json
+    if not dry_run:
+        update_env_file({"ETH_USDC_NFT_ID": "", "USDC_USDT_NFT_ID": ""})
+        os.environ["ETH_USDC_NFT_ID"] = ""
+        os.environ["USDC_USDT_NFT_ID"] = ""
+
+    usdc_raw, usdc_dec = get_erc20_balance(w3, ARB_USDC, arb_account.address)
+    usdt_after_raw, _ = get_erc20_balance(w3, ARB_USDT, arb_account.address)
+    weth_after_raw, _ = get_erc20_balance(w3, ARB_WETH, arb_account.address)
+    arb_usdc = usdc_raw / (10 ** usdc_dec)
+    arb_usdt = usdt_after_raw / (10 ** usdt_dec)
+    arb_weth = weth_after_raw / 1e18
+    arb_gas = w3.eth.get_balance(arb_account.address) / 1e18
+
+    user_state = info.user_state(hl_main_addr)
+    hl_val = float(user_state["marginSummary"]["accountValue"])
+
+    idle_total = arb_usdc + arb_usdt + arb_weth * ctx["mark_px"]
+    total_portfolio = hl_val + idle_total
+    init_cap_raw = os.getenv("INITIAL_CAPITAL_USD", "").strip()
+    baseline = float(init_cap_raw) if init_cap_raw else total_portfolio
+    net_pnl = total_portfolio - baseline
+    net_pct = (net_pnl / baseline * 100.0) if baseline > 0 else 0.0
+
+    if emergency:
+        write_state_atomic(
+            {
+                "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "mode": "DRY_RUN" if dry_run else "LIVE",
+                "status": "emergency_stopped",
+                "wallet_address": hl_main_addr,
+                "guard_status": "EMERGENCY_EXIT",
+                "effective_threshold_usd": float(os.getenv("REBALANCE_THRESHOLD_USD", "15.0")),
+                "trades_24h": 0,
+                "pnl": {
+                    "initial_capital_usd": round(baseline, 2),
+                    "total_portfolio_usd": round(total_portfolio, 2),
+                    "net_pnl_usd": round(net_pnl, 2),
+                    "net_pnl_pct": round(net_pct, 2),
+                    "total_unclaimed_fees_usd": 0.0,
+                    "eth_lp_fees_usd": 0.0,
+                    "stable_pool_fees_usd": 0.0,
+                    "hl_unrealized_pnl_usd": 0.0,
+                    "arb_gas_eth": round(arb_gas, 5),
+                    "arb_idle_usdc": round(arb_usdc, 2),
+                    "arb_idle_usdt": round(arb_usdt, 2),
+                    "arb_idle_weth": round(arb_weth, 6),
+                    "arb_idle_total_usd": round(idle_total, 2),
+                },
+                "uniswap": None,
+                "stable_pool": None,
+                "hyperliquid": {
+                    "account_val": round(hl_val, 2),
+                    "margin_ratio_pct": 0.0,
+                    "eth_szi": 0.0,
+                    "entry_px": 0.0,
+                    "unrealized_pnl": 0.0,
+                    "liquidation_px": None,
+                    "mark_px": round(ctx["mark_px"], 2),
+                    "annual_funding_pct": 0.0,
+                },
+                "delta": {"delta_eth": 0.0, "delta_usd": 0.0},
+            }
+        )
+
+    return {
+        "arb_usdc": arb_usdc,
+        "hl_val": hl_val,
+        "total_portfolio": total_portfolio,
+        "dry_run": dry_run,
+    }
+
+
+def _topup_existing_positions(ctx: Dict[str, Any], stable_id: int, eth_id: int) -> None:
+    """当双池已在运行且钱包转入了新的 USDC 时，原地按 40/40/20 追加资金并对齐空单"""
+    dry_run = ctx["dry_run"]
+    w3: Web3 = ctx["w3"]
+    arb_account = ctx["arb_account"]
+    info: Info = ctx["info"]
+    exchange: Exchange = ctx["exchange"]
+    hl_main_addr: str = ctx["hl_main_addr"]
+    mark_px: float = ctx["mark_px"]
+    sz_dec: int = ctx["eth_sz_decimals"]
+
+    usdc_raw, usdc_dec = get_erc20_balance(w3, ARB_USDC, arb_account.address)
+    arb_usdc = usdc_raw / (10 ** usdc_dec)
+    if arb_usdc < 10.0:
+        logger.info(f"ℹ️ 双池已在运行且钱包可用闲置 USDC 仅 {arb_usdc:.2f} (< $10)，直接核对空单并恢复 24h 守护。")
+        return
+
+    logger.info(f"💰 检测到钱包新增闲置 {arb_usdc:.2f} USDC，开始自动按比例原地追加投入...")
+
+    stable_pct = float(os.getenv("ALLOC_STABLE_PCT", "40"))
+    hedged_pct = float(os.getenv("ALLOC_HEDGED_LP_PCT", "40"))
+    margin_pct = float(os.getenv("ALLOC_HL_MARGIN_PCT", "20"))
+    if abs((stable_pct + hedged_pct + margin_pct) - 100.0) > 0.1:
+        raise RuntimeError("ALLOC_* 比例之和必须等于 100")
+
+    add_hl_usd = round(arb_usdc * (margin_pct / 100.0), 2)
+    add_stable_usd = arb_usdc * (stable_pct / 100.0)
+    add_eth_usd = arb_usdc * (hedged_pct / 100.0)
+
+    # 1. 追加 Hyperliquid 保证金（仅当单份 >= $5.5 时跨链；否则保留并检测总保证金）
+    if add_hl_usd >= 5.5 and arb_account.address.lower() == hl_main_addr.lower():
+        before_hl = float(info.user_state(hl_main_addr)["marginSummary"]["accountValue"])
+        if dry_run:
+            deposit_usdc_to_hyperliquid(w3, arb_account, add_hl_usd, dry_run=True)
+        else:
+            deposit_usdc_to_hyperliquid(w3, arb_account, add_hl_usd, dry_run=False)
+            logger.info("等待追加保证金到账 Hyperliquid...")
+            for _ in range(36):
+                time.sleep(5)
+                now_hl = float(info.user_state(hl_main_addr)["marginSummary"]["accountValue"])
+                if now_hl >= before_hl + add_hl_usd * 0.8:
+                    break
+            logger.info(f"✅ Hyperliquid 追加保证金已到账 (当前净值 ${now_hl:.2f})")
+    elif add_hl_usd > 0:
+        logger.info(f"ℹ️ 本次 20% 保证金份额 (${add_hl_usd:.2f}) 低于 HL Bridge2 最低 $5.5 门槛，跳过小额跨链。")
+
+    # 2. 追加策略一：USDC/USDT0
+    stable_det = get_uniswap_position_details(w3, stable_id)
+    pool_st = get_pool_state(w3, ARB_USDC, ARB_USDT, 100)
+    cur_usdc_raw, _ = get_erc20_balance(w3, ARB_USDC, arb_account.address)
+    use_st_raw = int(add_stable_usd * (10 ** usdc_dec)) if dry_run else min(int(add_stable_usd * (10 ** usdc_dec)), cur_usdc_raw)
+
+    if use_st_raw > 1_000_000:
+        if stable_det["in_range"]:
+            tick_l, tick_u = stable_det["tick_lower"], stable_det["tick_upper"]
+            frac_0 = compute_optimal_token0_value_fraction(pool_st["sqrt_p"], tick_l, tick_u)
+            swap_raw = int(use_st_raw * (1.0 - frac_0))
+            keep_usdc_raw = use_st_raw - swap_raw
+            got_usdt_raw = swap_exact_input_single(w3, arb_account, ARB_USDC, ARB_USDT, 100, swap_raw, max_slippage=0.003, dry_run=dry_run)
+            increase_v3_position(w3, arb_account, stable_id, pool_st["token0"], pool_st["token1"], keep_usdc_raw, got_usdt_raw, dry_run=dry_run)
+        else:
+            logger.info("ℹ️ 策略一稳定币池已偏离区间，自动撤出旧池并以新中心价重铸...")
+            close_and_collect_position(w3, arb_account, stable_id, dry_run=dry_run)
+            tick_l, tick_u = compute_ticks_for_range(pool_st["current_tick"], pool_st["tick_spacing"], 0.002)
+            frac_0 = compute_optimal_token0_value_fraction(pool_st["sqrt_p"], tick_l, tick_u)
+            usdc_now, _ = get_erc20_balance(w3, ARB_USDC, arb_account.address)
+            usdt_now, _ = get_erc20_balance(w3, ARB_USDT, arb_account.address)
+            avail_st = min(usdc_now, int((add_stable_usd + stable_det["amount0"] + stable_det["amount1"]) * (10 ** usdc_dec)))
+            swap_raw = max(0, int(avail_st * (1.0 - frac_0)) - usdt_now)
+            got_usdt = swap_exact_input_single(w3, arb_account, ARB_USDC, ARB_USDT, 100, swap_raw, 0.003, dry_run=dry_run) if swap_raw > 500_000 else 0
+            new_st_id = mint_v3_position(w3, arb_account, pool_st["token0"], pool_st["token1"], 100, tick_l, tick_u, avail_st - swap_raw, usdt_now + got_usdt, dry_run=dry_run)
+            if not dry_run:
+                update_env_file({"USDC_USDT_NFT_ID": str(new_st_id)})
+
+    # 3. 追加策略二：WETH/USDC
+    eth_det = get_uniswap_position_details(w3, eth_id)
+    pool_eth = get_pool_state(w3, ARB_WETH, ARB_USDC, 500)
+    if abs(pool_eth["price_1_per_0"] - mark_px) / mark_px > 0.015:
+        raise RuntimeError(f"价差熔断触发：Uniswap=${pool_eth['price_1_per_0']:.2f} vs HL=${mark_px:.2f}，已中止追加。")
+
+    cur_usdc_raw, _ = get_erc20_balance(w3, ARB_USDC, arb_account.address)
+    use_eth_raw = int(add_eth_usd * (10 ** usdc_dec)) if dry_run else min(int(add_eth_usd * (10 ** usdc_dec)), cur_usdc_raw)
+
+    active_eth_id = eth_id
+    if use_eth_raw > 1_000_000:
+        if eth_det["in_range"]:
+            tick_l, tick_u = eth_det["tick_lower"], eth_det["tick_upper"]
+            frac_weth = compute_optimal_token0_value_fraction(pool_eth["sqrt_p"], tick_l, tick_u)
+            swap_raw = int(use_eth_raw * frac_weth)
+            keep_usdc_raw = use_eth_raw - swap_raw
+            got_weth_raw = swap_exact_input_single(w3, arb_account, ARB_USDC, ARB_WETH, 500, swap_raw, max_slippage=0.005, dry_run=dry_run)
+            increase_v3_position(w3, arb_account, eth_id, pool_eth["token0"], pool_eth["token1"], got_weth_raw, keep_usdc_raw, dry_run=dry_run)
+        else:
+            logger.info("ℹ️ 策略二 WETH/USDC 池已出圈，自动撤出旧池并合并新资金重开 ±10% 区间...")
+            close_and_collect_position(w3, arb_account, eth_id, dry_run=dry_run)
+            tick_l, tick_u = compute_ticks_for_range(pool_eth["current_tick"], pool_eth["tick_spacing"], 0.10)
+            frac_weth = compute_optimal_token0_value_fraction(pool_eth["sqrt_p"], tick_l, tick_u)
+            weth_now, _ = get_erc20_balance(w3, ARB_WETH, arb_account.address)
+            usdc_now, _ = get_erc20_balance(w3, ARB_USDC, arb_account.address)
+            total_val = (weth_now / 1e18) * pool_eth["price_1_per_0"] + (usdc_now / 1e6)
+            target_weth_usd = total_val * frac_weth
+            cur_weth_usd = (weth_now / 1e18) * pool_eth["price_1_per_0"]
+            if cur_weth_usd < target_weth_usd - 2.0:
+                sw = min(usdc_now, int((target_weth_usd - cur_weth_usd) * 1e6))
+                weth_now += swap_exact_input_single(w3, arb_account, ARB_USDC, ARB_WETH, 500, sw, 0.005, dry_run=dry_run)
+                usdc_now -= sw
+            elif cur_weth_usd > target_weth_usd + 2.0:
+                sw_weth = min(weth_now, int(((cur_weth_usd - target_weth_usd) / pool_eth["price_1_per_0"]) * 1e18))
+                usdc_now += swap_exact_input_single(w3, arb_account, ARB_WETH, ARB_USDC, 500, sw_weth, 0.005, dry_run=dry_run)
+                weth_now -= sw_weth
+            active_eth_id = mint_v3_position(w3, arb_account, pool_eth["token0"], pool_eth["token1"], 500, tick_l, tick_u, weth_now, usdc_now, dry_run=dry_run)
+            if not dry_run:
+                update_env_file({"ETH_USDC_NFT_ID": str(active_eth_id)})
+
+    # 4. 累加 INITIAL_CAPITAL_USD 基准（防止新增本金被误判为盈利）
+    if not dry_run:
+        old_init = float(os.getenv("INITIAL_CAPITAL_USD", "0") or "0")
+        new_init = round(old_init + arb_usdc, 2)
+        update_env_file({"INITIAL_CAPITAL_USD": f"{new_init:.2f}"})
+        logger.info(f"💾 已更新初始本金基准 INITIAL_CAPITAL_USD: ${old_init:.2f} -> ${new_init:.2f}")
+
+    # 5. 对齐 Hyperliquid ETH 空单
+    lp_now = get_uniswap_position_details(w3, active_eth_id)
+    lp_eth_amt = lp_now["amount0"] if lp_now["token0"] == ARB_WETH else lp_now["amount1"]
+    user_state = info.user_state(hl_main_addr)
+    cur_szi = 0.0
+    for p in user_state.get("assetPositions", []):
+        pos = p.get("position", {})
+        if pos.get("coin") == "ETH":
+            cur_szi = float(pos.get("szi", 0.0))
+            break
+
+    delta_eth = (-lp_eth_amt) - cur_szi
+    if abs(delta_eth) * mark_px >= 10.5:
+        is_buy = delta_eth > 0
+        sz = _round_sz(abs(delta_eth), sz_dec)
+        limit_px = _format_hl_px(mark_px * (1.005 if is_buy else 0.995), sz_dec)
+        if dry_run:
+            logger.info(f"[DRY_RUN] 追加后对齐空单: {'买入平空' if is_buy else '卖出加空'} {sz} ETH")
+        else:
+            exchange.update_leverage(2, "ETH", is_cross=True)
+            res = exchange.order("ETH", is_buy, sz, limit_px, {"limit": {"tif": "Ioc"}}, reduce_only=is_buy)
+            logger.info(f"✅ 追加后 HL 空单对齐结果: {res}")
+
+
+def action_deploy() -> None:
+    logger.info("==========================================================")
+    logger.info("🚀 执行模式 1：【一键智能建仓 / 追加投入并启动守护】")
+    logger.info("==========================================================")
+    stop_daemon_if_running()
+    ctx = _build_clients()
+
+    stable_id = int(os.getenv("USDC_USDT_NFT_ID", "0") or "0")
+    eth_id = int(os.getenv("ETH_USDC_NFT_ID", "0") or "0")
+    has_active_stable = False
+    has_active_eth = False
+
+    if stable_id > 0:
+        try:
+            has_active_stable = get_uniswap_position_details(ctx["w3"], stable_id)["liquidity"] > 0
+        except Exception:
+            pass
+    if eth_id > 0:
+        try:
+            has_active_eth = get_uniswap_position_details(ctx["w3"], eth_id)["liquidity"] > 0
+        except Exception:
+            pass
+
+    if not (has_active_stable and has_active_eth):
+        logger.info("ℹ️ 未检测到完整活跃双池，将运行全自动初始资金分配建仓...")
+        full_autonomous_allocate()
+    else:
+        _topup_existing_positions(ctx, stable_id, eth_id)
+
+    try:
+        AutonomousHedgedLPBot().run_once()
+    except Exception as e:
+        logger.warning(f"⚠️ 同步最新看板状态提示: {e}")
+
+    start_daemon_if_available()
+    logger.info("🎉 一键执行（部署/追加 + 24h 守护）已全部完成！")
+
+
+def action_emergency() -> None:
+    logger.info("==========================================================")
+    logger.info("🚨 执行模式 2：【黑天鹅 / 极端行情一键避险平仓】")
+    logger.info("==========================================================")
+    stop_daemon_if_running()
+    summary = unwind_all_to_usdc(emergency=True)
+    msg = (
+        f"🚨 <b>黑天鹅一键避险平仓完成</b>\n"
+        f"模式: {'模拟 DRY_RUN' if summary['dry_run'] else '实盘已执行'}\n"
+        f"Arbitrum 安全 USDC: ${summary['arb_usdc']:.2f}\n"
+        f"Hyperliquid 现金净值: ${summary['hl_val']:.2f}\n"
+        f"当前无任何 LP 与合约敞口，24h 守护已自动暂停。"
+    )
+    send_tg(msg)
+    logger.info(
+        f"✅ 黑天鹅一键避险完成！当前无敞口总资产=${summary['total_portfolio']:.2f} "
+        f"(Arbitrum USDC=${summary['arb_usdc']:.2f} + HL=${summary['hl_val']:.2f})，守护进程已暂停。"
+    )
+
+
+def action_restart() -> None:
+    logger.info("==========================================================")
+    logger.info("🔄 执行模式 3：【一键重新开始（安全清仓 + 重建新仓）】")
+    logger.info("==========================================================")
+    stop_daemon_if_running()
+    unwind_all_to_usdc(emergency=False)
+
+    load_dotenv(override=True)
+    dry_run = os.getenv("DRY_RUN", "true").lower() == "true"
+    if not dry_run:
+        update_env_file({"ETH_USDC_NFT_ID": "", "USDC_USDT_NFT_ID": "", "INITIAL_CAPITAL_USD": ""})
+        for k in ("ETH_USDC_NFT_ID", "USDC_USDT_NFT_ID", "INITIAL_CAPITAL_USD"):
+            os.environ[k] = ""
+        logger.info("🧹 已清空旧仓位 NFT ID 与旧初始本金，准备按当前总资产与最新市价重新建仓...")
+        full_autonomous_allocate()
+    else:
+        logger.info("[DRY_RUN] 模拟清空旧基线并执行全额重新分配...")
+        full_autonomous_allocate()
+
+    try:
+        AutonomousHedgedLPBot().run_once()
+    except Exception as e:
+        logger.warning(f"⚠️ 同步最新看板状态提示: {e}")
+
+    start_daemon_if_available()
+    logger.info("🎉 一键重新开始全部执行完成！24 小时守护机器人已就位。")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) < 2 or sys.argv[1] not in ("deploy", "emergency", "restart"):
+        print("用法: python3 ops.py [deploy|emergency|restart]")
+        sys.exit(1)
+
+    cmd = sys.argv[1]
+    if cmd == "deploy":
+        action_deploy()
+    elif cmd == "emergency":
+        action_emergency()
+    elif cmd == "restart":
+        action_restart()
