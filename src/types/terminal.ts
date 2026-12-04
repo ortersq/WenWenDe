@@ -43,6 +43,9 @@ export interface BotStatePayload {
     hl_unrealized_pnl_usd: number;
     arb_gas_eth: number;
     arb_idle_usdc: number;
+    arb_idle_usdt?: number;
+    arb_idle_weth?: number;
+    arb_idle_total_usd?: number;
   };
   uniswap?: {
     nft_id: number;

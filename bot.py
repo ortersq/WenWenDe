@@ -33,6 +33,7 @@ from univ3_helpers import (
     ARB_CHAIN_ID,
     ARB_WETH,
     ARB_USDC,
+    ARB_USDT,
     get_erc20_balance,
     get_pool_state,
     compute_ticks_for_range,
@@ -387,10 +388,16 @@ class AutonomousHedgedLPBot:
 
         arb_gas_eth = 0.0
         arb_idle_usdc = 0.0
+        arb_idle_usdt = 0.0
+        arb_idle_weth = 0.0
         if self.arb_account:
             arb_gas_eth = self.w3.eth.get_balance(self.arb_account.address) / 1e18
-            idle_raw, usdc_dec = get_erc20_balance(self.w3, ARB_USDC, self.arb_account.address)
-            arb_idle_usdc = idle_raw / (10 ** usdc_dec)
+            idle_usdc_raw, usdc_dec = get_erc20_balance(self.w3, ARB_USDC, self.arb_account.address)
+            arb_idle_usdc = idle_usdc_raw / (10 ** usdc_dec)
+            idle_usdt_raw, usdt_dec = get_erc20_balance(self.w3, ARB_USDT, self.arb_account.address)
+            arb_idle_usdt = idle_usdt_raw / (10 ** usdt_dec)
+            idle_weth_raw, weth_dec = get_erc20_balance(self.w3, ARB_WETH, self.arb_account.address)
+            arb_idle_weth = idle_weth_raw / (10 ** weth_dec)
             if arb_gas_eth < 0.0003:
                 self.rate_limited_alert(
                     "low_gas",
@@ -398,11 +405,12 @@ class AutonomousHedgedLPBot:
                     14400,
                 )
 
+        arb_idle_total_usd = arb_idle_usdc + arb_idle_usdt + arb_idle_weth * hl["mark_px"]
         stable_state = self.inspect_stable_pool()
         stable_val_usd = float(stable_state.get("value_usd", 0.0))
         stable_fees_usd = float(stable_state.get("unclaimed_fees_usd", 0.0))
         total_unclaimed_fees_usd = eth_lp_fees_usd + stable_fees_usd
-        total_portfolio_usd = stable_val_usd + lp_val + total_unclaimed_fees_usd + hl["account_val"] + arb_idle_usdc
+        total_portfolio_usd = stable_val_usd + lp_val + total_unclaimed_fees_usd + hl["account_val"] + arb_idle_total_usd
 
         baseline_cap = self.initial_capital_usd if self.initial_capital_usd > 0 else total_portfolio_usd
         net_pnl_usd = total_portfolio_usd - baseline_cap
@@ -469,6 +477,9 @@ class AutonomousHedgedLPBot:
                     "hl_unrealized_pnl_usd": round(hl["unrealized_pnl"], 2),
                     "arb_gas_eth": round(arb_gas_eth, 5),
                     "arb_idle_usdc": round(arb_idle_usdc, 2),
+                    "arb_idle_usdt": round(arb_idle_usdt, 2),
+                    "arb_idle_weth": round(arb_idle_weth, 6),
+                    "arb_idle_total_usd": round(arb_idle_total_usd, 2),
                 },
                 "uniswap": {
                     "nft_id": self.eth_usdc_nft_id,

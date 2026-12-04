@@ -303,13 +303,13 @@ export function MonitorView({
                 <td className="py-3 pr-4 font-sans text-slate-200">Arbitrum 钱包闲置与 Gas</td>
                 <td className="py-3 pr-4 text-slate-300">
                   {pnl
-                    ? `Gas 余额 ${pnl.arb_gas_eth.toFixed(5)} ETH · 闲置 ${pnl.arb_idle_usdc.toFixed(2)} USDC`
+                    ? `Gas ${pnl.arb_gas_eth.toFixed(5)} ETH · 闲置 ${pnl.arb_idle_usdc.toFixed(2)} USDC / ${(pnl.arb_idle_usdt ?? 0).toFixed(2)} USDT0${(pnl.arb_idle_weth ?? 0) > 0.0001 ? ` / ${(pnl.arb_idle_weth ?? 0).toFixed(4)} WETH` : ''}`
                     : '等待 bot.py 读取链上余额'}
                 </td>
                 <td className="py-3 pr-4 text-right text-slate-100">
-                  {pnl ? `$${pnl.arb_idle_usdc.toFixed(2)}` : '--'}
+                  {pnl ? `$${(pnl.arb_idle_total_usd ?? pnl.arb_idle_usdc).toFixed(2)}` : '--'}
                 </td>
-                <td className="py-3 text-right text-slate-400">Gas 燃料</td>
+                <td className="py-3 text-right text-slate-400">含未入池零钱</td>
               </tr>
             </tbody>
           </table>
