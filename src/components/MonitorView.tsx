@@ -58,7 +58,7 @@ const ACTION_META: Record<
 > = {
   deploy: {
     title: '一键执行 · 建仓 / 追加投入',
-    subtitle: '未建仓时全自动按 40/40/20 建双池并开空单；已建仓且钱包新转入 USDC 时自动原地加池、补齐保证金、累加初始本金并启动 24 小时守护。',
+    subtitle: '未建仓时按当前配置比例建双池（支持自适应波动率宽区间）并开空单；已建仓且新转入 USDC 时自动原地加池、补齐保证金并启动 24 小时全自动护盘。',
     confirmText: '确认执行一键建仓 / 追加资金并启动 24 小时守护机器人？',
     buttonLabel: '一键执行',
   },
@@ -197,6 +197,21 @@ export function MonitorView({
           detail: cfg.ethUsdcNftId
             ? `ETH池 #${cfg.ethUsdcNftId}${cfg.usdcUsdtNftId ? ` · 稳定池 #${cfg.usdcUsdtNftId}` : ''}`
             : '待建仓或已避险空仓',
+        },
+        {
+          label: '无人值守全自动护盘',
+          ok: Boolean(cfg.autoRecenter ?? true) && Boolean(cfg.autoBlackSwanExit ?? true),
+          detail: (() => {
+            const rangeMode = (cfg.ethRangePct || 'auto').toLowerCase() === 'auto'
+              ? '自适应 ±12%~±20%'
+              : `固定 ±${(Number(cfg.ethRangePct) * 100 || 15).toFixed(0)}%`;
+            const confirmMins = Math.max(1, Math.round((cfg.outOfRangeConfirmSeconds ?? 900) / 60));
+            const rescuePct = Math.round((cfg.autoMarginRescueRatio ?? 0.78) * 100);
+            const exitPct = Math.round((cfg.autoMarginEmergencyRatio ?? 0.85) * 100);
+            const oorSec = botState?.automation?.out_of_range_seconds ?? 0;
+            const oorInfo = oorSec > 0 ? ` · 已出圈 ${oorSec}s/${confirmMins * 60}s` : '';
+            return `${rangeMode} · 出圈${confirmMins}分重开(${(cfg.autoRecenter ?? true) ? '开' : '关'}) · 追保${rescuePct}%/撤离${exitPct}%${oorInfo}`;
+          })(),
         },
       ]
     : [];
@@ -605,15 +620,20 @@ export function MonitorView({
                       )}
                       <span className="text-sm font-medium text-slate-200">{item.label}</span>
                     </div>
-                    <span className="text-xs text-slate-400 font-mono text-right break-all">{item.detail}</span>
+                    <span className="text-xs text-slate-400 font-mono text-right break-words">{item.detail}</span>
                   </li>
                 ))}
               </ul>
             )}
           </div>
 
-          <div className="pt-4 mt-4 border-t border-slate-800 text-xs text-slate-400 font-mono">
-            分配比例：{cfg?.allocPcts.stable ?? 40}% 稳健池 / {cfg?.allocPcts.hedgedLp ?? 40}% ETH LP / {cfg?.allocPcts.hlMargin ?? 20}% HL 保证金
+          <div className="pt-4 mt-4 border-t border-slate-800 text-xs text-slate-400 font-mono tabular-nums space-y-1">
+            <div>
+              分配比例：{cfg?.allocPcts.stable ?? 40}% 稳健池 / {cfg?.allocPcts.hedgedLp ?? 40}% ETH LP / {cfg?.allocPcts.hlMargin ?? 20}% HL 保证金
+            </div>
+            <div>
+              自动风控：日均对冲上限 {cfg?.maxDailyTrades ?? 24} 次 · 本日重开区间 {botState?.automation?.recenters_24h ?? 0} 次 · 黑天鹅自动清仓撤离 {(cfg?.autoBlackSwanExit ?? true) ? '已启用' : '已关闭'}
+            </div>
           </div>
         </section>
 

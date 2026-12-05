@@ -16,11 +16,13 @@
 import os
 import sys
 import time
+import shutil
+import subprocess
 import logging
 import requests
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_DOWN
-from typing import Dict, Any
+from typing import Dict, Any, Optional
 from dotenv import load_dotenv
 
 import eth_account
@@ -35,6 +37,7 @@ from univ3_helpers import (
     ARB_USDC,
     ARB_USDT,
     get_erc20_balance,
+    deposit_usdc_to_hyperliquid,
     get_pool_state,
     compute_ticks_for_range,
     compute_optimal_token0_value_fraction,
@@ -45,6 +48,7 @@ from univ3_helpers import (
     update_env_file,
     write_state_atomic,
 )
+from risk_engine import fetch_adaptive_eth_range_pct, evaluate_autonomous_risk
 
 logging.basicConfig(
     level=logging.INFO,
@@ -103,8 +107,18 @@ class AutonomousHedgedLPBot:
         self.max_slippage = float(os.getenv("MAX_SLIPPAGE", "0.005"))
         self.max_price_divergence = float(os.getenv("MAX_PRICE_DIVERGENCE", "0.015"))
         self.cooldown_seconds = int(os.getenv("COOLDOWN_SECONDS", "300"))
-        self.max_daily_trades = int(os.getenv("MAX_DAILY_TRADES", "10"))
+        self.max_daily_trades = int(os.getenv("MAX_DAILY_TRADES", "24"))
         self.margin_usage_alert = float(os.getenv("MARGIN_USAGE_ALERT", "0.65"))
+
+        # 无人值守全自动策略参数
+        self.eth_range_cfg = os.getenv("ETH_RANGE_PCT", "auto").strip() or "auto"
+        self.auto_recenter = os.getenv("AUTO_RECENTER", "true").lower() == "true"
+        self.out_of_range_confirm_sec = int(os.getenv("OUT_OF_RANGE_CONFIRM_SECONDS", "900"))
+        self.recenter_cooldown_sec = int(os.getenv("RECENTER_COOLDOWN_SECONDS", "7200"))
+        self.max_daily_recenters = int(os.getenv("MAX_DAILY_RECENTERS", "3"))
+        self.auto_black_swan_exit = os.getenv("AUTO_BLACK_SWAN_EXIT", "true").lower() == "true"
+        self.auto_margin_rescue_ratio = float(os.getenv("AUTO_MARGIN_RESCUE_RATIO", "0.78"))
+        self.auto_margin_emergency_ratio = float(os.getenv("AUTO_MARGIN_EMERGENCY_RATIO", "0.85"))
 
         rpc_url = os.getenv("ARBITRUM_RPC_URL", "https://arb1.arbitrum.io/rpc").strip()
         if "eth-mainnet" in rpc_url:
@@ -147,6 +161,16 @@ class AutonomousHedgedLPBot:
         self.was_in_range = True
         self.last_heartbeat_date = ""
         self.last_alert_ts: Dict[str, float] = {}
+
+        # 自动风控状态追踪器
+        self.out_of_range_since: Optional[float] = None
+        self.stable_oor_since: Optional[float] = None
+        self.severe_depeg_streak: int = 0
+        self.severe_div_since: Optional[float] = None
+        self.last_recenter_ts: float = 0.0
+        self.recenter_timestamps_24h = []
+        self.last_margin_rescue_ts: float = 0.0
+        self.emergency_halted: bool = False
 
     def rate_limited_alert(self, key: str, msg: str, interval: int = 1800) -> None:
         now = time.time()
@@ -284,9 +308,10 @@ class AutonomousHedgedLPBot:
             logger.warning(f"稳定币池检查异常: {e}")
             return {}
 
-    def recenter_range(self) -> None:
-        """一键重置到新台阶：撤出旧 LP -> 兑换为最优比例 -> Mint 新 ±10% LP -> 更新 .env -> 对齐 HL 空单"""
-        logger.info("🔄 正在执行【一键重置到新台阶】...")
+    def recenter_range(self, trigger_source: str = "自动巡检触发") -> None:
+        """全自动重置到新台阶：撤出旧 LP -> 兑换为最优比例 -> 按最新波动率自适应 Mint 新区间 LP -> 更新 .env -> 对齐 HL 空单"""
+        eth_range_pct, eth_range_reason = fetch_adaptive_eth_range_pct(self.eth_range_cfg)
+        logger.info(f"🔄 正在执行【ETH LP 重置到新台阶】({trigger_source} | {eth_range_reason})...")
         if self.eth_usdc_nft_id <= 0:
             raise RuntimeError("未配置 ETH_USDC_NFT_ID，无法重置")
         if not self.arb_account and not self.dry_run:
@@ -312,13 +337,17 @@ class AutonomousHedgedLPBot:
             pos_usdc_raw = 0
 
         pool = get_pool_state(self.w3, ARB_WETH, ARB_USDC, 500)
-        tick_l, tick_u = compute_ticks_for_range(pool["current_tick"], pool["tick_spacing"], 0.10)
+        tick_l, tick_u = compute_ticks_for_range(pool["current_tick"], pool["tick_spacing"], eth_range_pct)
         frac_weth = compute_optimal_token0_value_fraction(pool["sqrt_p"], tick_l, tick_u)
 
         if self.dry_run:
-            logger.info(f"[DRY_RUN] 将以当前市价 ${pool['price_1_per_0']:.2f} 重置 ±10% 区间 [{tick_l}, {tick_u}]，目标 WETH 比例 {frac_weth*100:.1f}%")
+            logger.info(
+                f"[DRY_RUN] 将以当前市价 ${pool['price_1_per_0']:.2f} 重置 ±{eth_range_pct*100:.0f}% 区间 [{tick_l}, {tick_u}]，目标 WETH 比例 {frac_weth*100:.1f}%"
+            )
             new_nft_id = self.eth_usdc_nft_id
             new_eth_amt = (old_val_usd * frac_weth) / pool["price_1_per_0"]
+            new_px_low = pool["price_1_per_0"] * (1 - eth_range_pct)
+            new_px_high = pool["price_1_per_0"] * (1 + eth_range_pct)
         else:
             weth_val_usd = (pos_weth_raw / 1e18) * pool["price_1_per_0"]
             usdc_val_usd = pos_usdc_raw / 1e6
@@ -343,15 +372,116 @@ class AutonomousHedgedLPBot:
             self.eth_usdc_nft_id = new_nft_id
             new_lp = get_uniswap_position_details(self.w3, new_nft_id)
             new_eth_amt = new_lp["amount0"] if new_lp["token0"] == ARB_WETH else new_lp["amount1"]
+            new_px_low = new_lp["price_lower"]
+            new_px_high = new_lp["price_upper"]
 
         delta_eth = (-new_eth_amt) - hl["eth_szi"]
         if abs(delta_eth) * hl["mark_px"] >= 10.5:
             is_buy = delta_eth > 0
             self.execute_hl_order(is_buy, abs(delta_eth), hl["mark_px"], reduce_only=is_buy)
 
-        send_tg(f"✅ <b>一键重置到新台阶完成</b>\n新 NFT ID: <code>{new_nft_id}</code>\n当前基准价: ${pool['price_1_per_0']:.2f}")
+        now_ts = time.time()
+        self.last_recenter_ts = now_ts
+        self.recenter_timestamps_24h.append(now_ts)
+        self.out_of_range_since = None
+        self.was_in_range = True
 
-    def run_once(self) -> None:
+        send_tg(
+            f"✅ <b>ETH LP 已全自动重开新区间</b> ({trigger_source})\n"
+            f"新 NFT ID: <code>{new_nft_id}</code>\n"
+            f"区间策略: {eth_range_reason}\n"
+            f"新价格范围: [${new_px_low:.0f}, ${new_px_high:.0f}] (现价 ${pool['price_1_per_0']:.2f})"
+        )
+
+    def recenter_stable_pool(self) -> None:
+        """稳定币底池偏离区间且锚定正常时，全自动按新中心价重铸以恢复赚取手续费"""
+        if self.stable_nft_id <= 0 or (not self.arb_account and not self.dry_run):
+            return
+        logger.info("🔄 检测到稳定币底池持续偏离区间且汇率锚定正常，开始全自动重铸...")
+        pool_st = get_pool_state(self.w3, ARB_USDC, ARB_USDT, 100)
+        tick_l, tick_u = compute_ticks_for_range(pool_st["current_tick"], pool_st["tick_spacing"], 0.002)
+        frac_0 = compute_optimal_token0_value_fraction(pool_st["sqrt_p"], tick_l, tick_u)
+
+        if self.dry_run:
+            logger.info(f"[DRY_RUN] 将撤出稳定币池 #{self.stable_nft_id} 并以中心价 {pool_st['price_1_per_0']:.5f} 重开 ±0.2% 区间")
+            new_id = self.stable_nft_id
+        else:
+            usdc_before, _ = get_erc20_balance(self.w3, ARB_USDC, self.arb_account.address)
+            usdt_before, _ = get_erc20_balance(self.w3, ARB_USDT, self.arb_account.address)
+            close_and_collect_position(self.w3, self.arb_account, self.stable_nft_id, dry_run=False)
+            usdc_after, _ = get_erc20_balance(self.w3, ARB_USDC, self.arb_account.address)
+            usdt_after, _ = get_erc20_balance(self.w3, ARB_USDT, self.arb_account.address)
+
+            pos_usdc_raw = max(0, usdc_after - usdc_before)
+            pos_usdt_raw = max(0, usdt_after - usdt_before)
+            total_raw = pos_usdc_raw + pos_usdt_raw
+            target_0_raw = int(total_raw * frac_0)
+
+            if pool_st["token0"].lower() == ARB_USDC.lower():
+                if pos_usdc_raw > target_0_raw + 500_000:
+                    sw = pos_usdc_raw - target_0_raw
+                    pos_usdt_raw += swap_exact_input_single(self.w3, self.arb_account, ARB_USDC, ARB_USDT, 100, sw, 0.003, dry_run=False)
+                    pos_usdc_raw -= sw
+                elif pos_usdc_raw < target_0_raw - 500_000:
+                    sw = min(pos_usdt_raw, target_0_raw - pos_usdc_raw)
+                    pos_usdc_raw += swap_exact_input_single(self.w3, self.arb_account, ARB_USDT, ARB_USDC, 100, sw, 0.003, dry_run=False)
+                    pos_usdt_raw -= sw
+                amt0, amt1 = pos_usdc_raw, pos_usdt_raw
+            else:
+                amt0, amt1 = pos_usdt_raw, pos_usdc_raw
+
+            new_id = mint_v3_position(
+                self.w3, self.arb_account, pool_st["token0"], pool_st["token1"], 100, tick_l, tick_u, amt0, amt1, dry_run=False
+            )
+            update_env_file({"USDC_USDT_NFT_ID": str(new_id)})
+            self.stable_nft_id = new_id
+
+        now_ts = time.time()
+        self.last_recenter_ts = now_ts
+        self.recenter_timestamps_24h.append(now_ts)
+        self.stable_oor_since = None
+        send_tg(f"✅ <b>稳定币底池已全自动重铸</b>\n新 NFT ID: <code>{new_id}</code> (中心价 {pool_st['price_1_per_0']:.5f})")
+
+    def auto_margin_rescue(self, deposit_usdc: float) -> None:
+        """暴涨期间保证金率突破高危阈值时，自动抽取钱包闲置 USDC 充入 Hyperliquid 拉低杠杆"""
+        if not self.arb_account or self.arb_account.address.lower() != self.hl_main_addr.lower():
+            logger.warning("⚠️ 检测到保证金高危但非同私钥统一账户，无法自动跨链充保。")
+            return
+        if not self.dry_run:
+            arb_gas = self.w3.eth.get_balance(self.arb_account.address) / 1e18
+            if arb_gas < 0.0005:
+                logger.warning("⚠️ 自动追保跳过：Arbitrum Gas 低于 0.0005 ETH。")
+                return
+        logger.warning(f"🛟 [自动追保救仓] 保证金率触发高危阈值，正在从 Arbitrum 自动补充 ${deposit_usdc:.2f} USDC 到 Hyperliquid...")
+        deposit_usdc_to_hyperliquid(self.w3, self.arb_account, deposit_usdc, dry_run=self.dry_run)
+        self.last_margin_rescue_ts = time.time()
+        send_tg(f"🛟 <b>自动追保救仓已执行</b>\n已自动从钱包划转 <code>${deposit_usdc:.2f} USDC</code> 补充 Hyperliquid 保证金，防止急涨强平。")
+
+    def auto_emergency_exit(self, reason: str) -> None:
+        """黑天鹅全自动避险撤离：平空单 -> 撤双池 -> 换回安全 USDC -> 停止守护进程"""
+        logger.error(f"🚨 [黑天鹅全自动避险触发] 原因: {reason}")
+        if self.dry_run:
+            logger.warning(f"[DRY_RUN] 模拟黑天鹅自动避险撤出完成（原因: {reason}），守护将进入休眠。")
+            send_tg(f"🚨 <b>[DRY_RUN] 模拟黑天鹅自动避险触发</b>\n原因: <code>{reason}</code>")
+            self.emergency_halted = True
+            return
+
+        from ops import unwind_all_to_usdc
+        summary = unwind_all_to_usdc(emergency=True)
+        self.emergency_halted = True
+        send_tg(
+            f"🚨 <b>黑天鹅全自动避险平仓已执行！</b>\n"
+            f"触发原因: <code>{reason}</code>\n"
+            f"当前安全现金总估值: ${summary['total_portfolio']:.2f}\n"
+            f"Arbitrum USDC: ${summary['arb_usdc']:.2f} | HL 净值: ${summary['hl_val']:.2f}\n"
+            f"已清空全部 LP 与合约敞口并自动停机护盘。"
+        )
+        if shutil.which("pm2"):
+            subprocess.run(["pm2", "stop", "hedged-lp-bot"], capture_output=True, text=True, check=False)
+
+    def run_once(self, _reentered: bool = False) -> None:
+        if self.emergency_halted:
+            return
         if self.eth_usdc_nft_id <= 0:
             raise ValueError("请在 .env 中填入有效的 ETH_USDC_NFT_ID（或先运行 python3 allocate.py 自动建仓）")
 
@@ -427,11 +557,16 @@ class AutonomousHedgedLPBot:
 
         if self.was_in_range and not lp["in_range"]:
             direction = "上涨突破上限（已全部变为 USDC）" if lp_eth_amt < 1e-6 else "下跌跌破下限（已全部变为 ETH，空单将保持 1:1 对冲保护）"
+            auto_hint = (
+                f"系统已开启无人值守自动重开（持续出圈 {self.out_of_range_confirm_sec // 60} 分钟后将自动按市场波动率重开新区间）。"
+                if self.auto_recenter
+                else "若需重新锚定新价格区间，可在服务器运行: <code>python3 bot.py --recenter</code>"
+            )
             send_tg(
                 f"🔔 <b>ETH/USDC 池子已出圈！</b>\n"
                 f"方向: {direction}\n"
                 f"当前价格: ${uni_eth_px:.2f}\n"
-                f"若需重新锚定新价格区间，可在服务器运行: <code>python3 bot.py --recenter</code>"
+                f"{auto_hint}"
             )
         self.was_in_range = lp["in_range"]
 
@@ -450,14 +585,87 @@ class AutonomousHedgedLPBot:
         guard_status = self.check_circuit_breakers(uni_eth_px, hl)
         effective_threshold = max(11.0, min(self.rebalance_threshold_usd, lp_val * 0.25))
 
-        if guard_status == "OK" and delta_usd >= effective_threshold:
-            if time.time() - self.last_trade_ts < self.cooldown_seconds:
-                logger.info(f"偏差 ${delta_usd:.2f} >= ${effective_threshold:.2f}，但处于冷却期 ({self.cooldown_seconds}s)，暂缓。")
-            else:
-                is_buy = delta_eth > 0
-                reduce_only = (current_szi < 0) if is_buy else False
-                trade_sz = min(delta_eth, abs(current_szi)) if (is_buy and reduce_only) else abs(delta_eth)
-                self.execute_hl_order(is_buy, trade_sz, hl["mark_px"], reduce_only)
+        now_ts = time.time()
+        self.recenter_timestamps_24h = [t for t in self.recenter_timestamps_24h if now_ts - t < 86400]
+        price_divergence = abs(uni_eth_px - hl["mark_px"]) / hl["mark_px"]
+
+        decision = evaluate_autonomous_risk(
+            now_ts=now_ts,
+            lp_in_range=bool(lp["in_range"]),
+            lp_val_usd=lp_val,
+            delta_usd=delta_usd,
+            effective_threshold_usd=effective_threshold,
+            stable_present=bool(stable_state.get("nft_id")),
+            stable_in_range=bool(stable_state.get("in_range", True)),
+            stable_price=float(stable_state.get("price", 1.0) or 1.0),
+            price_divergence=price_divergence,
+            margin_ratio=float(hl["margin_ratio"]),
+            arb_idle_usdc=arb_idle_usdc,
+            out_of_range_since=self.out_of_range_since,
+            stable_oor_since=self.stable_oor_since,
+            severe_depeg_streak=self.severe_depeg_streak,
+            severe_div_since=self.severe_div_since,
+            last_recenter_ts=self.last_recenter_ts,
+            recenter_count_24h=len(self.recenter_timestamps_24h),
+            last_trade_ts=self.last_trade_ts,
+            trades_24h_count=len(self.trade_timestamps_24h),
+            last_margin_rescue_ts=self.last_margin_rescue_ts,
+            auto_recenter_enabled=self.auto_recenter,
+            auto_black_swan_enabled=self.auto_black_swan_exit,
+            out_of_range_confirm_sec=self.out_of_range_confirm_sec,
+            recenter_cooldown_sec=self.recenter_cooldown_sec,
+            max_daily_recenters=self.max_daily_recenters,
+            cooldown_seconds=self.cooldown_seconds,
+            max_daily_trades=self.max_daily_trades,
+            max_price_divergence=self.max_price_divergence,
+            margin_rescue_ratio=self.auto_margin_rescue_ratio,
+            margin_emergency_ratio=self.auto_margin_emergency_ratio,
+        )
+
+        self.out_of_range_since = decision["out_of_range_since"]
+        self.stable_oor_since = decision["stable_oor_since"]
+        self.severe_depeg_streak = decision["severe_depeg_streak"]
+        self.severe_div_since = decision["severe_div_since"]
+
+        # 1. 黑天鹅最高优先级全自动避险撤离
+        if decision["emergency_reason"]:
+            self.auto_emergency_exit(decision["emergency_reason"])
+            return
+
+        # 2. 暴涨保证金高危自动跨链追保
+        if decision["rescue_deposit_usdc"] >= 10.0:
+            try:
+                self.auto_margin_rescue(decision["rescue_deposit_usdc"])
+            except Exception as e:
+                logger.warning(f"⚠️ 自动跨链追保执行提示: {e}")
+
+        # 3. 持续出圈确认后全自动重开 ETH LP（绕过反复假突破）
+        if decision["recenter_eth"] and not _reentered:
+            try:
+                self.recenter_range(trigger_source=f"持续出圈 {self.out_of_range_confirm_sec // 60} 分钟自动重开")
+                self.run_once(_reentered=True)
+                return
+            except Exception as e:
+                logger.exception(f"自动重开 ETH LP 区间失败: {e}")
+                self.rate_limited_alert("auto_recenter_err", f"⚠️ <b>自动重开 ETH LP 失败</b>: <code>{str(e)[:180]}</code>", 1800)
+
+        # 4. 稳定币底池偏离自愈
+        if decision["recenter_stable"] and not _reentered:
+            try:
+                self.recenter_stable_pool()
+            except Exception as e:
+                logger.warning(f"⚠️ 自动重铸稳定币底池提示: {e}")
+
+        # 5. 对冲调仓（常规冷却 vs 突发大偏差快速纠偏通道）
+        if decision["hedge_action"] in ("NORMAL", "EMERGENCY_FAST"):
+            if decision["hedge_action"] == "EMERGENCY_FAST":
+                logger.warning(f"⚡ [突发大偏差快速对冲] 偏差 ${delta_usd:.2f} 触发紧急通道（跳过 5 分钟常规冷却）")
+            is_buy = delta_eth > 0
+            reduce_only = (current_szi < 0) if is_buy else False
+            trade_sz = min(delta_eth, abs(current_szi)) if (is_buy and reduce_only) else abs(delta_eth)
+            self.execute_hl_order(is_buy, trade_sz, hl["mark_px"], reduce_only)
+        elif guard_status == "OK" and delta_usd >= effective_threshold:
+            logger.info(f"偏差 ${delta_usd:.2f} >= ${effective_threshold:.2f}，等待冷却或限额保护。")
 
         write_state_atomic(
             {
@@ -467,6 +675,16 @@ class AutonomousHedgedLPBot:
                 "guard_status": guard_status,
                 "effective_threshold_usd": round(effective_threshold, 2),
                 "trades_24h": len(self.trade_timestamps_24h),
+                "automation": {
+                    "eth_range_cfg": self.eth_range_cfg,
+                    "auto_recenter": self.auto_recenter,
+                    "auto_black_swan_exit": self.auto_black_swan_exit,
+                    "out_of_range_seconds": int(now_ts - self.out_of_range_since) if self.out_of_range_since else 0,
+                    "out_of_range_confirm_sec": self.out_of_range_confirm_sec,
+                    "recenters_24h": len(self.recenter_timestamps_24h),
+                    "margin_rescue_ratio_pct": round(self.auto_margin_rescue_ratio * 100, 1),
+                    "margin_emergency_ratio_pct": round(self.auto_margin_emergency_ratio * 100, 1),
+                },
                 "pnl": {
                     "initial_capital_usd": round(baseline_cap, 2),
                     "total_portfolio_usd": round(total_portfolio_usd, 2),
@@ -513,8 +731,15 @@ class AutonomousHedgedLPBot:
         )
 
     def loop(self) -> None:
-        send_tg(f"🤖 <b>Delta 中性对冲机器人已启动</b>\n模式: {'模拟 (DRY_RUN)' if self.dry_run else '实盘 LIVE'}")
+        send_tg(
+            f"🤖 <b>Delta 中性对冲机器人已启动（全自动无人值守护盘）</b>\n"
+            f"模式: {'模拟 (DRY_RUN)' if self.dry_run else '实盘 LIVE'} | 区间策略: {self.eth_range_cfg}\n"
+            f"自动重开: {'开启' if self.auto_recenter else '关闭'} | 黑天鹅自动避险: {'开启' if self.auto_black_swan_exit else '关闭'}"
+        )
         while True:
+            if self.emergency_halted:
+                time.sleep(60)
+                continue
             try:
                 self.run_once()
             except Exception as e:

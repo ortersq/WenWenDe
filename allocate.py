@@ -42,6 +42,7 @@ from univ3_helpers import (
     update_env_file,
     write_state_atomic,
 )
+from risk_engine import fetch_adaptive_eth_range_pct
 
 logging.basicConfig(
     level=logging.INFO,
@@ -327,7 +328,11 @@ def full_autonomous_allocate() -> None:
             logger.error(f"❌ 价差熔断！Uniswap=${uni_eth_px:.2f} vs Hyperliquid=${hl_mark_px:.2f} (偏差 {div*100:.2f}% > 1.5%)")
             sys.exit(1)
 
-        tick_l, tick_u = compute_ticks_for_range(pool_eth["current_tick"], pool_eth["tick_spacing"], 0.10)
+        eth_range_cfg = os.getenv("ETH_RANGE_PCT", "auto").strip()
+        eth_range_pct, eth_range_reason = fetch_adaptive_eth_range_pct(eth_range_cfg)
+        logger.info(f"📐 策略二 ETH LP 区间决策: {eth_range_reason}")
+
+        tick_l, tick_u = compute_ticks_for_range(pool_eth["current_tick"], pool_eth["tick_spacing"], eth_range_pct)
         frac_weth = compute_optimal_token0_value_fraction(pool_eth["sqrt_p"], tick_l, tick_u)
 
         cur_usdc_raw, _ = get_erc20_balance(w3, ARB_USDC, arb_account.address)

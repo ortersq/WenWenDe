@@ -44,6 +44,7 @@ from univ3_helpers import (
 )
 from allocate import full_autonomous_allocate
 from bot import AutonomousHedgedLPBot, send_tg
+from risk_engine import fetch_adaptive_eth_range_pct
 
 logging.basicConfig(
     level=logging.INFO,
@@ -219,16 +220,22 @@ def unwind_all_to_usdc(emergency: bool = False) -> Dict[str, Any]:
         except Exception as e:
             logger.warning(f"⚠️ 撤出 USDC/USDT0 LP #{stable_nft_id} 时提示: {e}")
 
-    # 3. 将钱包中的 WETH 与 USDT0 全部兑换回原生 USDC
+    # 3. 将钱包中的 WETH 与 USDT0 全部兑换回原生 USDC（紧急避险下即使极端脱锚导致单个 Swap 滑点拒单，也不中断后续状态锁定）
     weth_raw, _ = get_erc20_balance(w3, ARB_WETH, arb_account.address)
     if weth_raw > 10 ** 14:  # > 0.0001 WETH
-        logger.info(f"🔄 正在将 {weth_raw / 1e18:.6f} WETH 兑换为安全 USDC...")
-        swap_exact_input_single(w3, arb_account, ARB_WETH, ARB_USDC, 500, weth_raw, max_slippage=swap_slip, dry_run=dry_run)
+        try:
+            logger.info(f"🔄 正在将 {weth_raw / 1e18:.6f} WETH 兑换为安全 USDC...")
+            swap_exact_input_single(w3, arb_account, ARB_WETH, ARB_USDC, 500, weth_raw, max_slippage=swap_slip, dry_run=dry_run)
+        except Exception as e:
+            logger.warning(f"⚠️ WETH -> USDC 兑换受滑点或流动性限制暂未全成（代币仍安全留在钱包）: {e}")
 
     usdt_raw, usdt_dec = get_erc20_balance(w3, ARB_USDT, arb_account.address)
     if usdt_raw > 10 ** (usdt_dec - 1):  # > 0.1 USDT0
-        logger.info(f"🔄 正在将 {usdt_raw / (10 ** usdt_dec):.4f} USDT0 兑换为安全 USDC...")
-        swap_exact_input_single(w3, arb_account, ARB_USDT, ARB_USDC, 100, usdt_raw, max_slippage=swap_slip, dry_run=dry_run)
+        try:
+            logger.info(f"🔄 正在将 {usdt_raw / (10 ** usdt_dec):.4f} USDT0 兑换为安全 USDC...")
+            swap_exact_input_single(w3, arb_account, ARB_USDT, ARB_USDC, 100, usdt_raw, max_slippage=swap_slip, dry_run=dry_run)
+        except Exception as e:
+            logger.warning(f"⚠️ USDT0 -> USDC 兑换受滑点限制暂未成（USDT0 仍安全留在钱包）: {e}")
 
     # 4. 读取最新安全港余额并更新 .env / bot_state.json
     if not dry_run:
@@ -396,9 +403,10 @@ def _topup_existing_positions(ctx: Dict[str, Any], stable_id: int, eth_id: int) 
             got_weth_raw = swap_exact_input_single(w3, arb_account, ARB_USDC, ARB_WETH, 500, swap_raw, max_slippage=0.005, dry_run=dry_run)
             increase_v3_position(w3, arb_account, eth_id, pool_eth["token0"], pool_eth["token1"], got_weth_raw, keep_usdc_raw, dry_run=dry_run)
         else:
-            logger.info("ℹ️ 策略二 WETH/USDC 池已出圈，自动撤出旧池并合并新资金重开 ±10% 区间...")
+            eth_range_pct, eth_range_reason = fetch_adaptive_eth_range_pct(os.getenv("ETH_RANGE_PCT", "auto"))
+            logger.info(f"ℹ️ 策略二 WETH/USDC 池已出圈，自动撤出旧池并合并新资金重开 ({eth_range_reason})...")
             close_and_collect_position(w3, arb_account, eth_id, dry_run=dry_run)
-            tick_l, tick_u = compute_ticks_for_range(pool_eth["current_tick"], pool_eth["tick_spacing"], 0.10)
+            tick_l, tick_u = compute_ticks_for_range(pool_eth["current_tick"], pool_eth["tick_spacing"], eth_range_pct)
             frac_weth = compute_optimal_token0_value_fraction(pool_eth["sqrt_p"], tick_l, tick_u)
             weth_now, _ = get_erc20_balance(w3, ARB_WETH, arb_account.address)
             usdc_now, _ = get_erc20_balance(w3, ARB_USDC, arb_account.address)

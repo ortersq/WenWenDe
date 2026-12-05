@@ -20,6 +20,13 @@ export interface ServerConfigStatus {
     hlMargin: number;
   };
   rebalanceThresholdUsd: number;
+  ethRangePct?: string;
+  autoRecenter?: boolean;
+  outOfRangeConfirmSeconds?: number;
+  autoBlackSwanExit?: boolean;
+  autoMarginRescueRatio?: number;
+  autoMarginEmergencyRatio?: number;
+  maxDailyTrades?: number;
 }
 
 export interface BotStatePayload {
@@ -33,6 +40,16 @@ export interface BotStatePayload {
   eth_usdc_nft_id?: number;
   usdc_usdt_nft_id?: number;
   target_short_eth?: number;
+  automation?: {
+    eth_range_cfg?: string;
+    auto_recenter?: boolean;
+    auto_black_swan_exit?: boolean;
+    out_of_range_seconds?: number;
+    out_of_range_confirm_sec?: number;
+    recenters_24h?: number;
+    margin_rescue_ratio_pct?: number;
+    margin_emergency_ratio_pct?: number;
+  };
   pnl?: {
     initial_capital_usd: number;
     total_portfolio_usd: number;
