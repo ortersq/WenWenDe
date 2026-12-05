@@ -494,10 +494,10 @@ async function createServer() {
 
     const killTimer = setTimeout(() => {
       if (task.status === 'running') {
-        task.outputLines = [...task.outputLines, '⏱️ 执行超时（超过 6 分钟），已终止进程。'].slice(-160);
+        task.outputLines = [...task.outputLines, '⏱️ 执行超时（超过 9 分钟），已终止进程。'].slice(-160);
         child.kill('SIGTERM');
       }
-    }, 6 * 60 * 1000);
+    }, 9 * 60 * 1000);
 
     child.on('error', (err) => {
       clearTimeout(killTimer);

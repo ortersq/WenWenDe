@@ -212,8 +212,8 @@ def full_autonomous_allocate() -> None:
                 arb_usdc_bal -= deposit_needed
             else:
                 deposit_usdc_to_hyperliquid(w3, arb_account, deposit_needed, dry_run=False)
-                logger.info("等待 Hyperliquid 跨链充值入账（约 1~2 分钟）...")
-                for _ in range(36):
+                logger.info("等待 Hyperliquid 跨链充值入账（约 1~4 分钟）...")
+                for _ in range(60):
                     time.sleep(5)
                     user_state = info.user_state(hl_main_addr)
                     hl_account_val = float(user_state["marginSummary"]["accountValue"])
@@ -258,8 +258,8 @@ def full_autonomous_allocate() -> None:
                 if not isinstance(res, dict) or res.get("status") != "ok":
                     logger.error(f"❌ Hyperliquid 自动提现请求失败: {res}")
                     sys.exit(1)
-                logger.info("等待到账（约 1~3 分钟）...")
-                for _ in range(36):
+                logger.info("等待到账（通常 2~5 分钟）...")
+                for _ in range(72):
                     time.sleep(5)
                     new_raw, _ = get_erc20_balance(w3, ARB_USDC, arb_account.address)
                     arb_usdc_bal = new_raw / (10 ** usdc_dec)

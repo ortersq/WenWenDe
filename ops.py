@@ -254,46 +254,45 @@ def unwind_all_to_usdc(emergency: bool = False) -> Dict[str, Any]:
     net_pnl = total_portfolio - baseline
     net_pct = (net_pnl / baseline * 100.0) if baseline > 0 else 0.0
 
-    if emergency:
-        write_state_atomic(
-            {
-                "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                "mode": "DRY_RUN" if dry_run else "LIVE",
-                "status": "emergency_stopped",
-                "wallet_address": hl_main_addr,
-                "guard_status": "EMERGENCY_EXIT",
-                "effective_threshold_usd": float(os.getenv("REBALANCE_THRESHOLD_USD", "15.0")),
-                "trades_24h": 0,
-                "pnl": {
-                    "initial_capital_usd": round(baseline, 2),
-                    "total_portfolio_usd": round(total_portfolio, 2),
-                    "net_pnl_usd": round(net_pnl, 2),
-                    "net_pnl_pct": round(net_pct, 2),
-                    "total_unclaimed_fees_usd": 0.0,
-                    "eth_lp_fees_usd": 0.0,
-                    "stable_pool_fees_usd": 0.0,
-                    "hl_unrealized_pnl_usd": 0.0,
-                    "arb_gas_eth": round(arb_gas, 5),
-                    "arb_idle_usdc": round(arb_usdc, 2),
-                    "arb_idle_usdt": round(arb_usdt, 2),
-                    "arb_idle_weth": round(arb_weth, 6),
-                    "arb_idle_total_usd": round(idle_total, 2),
-                },
-                "uniswap": None,
-                "stable_pool": None,
-                "hyperliquid": {
-                    "account_val": round(hl_val, 2),
-                    "margin_ratio_pct": 0.0,
-                    "eth_szi": 0.0,
-                    "entry_px": 0.0,
-                    "unrealized_pnl": 0.0,
-                    "liquidation_px": None,
-                    "mark_px": round(ctx["mark_px"], 2),
-                    "annual_funding_pct": 0.0,
-                },
-                "delta": {"delta_eth": 0.0, "delta_usd": 0.0},
-            }
-        )
+    write_state_atomic(
+        {
+            "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "mode": "DRY_RUN" if dry_run else "LIVE",
+            "status": "emergency_stopped" if emergency else "unwound",
+            "wallet_address": hl_main_addr,
+            "guard_status": "EMERGENCY_EXIT" if emergency else "UNWOUND_PENDING_REDEPLOY",
+            "effective_threshold_usd": float(os.getenv("REBALANCE_THRESHOLD_USD", "15.0")),
+            "trades_24h": 0,
+            "pnl": {
+                "initial_capital_usd": round(baseline, 2),
+                "total_portfolio_usd": round(total_portfolio, 2),
+                "net_pnl_usd": round(net_pnl, 2),
+                "net_pnl_pct": round(net_pct, 2),
+                "total_unclaimed_fees_usd": 0.0,
+                "eth_lp_fees_usd": 0.0,
+                "stable_pool_fees_usd": 0.0,
+                "hl_unrealized_pnl_usd": 0.0,
+                "arb_gas_eth": round(arb_gas, 5),
+                "arb_idle_usdc": round(arb_usdc, 2),
+                "arb_idle_usdt": round(arb_usdt, 2),
+                "arb_idle_weth": round(arb_weth, 6),
+                "arb_idle_total_usd": round(idle_total, 2),
+            },
+            "uniswap": None,
+            "stable_pool": None,
+            "hyperliquid": {
+                "account_val": round(hl_val, 2),
+                "margin_ratio_pct": 0.0,
+                "eth_szi": 0.0,
+                "entry_px": 0.0,
+                "unrealized_pnl": 0.0,
+                "liquidation_px": None,
+                "mark_px": round(ctx["mark_px"], 2),
+                "annual_funding_pct": 0.0,
+            },
+            "delta": {"delta_eth": 0.0, "delta_usd": 0.0},
+        }
+    )
 
     return {
         "arb_usdc": arb_usdc,
@@ -340,7 +339,8 @@ def _topup_existing_positions(ctx: Dict[str, Any], stable_id: int, eth_id: int) 
         else:
             deposit_usdc_to_hyperliquid(w3, arb_account, add_hl_usd, dry_run=False)
             logger.info("等待追加保证金到账 Hyperliquid...")
-            for _ in range(36):
+            now_hl = before_hl
+            for _ in range(60):
                 time.sleep(5)
                 now_hl = float(info.user_state(hl_main_addr)["marginSummary"]["accountValue"])
                 if now_hl >= before_hl + add_hl_usd * 0.8:
