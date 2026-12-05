@@ -11,7 +11,16 @@ import {
   RotateCcw,
   Lock,
 } from 'lucide-react';
-import type { ActionName, ActionTaskState, LiveHlResponse, ServerStatusResponse } from '../types/terminal';
+import type {
+  ActionName,
+  ActionTaskState,
+  LiveHlResponse,
+  MarketCoin,
+  MarketRange,
+  MarketTrendResponse,
+  ServerStatusResponse,
+} from '../types/terminal';
+import { MarketTrendSection } from './MarketTrendSection';
 
 interface MonitorViewProps {
   status: ServerStatusResponse | null;
@@ -28,6 +37,14 @@ interface MonitorViewProps {
   actionError: string | null;
   onClearActionError: () => void;
   onTriggerAction: (action: ActionName) => Promise<void>;
+  trendCoin: MarketCoin;
+  trendRange: MarketRange;
+  marketTrend: MarketTrendResponse | null;
+  trendLoading: boolean;
+  trendError: string | null;
+  onTrendCoinChange: (coin: MarketCoin) => void;
+  onTrendRangeChange: (range: MarketRange) => void;
+  onRefreshTrend: () => void;
 }
 
 const ACTION_META: Record<
@@ -74,6 +91,14 @@ export function MonitorView({
   actionError,
   onClearActionError,
   onTriggerAction,
+  trendCoin,
+  trendRange,
+  marketTrend,
+  trendLoading,
+  trendError,
+  onTrendCoinChange,
+  onTrendRangeChange,
+  onRefreshTrend,
 }: MonitorViewProps) {
   const [addressError, setAddressError] = useState<string | null>(null);
   const [logFilter, setLogFilter] = useState<'all' | 'alerts'>('all');
@@ -179,7 +204,7 @@ export function MonitorView({
   return (
     <div className="space-y-8">
       {/* 顶部标题与状态概要 */}
-      <div id="overview" className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 border-b border-slate-800 pb-6">
+      <div id="overview" className="scroll-mt-20 flex flex-col sm:flex-row sm:items-end justify-between gap-4 border-b border-slate-800 pb-6">
         <div>
           <p className="text-xs text-slate-400">
             {cfg ? (cfg.dryRun ? '运行模式：模拟演练 (DRY_RUN=true)' : '运行模式：实盘交易 (DRY_RUN=false)') : '等待读取服务器配置'}
@@ -293,7 +318,7 @@ export function MonitorView({
       </div>
 
       {/* 一键策略调度与极端行情控制面板 */}
-      <section id="actions" className="rounded-xl border border-slate-800 bg-slate-900 p-6 space-y-5">
+      <section id="actions" className="scroll-mt-20 rounded-xl border border-slate-800 bg-slate-900 p-6 space-y-5">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b border-slate-800">
           <div>
             <h2 className="text-base font-semibold text-slate-100">一键调度与极端行情应急控制</h2>
@@ -442,8 +467,25 @@ export function MonitorView({
         )}
       </section>
 
+      {/* BTC / ETH 趋势查询与稳健策略参考 */}
+      <MarketTrendSection
+        coin={trendCoin}
+        range={trendRange}
+        data={marketTrend}
+        loading={trendLoading}
+        error={trendError}
+        activeEthRange={
+          uni
+            ? { lower: uni.price_lower, upper: uni.price_upper, inRange: uni.in_range }
+            : null
+        }
+        onCoinChange={onTrendCoinChange}
+        onRangeChange={onTrendRangeChange}
+        onRefresh={onRefreshTrend}
+      />
+
       {/* 盈亏与仓位逐项拆解表 */}
-      <section id="pnl" className="rounded-xl border border-slate-800 bg-slate-900 p-6 space-y-4">
+      <section id="pnl" className="scroll-mt-20 rounded-xl border border-slate-800 bg-slate-900 p-6 space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b border-slate-800">
           <h2 className="text-base font-semibold text-slate-100">各策略仓位与实时盈亏明细</h2>
           <span className="text-xs text-slate-400 font-mono tabular-nums">
@@ -651,7 +693,7 @@ export function MonitorView({
       </div>
 
       {/* 底部：真实 bot.log 运行日志 */}
-      <section id="logs" className="rounded-xl border border-slate-800 bg-slate-900 p-6 space-y-4">
+      <section id="logs" className="scroll-mt-20 rounded-xl border border-slate-800 bg-slate-900 p-6 space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-slate-800">
           <div className="flex items-center gap-2">
             <Terminal className="h-4 w-4 text-emerald-400 shrink-0" />

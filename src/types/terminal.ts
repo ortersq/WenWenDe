@@ -133,3 +133,32 @@ export interface ActionTaskState {
   outputLines: string[];
 }
 
+export type MarketCoin = 'ETH' | 'BTC';
+export type MarketRange = '24h' | '7d' | '30d';
+
+export interface MarketCandle {
+  timestamp: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+}
+
+export interface AssetMarketSnapshot {
+  coin: MarketCoin;
+  markPx: number;
+  prevDayPx: number;
+  dayChangePct: number;
+  annualFundingPct: number;
+  dayVolumeUsd: number;
+}
+
+export interface MarketTrendResponse {
+  coin: MarketCoin;
+  range: MarketRange;
+  interval: '1h' | '4h' | '1d';
+  fetchedAt: string;
+  snapshots: Record<MarketCoin, AssetMarketSnapshot>;
+  candles: MarketCandle[];
+}

@@ -437,6 +437,119 @@ async function createServer() {
     }
   });
 
+  // Authenticated BTC & ETH trend query endpoint (Hyperliquid candleSnapshot + metaAndAssetCtxs)
+  app.get('/api/market-trend', requireAuth, async (req, res) => {
+    const rawCoin = typeof req.query.coin === 'string' ? req.query.coin.trim().toUpperCase() : 'ETH';
+    const rawRange = typeof req.query.range === 'string' ? req.query.range.trim().toLowerCase() : '7d';
+
+    if (rawCoin !== 'BTC' && rawCoin !== 'ETH') {
+      res.status(400).json({ error: '仅支持查询 BTC 或 ETH 行情' });
+      return;
+    }
+
+    const rangeSpecMap: Record<string, { interval: '1h' | '4h' | '1d'; durationMs: number }> = {
+      '24h': { interval: '1h', durationMs: 24 * 60 * 60 * 1000 },
+      '7d': { interval: '4h', durationMs: 7 * 24 * 60 * 60 * 1000 },
+      '30d': { interval: '1d', durationMs: 30 * 24 * 60 * 60 * 1000 },
+    };
+    const rangeSpec = rangeSpecMap[rawRange];
+    if (!rangeSpec) {
+      res.status(400).json({ error: '无效的时间周期，仅支持 24h / 7d / 30d' });
+      return;
+    }
+
+    const nowMs = Date.now();
+    const startMs = nowMs - rangeSpec.durationMs;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
+
+    try {
+      const [candleRes, metaRes] = await Promise.all([
+        fetch(HL_INFO_URL, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            type: 'candleSnapshot',
+            req: { coin: rawCoin, interval: rangeSpec.interval, startTime: startMs, endTime: nowMs },
+          }),
+          signal: controller.signal,
+        }),
+        fetch(HL_INFO_URL, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ type: 'metaAndAssetCtxs' }),
+          signal: controller.signal,
+        }),
+      ]);
+
+      if (!candleRes.ok || !metaRes.ok) {
+        res.status(502).json({ error: `行情接口响应异常 (${candleRes.status}/${metaRes.status})` });
+        return;
+      }
+
+      const rawCandles = (await candleRes.json()) as Array<{
+        t?: number;
+        o?: string;
+        h?: string;
+        l?: string;
+        c?: string;
+        v?: string;
+      }>;
+      const metaData = (await metaRes.json()) as [
+        { universe: Array<{ name: string }> },
+        Array<{ markPx?: string; prevDayPx?: string; funding?: string; dayNtlVlm?: string }>,
+      ];
+
+      const buildSnapshot = (coinName: 'BTC' | 'ETH') => {
+        const idx = metaData[0]?.universe?.findIndex((a) => a.name === coinName) ?? -1;
+        const ctx = idx >= 0 ? metaData[1]?.[idx] : undefined;
+        const markPx = Number(ctx?.markPx || 0);
+        const prevDayPx = Number(ctx?.prevDayPx || 0);
+        const dayChangePct = prevDayPx > 0 ? ((markPx - prevDayPx) / prevDayPx) * 100 : 0;
+        const annualFundingPct = Number(ctx?.funding || 0) * 24 * 365 * 100;
+        const dayVolumeUsd = Number(ctx?.dayNtlVlm || 0);
+        return {
+          coin: coinName,
+          markPx,
+          prevDayPx,
+          dayChangePct,
+          annualFundingPct,
+          dayVolumeUsd,
+        };
+      };
+
+      const candles = (Array.isArray(rawCandles) ? rawCandles : [])
+        .map((c) => ({
+          timestamp: Number(c.t || 0),
+          open: Number(c.o || 0),
+          high: Number(c.h || 0),
+          low: Number(c.l || 0),
+          close: Number(c.c || 0),
+          volume: Number(c.v || 0),
+        }))
+        .filter((c) => c.timestamp > 0 && c.close > 0)
+        .sort((a, b) => a.timestamp - b.timestamp);
+
+      res.json({
+        coin: rawCoin,
+        range: rawRange,
+        interval: rangeSpec.interval,
+        fetchedAt: new Date().toISOString(),
+        snapshots: {
+          BTC: buildSnapshot('BTC'),
+          ETH: buildSnapshot('ETH'),
+        },
+        candles,
+      });
+    } catch (err) {
+      res.status(504).json({
+        error: err instanceof Error && err.name === 'AbortError' ? '行情走势查询超时，请重试' : '无法连接到行情数据源',
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+
   // Authenticated action status & single-flight Python ops launcher (zero shell interpolation)
   app.get('/api/actions/status', requireAuth, (_req, res) => {
     res.json({ task: currentTask });

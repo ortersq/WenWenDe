@@ -6,6 +6,9 @@ import type {
   ActionTaskState,
   AuthStateResponse,
   LiveHlResponse,
+  MarketCoin,
+  MarketRange,
+  MarketTrendResponse,
   ServerStatusResponse,
 } from './types/terminal';
 
@@ -23,6 +26,12 @@ export default function App() {
   const [actionTask, setActionTask] = useState<ActionTaskState | null>(null);
   const [actionSubmitting, setActionSubmitting] = useState<boolean>(false);
   const [actionError, setActionError] = useState<string | null>(null);
+
+  const [trendCoin, setTrendCoin] = useState<MarketCoin>('ETH');
+  const [trendRange, setTrendRange] = useState<MarketRange>('7d');
+  const [marketTrend, setMarketTrend] = useState<MarketTrendResponse | null>(null);
+  const [trendLoading, setTrendLoading] = useState<boolean>(false);
+  const [trendError, setTrendError] = useState<string | null>(null);
 
   const refreshAuthState = useCallback(async () => {
     setAuthLoading(true);
@@ -46,6 +55,7 @@ export default function App() {
     setStatus(null);
     setLiveHl(null);
     setActionTask(null);
+    setMarketTrend(null);
     refreshAuthState();
   }, [refreshAuthState]);
 
@@ -96,6 +106,34 @@ export default function App() {
     [authToken, handleLogout],
   );
 
+  const fetchMarketTrend = useCallback(
+    async (coin: MarketCoin, range: MarketRange) => {
+      if (!authToken) return;
+      setTrendLoading(true);
+      setTrendError(null);
+      try {
+        const res = await fetch(`/api/market-trend?coin=${encodeURIComponent(coin)}&range=${encodeURIComponent(range)}`, {
+          headers: { Authorization: `Bearer ${authToken}` },
+        });
+        if (res.status === 401) {
+          handleLogout();
+          return;
+        }
+        const payload = (await res.json().catch(() => null)) as (MarketTrendResponse & { error?: string }) | null;
+        if (!res.ok || !payload || !Array.isArray(payload.candles)) {
+          setTrendError(payload?.error || `行情接口返回 ${res.status}`);
+          return;
+        }
+        setMarketTrend(payload);
+      } catch {
+        setTrendError('无法读取 BTC / ETH 历史走势数据');
+      } finally {
+        setTrendLoading(false);
+      }
+    },
+    [authToken, handleLogout],
+  );
+
   useEffect(() => {
     if (!authToken) return;
     fetchDashboardData();
@@ -104,6 +142,11 @@ export default function App() {
     }, 30000);
     return () => clearInterval(timer);
   }, [authToken, fetchDashboardData, customHlAddress]);
+
+  useEffect(() => {
+    if (!authToken) return;
+    fetchMarketTrend(trendCoin, trendRange);
+  }, [authToken, trendCoin, trendRange, fetchMarketTrend]);
 
   // 当一键操作任务处于 running 状态时，每 1.5 秒拉取最新日志并在结束时自动刷新总览
   useEffect(() => {
@@ -198,6 +241,9 @@ export default function App() {
             <a href="#actions" className="hover:text-emerald-400 transition-colors whitespace-nowrap shrink-0">
               策略操作
             </a>
+            <a href="#market-trend" className="hover:text-emerald-400 transition-colors whitespace-nowrap shrink-0">
+              趋势查询
+            </a>
             <a href="#pnl" className="hover:text-emerald-400 transition-colors whitespace-nowrap shrink-0">
               盈亏明细
             </a>
@@ -208,7 +254,10 @@ export default function App() {
 
           <button
             type="button"
-            onClick={() => fetchDashboardData(customHlAddress.trim() || undefined)}
+            onClick={() => {
+              fetchDashboardData(customHlAddress.trim() || undefined);
+              fetchMarketTrend(trendCoin, trendRange);
+            }}
             disabled={loading}
             className="px-4 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
           >
@@ -233,6 +282,14 @@ export default function App() {
           actionError={actionError}
           onClearActionError={() => setActionError(null)}
           onTriggerAction={handleTriggerAction}
+          trendCoin={trendCoin}
+          trendRange={trendRange}
+          marketTrend={marketTrend}
+          trendLoading={trendLoading}
+          trendError={trendError}
+          onTrendCoinChange={setTrendCoin}
+          onTrendRangeChange={setTrendRange}
+          onRefreshTrend={() => fetchMarketTrend(trendCoin, trendRange)}
         />
       </main>
 
