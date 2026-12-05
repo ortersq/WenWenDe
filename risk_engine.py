@@ -82,32 +82,88 @@ def compute_adaptive_eth_range_from_candles(
     return 0.15, f"常规行情自动匹配 ±15% (7d振幅 {amplitude_pct:.1f}% / 年化波动 {annual_vol_pct:.0f}%)"
 
 
+def normalize_external_candles(source: str, payload: Any) -> List[Dict[str, Any]]:
+    """将 Binance Vision 或 OKX K 线响应统一转换为 {h, l, c} 列表"""
+    rows: List[Any] = []
+    if source == "binance" and isinstance(payload, list):
+        rows = payload
+    elif source == "okx" and isinstance(payload, dict) and isinstance(payload.get("data"), list):
+        # OKX 返回逆序，反转按时间正序
+        rows = list(reversed(payload["data"]))
+    else:
+        return []
+
+    out: List[Dict[str, Any]] = []
+    for row in rows:
+        if not isinstance(row, (list, tuple)) or len(row) < 5:
+            continue
+        try:
+            h = float(row[2])
+            l = float(row[3])
+            c = float(row[4])
+            if h > 0 and l > 0 and c > 0:
+                out.append({"h": h, "l": l, "c": c})
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
 def fetch_adaptive_eth_range_pct(config_value: str = "auto") -> Tuple[float, str]:
     raw = (config_value or "auto").strip().lower()
     if raw and raw != "auto":
         return compute_adaptive_eth_range_from_candles([], config_value)
 
+    # 1. 主源 Hyperliquid (含 1 次快速重试)
+    for _ in range(2):
+        try:
+            now_ms = int(time.time() * 1000)
+            start_ms = now_ms - 7 * 24 * 3600 * 1000
+            payload = json.dumps(
+                {
+                    "type": "candleSnapshot",
+                    "req": {"coin": "ETH", "interval": "4h", "startTime": start_ms, "endTime": now_ms},
+                }
+            ).encode("utf-8")
+            req = urllib.request.Request(
+                HL_INFO_URL,
+                data=payload,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=6) as resp:
+                candles = json.loads(resp.read().decode("utf-8"))
+            if isinstance(candles, list) and len(candles) >= 6:
+                return compute_adaptive_eth_range_from_candles(candles, "auto")
+        except Exception as e:
+            logger.warning(f"Hyperliquid 7 日 K 线获取重试中: {e}")
+
+    # 2. 备用源 Binance Vision
     try:
-        now_ms = int(time.time() * 1000)
-        start_ms = now_ms - 7 * 24 * 3600 * 1000
-        payload = json.dumps(
-            {
-                "type": "candleSnapshot",
-                "req": {"coin": "ETH", "interval": "4h", "startTime": start_ms, "endTime": now_ms},
-            }
-        ).encode("utf-8")
         req = urllib.request.Request(
-            HL_INFO_URL,
-            data=payload,
-            headers={"Content-Type": "application/json"},
-            method="POST",
+            "https://data-api.binance.vision/api/v3/klines?symbol=ETHUSDT&interval=4h&limit=42",
+            headers={"User-Agent": "WenWenDeBot/1.0"},
         )
         with urllib.request.urlopen(req, timeout=6) as resp:
-            candles = json.loads(resp.read().decode("utf-8"))
-        if isinstance(candles, list):
-            return compute_adaptive_eth_range_from_candles(candles, "auto")
+            candles = normalize_external_candles("binance", json.loads(resp.read().decode("utf-8")))
+        if len(candles) >= 6:
+            pct, reason = compute_adaptive_eth_range_from_candles(candles, "auto")
+            return pct, f"{reason} [Binance镜像]"
     except Exception as e:
-        logger.warning(f"获取 Hyperliquid 7 日 K 线自适应区间失败，回退默认 ±15%: {e}")
+        logger.warning(f"Binance 镜像 K 线获取失败: {e}")
+
+    # 3. 备用源 OKX
+    try:
+        req = urllib.request.Request(
+            "https://www.okx.com/api/v5/market/candles?instId=ETH-USDT-SWAP&bar=4H&limit=42",
+            headers={"User-Agent": "WenWenDeBot/1.0"},
+        )
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            candles = normalize_external_candles("okx", json.loads(resp.read().decode("utf-8")))
+        if len(candles) >= 6:
+            pct, reason = compute_adaptive_eth_range_from_candles(candles, "auto")
+            return pct, f"{reason} [OKX备用]"
+    except Exception as e:
+        logger.warning(f"OKX 备用 K 线获取失败，回退默认 ±15%: {e}")
 
     return 0.15, "回退稳健 ±15%"
 

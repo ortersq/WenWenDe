@@ -195,14 +195,14 @@ export function MarketTrendSection({
     <section id="market-trend" className="scroll-mt-20 rounded-xl border border-slate-800 bg-slate-900 p-6 space-y-5">
       {/* 标题与交互切换栏 */}
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-4 border-b border-slate-800">
-        <div>
+        <div className="min-w-0">
           <h2 className="text-base font-semibold text-slate-100">BTC / ETH 趋势查询与稳健策略参考</h2>
           <p className="text-xs text-slate-400 mt-1">
-            直连 Hyperliquid 实时 K 线与资金费率，结合近期振幅自动评估适合的 LP 区间宽度与对冲节奏。
+            实时评估近 24h / 7d / 30d 趋势与 LP 区间宽度（主源拥堵时自动切换 Binance / OKX 备用行情）。
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
           <div role="group" aria-label="查询币种" className="flex items-center gap-1 p-1 rounded-lg bg-slate-950 border border-slate-800">
             {COIN_OPTIONS.map((item) => (
               <button
@@ -585,8 +585,8 @@ export function MarketTrendSection({
 
           <div className="pt-3 border-t border-slate-800 text-[11px] text-slate-500 font-mono">
             {data?.fetchedAt
-              ? `数据更新于 ${new Date(data.fetchedAt).toLocaleTimeString('zh-CN')} · K 线周期 ${data.interval}`
-              : '数据源：Hyperliquid 官方行情接口'}
+              ? `数据更新于 ${new Date(data.fetchedAt).toLocaleTimeString('zh-CN')} · K 线周期 ${data.interval}${data.sourceLabel ? ` · ${data.sourceLabel}` : ''}`
+              : '数据源：Hyperliquid 官方行情 / 自动备用镜像'}
           </div>
         </div>
       </div>

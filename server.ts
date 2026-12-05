@@ -5,6 +5,15 @@ import crypto from 'crypto';
 import dotenv from 'dotenv';
 import { spawn } from 'child_process';
 import { fileURLToPath } from 'url';
+import {
+  getRangeFetchSpec,
+  parseBinance24hSnapshots,
+  parseBinanceKlines,
+  parseOkxCandles,
+  parseOkxFundingAnnualPct,
+  parseOkxSwapSnapshots,
+} from './src/utils/marketData';
+import type { MarketTrendResponse } from './src/types/terminal';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -37,6 +46,37 @@ interface StoredFallbackAuth {
 
 const loginFailures = new Map<string, { count: number; blockedUntil: number }>();
 let currentTask: ActionTaskState | null = null;
+const marketTrendCache = new Map<string, { data: MarketTrendResponse; savedAt: number }>();
+const MARKET_CACHE_TTL_MS = 15 * 60 * 1000;
+
+async function fetchWithRetry(
+  url: string,
+  init: RequestInit,
+  attempts = 2,
+  retryDelayMs = 320,
+): Promise<Response> {
+  let lastResponse: Response | null = null;
+  let lastError: unknown = null;
+  for (let i = 0; i < attempts; i += 1) {
+    try {
+      const res = await fetch(url, init);
+      if (res.ok || (res.status < 500 && res.status !== 429)) {
+        return res;
+      }
+      lastResponse = res;
+    } catch (err) {
+      lastError = err;
+      if (err instanceof Error && err.name === 'AbortError') {
+        throw err;
+      }
+    }
+    if (i < attempts - 1) {
+      await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
+    }
+  }
+  if (lastResponse) return lastResponse;
+  throw lastError instanceof Error ? lastError : new Error('Upstream request failed');
+}
 
 function readEnvSnapshot(): Record<string, string> {
   const envPath = path.resolve(__dirname, '.env');
@@ -363,13 +403,13 @@ async function createServer() {
 
     try {
       const [userRes, metaRes] = await Promise.all([
-        fetch(HL_INFO_URL, {
+        fetchWithRetry(HL_INFO_URL, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ type: 'clearinghouseState', user: targetAddr }),
           signal: controller.signal,
         }),
-        fetch(HL_INFO_URL, {
+        fetchWithRetry(HL_INFO_URL, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ type: 'metaAndAssetCtxs' }),
@@ -381,7 +421,7 @@ async function createServer() {
         res.status(502).json({
           configured: true,
           address: targetAddr,
-          error: `Hyperliquid API 响应异常 (${userRes.status}/${metaRes.status})`,
+          error: `Hyperliquid 官方接口临时拥堵 (${userRes.status}/${metaRes.status})，请稍候自动重试（不影响链上交易）`,
         });
         return;
       }
@@ -444,7 +484,7 @@ async function createServer() {
     }
   });
 
-  // Authenticated BTC & ETH trend query endpoint (Hyperliquid candleSnapshot + metaAndAssetCtxs)
+  // Authenticated BTC & ETH trend query endpoint (Hyperliquid primary -> Binance Vision -> OKX -> 15m stale cache)
   app.get('/api/market-trend', requireAuth, async (req, res) => {
     const rawCoin = typeof req.query.coin === 'string' ? req.query.coin.trim().toUpperCase() : 'ETH';
     const rawRange = typeof req.query.range === 'string' ? req.query.range.trim().toLowerCase() : '7d';
@@ -454,101 +494,219 @@ async function createServer() {
       return;
     }
 
-    const rangeSpecMap: Record<string, { interval: '1h' | '4h' | '1d'; durationMs: number }> = {
-      '24h': { interval: '1h', durationMs: 24 * 60 * 60 * 1000 },
-      '7d': { interval: '4h', durationMs: 7 * 24 * 60 * 60 * 1000 },
-      '30d': { interval: '1d', durationMs: 30 * 24 * 60 * 60 * 1000 },
-    };
-    const rangeSpec = rangeSpecMap[rawRange];
-    if (!rangeSpec) {
+    if (rawRange !== '24h' && rawRange !== '7d' && rawRange !== '30d') {
       res.status(400).json({ error: '无效的时间周期，仅支持 24h / 7d / 30d' });
       return;
     }
 
-    const nowMs = Date.now();
-    const startMs = nowMs - rangeSpec.durationMs;
+    const coin = rawCoin as 'BTC' | 'ETH';
+    const range = rawRange as '24h' | '7d' | '30d';
+    const spec = getRangeFetchSpec(range);
+    const cacheKey = `${coin}:${range}`;
+
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 8000);
+    const timer = setTimeout(() => controller.abort(), 11000);
+
+    const fetchOkxFundingMap = async (): Promise<Partial<Record<'BTC' | 'ETH', number>>> => {
+      try {
+        const [btcRes, ethRes] = await Promise.all([
+          fetch('https://www.okx.com/api/v5/public/funding-rate?instId=BTC-USDT-SWAP', { signal: controller.signal }),
+          fetch('https://www.okx.com/api/v5/public/funding-rate?instId=ETH-USDT-SWAP', { signal: controller.signal }),
+        ]);
+        const result: Partial<Record<'BTC' | 'ETH', number>> = {};
+        if (btcRes.ok) {
+          const val = parseOkxFundingAnnualPct(await btcRes.json());
+          if (val !== null) result.BTC = val;
+        }
+        if (ethRes.ok) {
+          const val = parseOkxFundingAnnualPct(await ethRes.json());
+          if (val !== null) result.ETH = val;
+        }
+        return result;
+      } catch {
+        return {};
+      }
+    };
+
+    const respondAndCache = (payload: MarketTrendResponse) => {
+      marketTrendCache.set(cacheKey, { data: payload, savedAt: Date.now() });
+      res.json(payload);
+    };
 
     try {
-      const [candleRes, metaRes] = await Promise.all([
-        fetch(HL_INFO_URL, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            type: 'candleSnapshot',
-            req: { coin: rawCoin, interval: rangeSpec.interval, startTime: startMs, endTime: nowMs },
+      // 1) Primary: Hyperliquid (with quick retry on 5xx)
+      try {
+        const nowMs = Date.now();
+        const startMs = nowMs - spec.durationMs;
+        const [candleRes, metaRes] = await Promise.all([
+          fetchWithRetry(HL_INFO_URL, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              type: 'candleSnapshot',
+              req: { coin, interval: spec.hlInterval, startTime: startMs, endTime: nowMs },
+            }),
+            signal: controller.signal,
           }),
-          signal: controller.signal,
-        }),
-        fetch(HL_INFO_URL, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ type: 'metaAndAssetCtxs' }),
-          signal: controller.signal,
-        }),
-      ]);
+          fetchWithRetry(HL_INFO_URL, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ type: 'metaAndAssetCtxs' }),
+            signal: controller.signal,
+          }),
+        ]);
 
-      if (!candleRes.ok || !metaRes.ok) {
-        res.status(502).json({ error: `行情接口响应异常 (${candleRes.status}/${metaRes.status})` });
+        if (candleRes.ok && metaRes.ok) {
+          const rawCandles = (await candleRes.json()) as Array<{
+            t?: number;
+            o?: string;
+            h?: string;
+            l?: string;
+            c?: string;
+            v?: string;
+          }>;
+          const metaData = (await metaRes.json()) as [
+            { universe: Array<{ name: string }> },
+            Array<{ markPx?: string; prevDayPx?: string; funding?: string; dayNtlVlm?: string }>,
+          ];
+
+          const buildSnapshot = (coinName: 'BTC' | 'ETH') => {
+            const idx = metaData[0]?.universe?.findIndex((a) => a.name === coinName) ?? -1;
+            const ctx = idx >= 0 ? metaData[1]?.[idx] : undefined;
+            const markPx = Number(ctx?.markPx || 0);
+            const prevDayPx = Number(ctx?.prevDayPx || 0);
+            const dayChangePct = prevDayPx > 0 ? ((markPx - prevDayPx) / prevDayPx) * 100 : 0;
+            const annualFundingPct = Number(ctx?.funding || 0) * 24 * 365 * 100;
+            const dayVolumeUsd = Number(ctx?.dayNtlVlm || 0);
+            return {
+              coin: coinName,
+              markPx,
+              prevDayPx,
+              dayChangePct,
+              annualFundingPct,
+              dayVolumeUsd,
+            };
+          };
+
+          const candles = (Array.isArray(rawCandles) ? rawCandles : [])
+            .map((c) => ({
+              timestamp: Number(c.t || 0),
+              open: Number(c.o || 0),
+              high: Number(c.h || 0),
+              low: Number(c.l || 0),
+              close: Number(c.c || 0),
+              volume: Number(c.v || 0),
+            }))
+            .filter((c) => c.timestamp > 0 && c.close > 0)
+            .sort((a, b) => a.timestamp - b.timestamp);
+
+          if (candles.length > 0) {
+            respondAndCache({
+              coin,
+              range,
+              interval: spec.hlInterval,
+              fetchedAt: new Date().toISOString(),
+              sourceLabel: 'Hyperliquid 官方行情',
+              snapshots: {
+                BTC: buildSnapshot('BTC'),
+                ETH: buildSnapshot('ETH'),
+              },
+              candles,
+            });
+            return;
+          }
+        }
+      } catch (err) {
+        if (err instanceof Error && err.name === 'AbortError') throw err;
+      }
+
+      // 2) Fallback 1: Binance Vision global public mirror + OKX perpetual funding rate
+      try {
+        const symbol = `${coin}USDT`;
+        const [klineRes, tickerRes, fundingMap] = await Promise.all([
+          fetch(
+            `https://data-api.binance.vision/api/v3/klines?symbol=${symbol}&interval=${spec.binanceInterval}&limit=${spec.limit}`,
+            { signal: controller.signal },
+          ),
+          fetch(
+            'https://data-api.binance.vision/api/v3/ticker/24hr?symbols=%5B%22BTCUSDT%22,%22ETHUSDT%22%5D',
+            { signal: controller.signal },
+          ),
+          fetchOkxFundingMap(),
+        ]);
+
+        if (klineRes.ok && tickerRes.ok) {
+          const candles = parseBinanceKlines(await klineRes.json());
+          const snapshots = parseBinance24hSnapshots(await tickerRes.json(), fundingMap);
+          if (candles.length > 0 && snapshots) {
+            respondAndCache({
+              coin,
+              range,
+              interval: spec.hlInterval,
+              fetchedAt: new Date().toISOString(),
+              sourceLabel: 'Binance 公共行情镜像（Hyperliquid 临时拥堵自动切换）',
+              snapshots,
+              candles,
+            });
+            return;
+          }
+        }
+      } catch (err) {
+        if (err instanceof Error && err.name === 'AbortError') throw err;
+      }
+
+      // 3) Fallback 2: OKX SWAP Klines + Tickers + Funding
+      try {
+        const instId = `${coin}-USDT-SWAP`;
+        const [okxCandleRes, okxTickersRes, fundingMap] = await Promise.all([
+          fetch(
+            `https://www.okx.com/api/v5/market/candles?instId=${instId}&bar=${spec.okxBar}&limit=${spec.limit}`,
+            { signal: controller.signal },
+          ),
+          fetch('https://www.okx.com/api/v5/market/tickers?instType=SWAP', { signal: controller.signal }),
+          fetchOkxFundingMap(),
+        ]);
+
+        if (okxCandleRes.ok && okxTickersRes.ok) {
+          const candles = parseOkxCandles(await okxCandleRes.json());
+          const snapshots = parseOkxSwapSnapshots(await okxTickersRes.json(), fundingMap);
+          if (candles.length > 0 && snapshots) {
+            respondAndCache({
+              coin,
+              range,
+              interval: spec.hlInterval,
+              fetchedAt: new Date().toISOString(),
+              sourceLabel: 'OKX 永续合约行情（Hyperliquid 临时拥堵自动切换）',
+              snapshots,
+              candles,
+            });
+            return;
+          }
+        }
+      } catch (err) {
+        if (err instanceof Error && err.name === 'AbortError') throw err;
+      }
+
+      // 4) Last resort: Recent 15-minute cached snapshot
+      const cached = marketTrendCache.get(cacheKey);
+      if (cached && Date.now() - cached.savedAt <= MARKET_CACHE_TTL_MS) {
+        res.json({
+          ...cached.data,
+          sourceLabel: '最近 15 分钟缓存行情（上游接口临时波动）',
+        });
         return;
       }
 
-      const rawCandles = (await candleRes.json()) as Array<{
-        t?: number;
-        o?: string;
-        h?: string;
-        l?: string;
-        c?: string;
-        v?: string;
-      }>;
-      const metaData = (await metaRes.json()) as [
-        { universe: Array<{ name: string }> },
-        Array<{ markPx?: string; prevDayPx?: string; funding?: string; dayNtlVlm?: string }>,
-      ];
-
-      const buildSnapshot = (coinName: 'BTC' | 'ETH') => {
-        const idx = metaData[0]?.universe?.findIndex((a) => a.name === coinName) ?? -1;
-        const ctx = idx >= 0 ? metaData[1]?.[idx] : undefined;
-        const markPx = Number(ctx?.markPx || 0);
-        const prevDayPx = Number(ctx?.prevDayPx || 0);
-        const dayChangePct = prevDayPx > 0 ? ((markPx - prevDayPx) / prevDayPx) * 100 : 0;
-        const annualFundingPct = Number(ctx?.funding || 0) * 24 * 365 * 100;
-        const dayVolumeUsd = Number(ctx?.dayNtlVlm || 0);
-        return {
-          coin: coinName,
-          markPx,
-          prevDayPx,
-          dayChangePct,
-          annualFundingPct,
-          dayVolumeUsd,
-        };
-      };
-
-      const candles = (Array.isArray(rawCandles) ? rawCandles : [])
-        .map((c) => ({
-          timestamp: Number(c.t || 0),
-          open: Number(c.o || 0),
-          high: Number(c.h || 0),
-          low: Number(c.l || 0),
-          close: Number(c.c || 0),
-          volume: Number(c.v || 0),
-        }))
-        .filter((c) => c.timestamp > 0 && c.close > 0)
-        .sort((a, b) => a.timestamp - b.timestamp);
-
-      res.json({
-        coin: rawCoin,
-        range: rawRange,
-        interval: rangeSpec.interval,
-        fetchedAt: new Date().toISOString(),
-        snapshots: {
-          BTC: buildSnapshot('BTC'),
-          ETH: buildSnapshot('ETH'),
-        },
-        candles,
-      });
+      res.status(502).json({ error: '行情主源与备用镜像均暂不可用，请稍后点击「立即查询」重试' });
     } catch (err) {
+      const cached = marketTrendCache.get(cacheKey);
+      if (cached && Date.now() - cached.savedAt <= MARKET_CACHE_TTL_MS) {
+        res.json({
+          ...cached.data,
+          sourceLabel: '最近 15 分钟缓存行情（网络请求超时兜底）',
+        });
+        return;
+      }
       res.status(504).json({
         error: err instanceof Error && err.name === 'AbortError' ? '行情走势查询超时，请重试' : '无法连接到行情数据源',
       });

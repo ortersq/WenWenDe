@@ -1,6 +1,10 @@
 # -*- coding: utf-8 -*-
 import unittest
-from risk_engine import compute_adaptive_eth_range_from_candles, evaluate_autonomous_risk
+from risk_engine import (
+    compute_adaptive_eth_range_from_candles,
+    evaluate_autonomous_risk,
+    normalize_external_candles,
+)
 
 
 def _make_candles(closes, spread=0.004):
@@ -208,6 +212,24 @@ class TestRiskEngine(unittest.TestCase):
             trades_24h_count=0,
         )
         self.assertTrue(d_stable["recenter_stable"])
+
+    def test_external_candle_normalization_for_fallback_feeds(self):
+        bn = [[1700000000000, "1400", "1450", "1390", "1440", "100"]] * 8
+        norm_bn = normalize_external_candles("binance", bn)
+        self.assertEqual(len(norm_bn), 8)
+        self.assertEqual(norm_bn[0]["c"], 1440.0)
+
+        okx = {
+            "code": "0",
+            "data": [
+                ["1700014400000", "1410", "1425", "1400", "1420", "100"],
+                ["1700000000000", "1400", "1415", "1395", "1410", "90"],
+            ],
+        }
+        norm_okx = normalize_external_candles("okx", okx)
+        self.assertEqual(len(norm_okx), 2)
+        self.assertEqual(norm_okx[0]["c"], 1410.0)
+        self.assertEqual(norm_okx[1]["c"], 1420.0)
 
 
 if __name__ == "__main__":

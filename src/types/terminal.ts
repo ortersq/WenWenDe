@@ -176,6 +176,7 @@ export interface MarketTrendResponse {
   range: MarketRange;
   interval: '1h' | '4h' | '1d';
   fetchedAt: string;
+  sourceLabel?: string;
   snapshots: Record<MarketCoin, AssetMarketSnapshot>;
   candles: MarketCandle[];
 }
