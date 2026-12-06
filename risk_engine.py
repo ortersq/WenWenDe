@@ -2,13 +2,15 @@
 """
 纯量化风控与自适应参数决策引擎 (risk_engine.py)
 负责：
-  1. 根据近期 Hyperliquid 7 日 K 线振幅与年化波动率，自动选择稳健 ETH LP 区间宽度 (±12% / ±15% / ±20%)
-  2. 全自动无人值守风控状态机：
-     - 突发大额偏差即时纠偏通道（绕过 5 分钟普通冷却，仅留 45 秒防重锁）
+  1. 根据近期 7 日 4h K 线振幅与年化波动率，自动选择稳健 ETH LP 区间宽度 (±12% / ±15% / ±20%)
+     （主源 Hyperliquid 拥堵时自动切换 Binance / OKX 备用 K 线）
+  2. 全自动无人值守风控状态机（针对 2000U 级别与 -50%~-80% / +50%~+100% 极端行情保本优化）：
+     - 剧烈急跌/暴涨冲击刹车（30 分钟振幅 >= 8% 时暂停重开 LP，锁死 1:1 零无常损失对冲态）
+     - 突发大额偏差即时纠偏通道（绕过 5 分钟普通冷却，仅留 45 秒防重锁；平空降仓永不被日限额阻断）
      - 出圈持续确认后自动重开区间（防假突破反复磨损）
      - 稳定币池出圈自愈判断
      - 暴涨保证金高危自动跨链追保（含 5 分钟防重复充值冷却）
-     - 黑天鹅极端行情全自动平仓避险（稳定币严重脱锚 / 保证金濒危 >= 85% / 极端价差持续脱轨）
+     - 黑天鹅极端行情全自动平仓避险（稳定币脱锚 >= 1.2% 连续2次 / 保证金危急 >= 78% / 真实杠杆 >= 2.6x / 强平距离 <= 22% / 极端价差持续脱轨）
 """
 
 import math
@@ -88,7 +90,6 @@ def normalize_external_candles(source: str, payload: Any) -> List[Dict[str, Any]
     if source == "binance" and isinstance(payload, list):
         rows = payload
     elif source == "okx" and isinstance(payload, dict) and isinstance(payload.get("data"), list):
-        # OKX 返回逆序，反转按时间正序
         rows = list(reversed(payload["data"]))
     else:
         return []
@@ -168,6 +169,49 @@ def fetch_adaptive_eth_range_pct(config_value: str = "auto") -> Tuple[float, str
     return 0.15, "回退稳健 ±15%"
 
 
+def compute_capital_reserves(
+    *,
+    total_capital_est_usd: float,
+    available_usdc_usd: float,
+    arb_gas_usd: float,
+    is_topup: bool = False,
+    auto_gas_topup: bool = True,
+    gas_min_usd: float = 5.0,
+    gas_target_usd: float = 8.0,
+    idle_usdc_reserve_target: float = 40.0,
+) -> Dict[str, float]:
+    """计算全自动部署或加仓前的【Arbitrum ETH Gas 预留】与【追保备用闲置 USDC 预留】"""
+    if total_capital_est_usd >= 500.0:
+        reserve_usdc_usd = max(0.0, idle_usdc_reserve_target)
+    elif total_capital_est_usd >= 180.0:
+        reserve_usdc_usd = round(min(idle_usdc_reserve_target, (total_capital_est_usd - 140.0) * 0.25), 2)
+    else:
+        reserve_usdc_usd = 0.0
+
+    gas_topup_usd = 0.0
+    if auto_gas_topup and arb_gas_usd < gas_min_usd:
+        desired_gas = max(0.0, gas_target_usd - arb_gas_usd)
+        if desired_gas >= 1.5:
+            if is_topup:
+                max_spend = max(0.0, available_usdc_usd - reserve_usdc_usd)
+                if arb_gas_usd < 2.5 and available_usdc_usd >= 12.0:
+                    max_spend = max(max_spend, desired_gas)
+            else:
+                max_spend = max(0.0, total_capital_est_usd - reserve_usdc_usd - 45.0)
+            gas_topup_usd = round(min(desired_gas, max_spend), 2)
+            if gas_topup_usd < 1.5:
+                gas_topup_usd = 0.0
+
+    base_for_deploy = available_usdc_usd if is_topup else total_capital_est_usd
+    deployable_usd = round(max(0.0, base_for_deploy - reserve_usdc_usd - gas_topup_usd), 2)
+
+    return {
+        "gas_topup_usd": gas_topup_usd,
+        "reserve_usdc_usd": round(reserve_usdc_usd, 2),
+        "deployable_usd": deployable_usd,
+    }
+
+
 def evaluate_autonomous_risk(
     *,
     now_ts: float,
@@ -190,6 +234,10 @@ def evaluate_autonomous_risk(
     last_trade_ts: float,
     trades_24h_count: int,
     last_margin_rescue_ts: float = 0.0,
+    notional_leverage: float = 0.0,
+    liq_distance_pct: Optional[float] = None,
+    price_move_30m_pct: float = 0.0,
+    is_reducing_short: bool = False,
     auto_recenter_enabled: bool = True,
     auto_black_swan_enabled: bool = True,
     out_of_range_confirm_sec: int = 900,
@@ -197,17 +245,18 @@ def evaluate_autonomous_risk(
     recenter_cooldown_sec: int = 7200,
     max_daily_recenters: int = 3,
     cooldown_seconds: int = 300,
-    max_daily_trades: int = 24,
-    max_price_divergence: float = 0.015,
+    max_daily_trades: int = 36,
+    max_price_divergence: float = 0.02,
     extreme_divergence_ratio: float = 0.035,
-    extreme_div_confirm_sec: int = 300,
-    margin_rescue_ratio: float = 0.78,
-    margin_emergency_ratio: float = 0.85,
+    extreme_div_confirm_sec: int = 180,
+    margin_rescue_ratio: float = 0.68,
+    margin_emergency_ratio: float = 0.78,
+    shock_freeze_move_pct: float = 0.08,
 ) -> Dict[str, Any]:
-    """根据当前持仓、价差、保证金、稳定币锚定情况返回全自动决策指令"""
+    """根据当前持仓、价差、实际杠杆、强平距离、短时剧烈波动与稳定币锚定返回全自动保本决策"""
 
-    # 1. 稳定币脱锚跟踪（连续 3 次偏离 >= 1.5%）
-    if stable_present and stable_price > 0 and abs(stable_price - 1.0) >= 0.015:
+    # 1. 稳定币脱锚跟踪（连续 2 次偏离 >= 1.2% 约 60 秒即触发）
+    if stable_present and stable_price > 0 and abs(stable_price - 1.0) >= 0.012:
         next_depeg_streak = severe_depeg_streak + 1
     else:
         next_depeg_streak = 0
@@ -218,13 +267,17 @@ def evaluate_autonomous_risk(
     else:
         next_severe_div_since = None
 
-    # 3. 超级黑天鹅自动避险判定（最高优先级）
+    # 3. 超级黑天鹅自动避险判定（最高优先级：保本防爆仓/防脱锚）
     emergency_reason: Optional[str] = None
     if auto_black_swan_enabled:
-        if next_depeg_streak >= 3:
+        if next_depeg_streak >= 2:
             emergency_reason = f"STABLECOIN_DEPEG (USDC/USDT0={stable_price:.4f})"
         elif margin_ratio >= margin_emergency_ratio:
             emergency_reason = f"MARGIN_CRITICAL ({margin_ratio * 100:.1f}% >= {margin_emergency_ratio * 100:.0f}%)"
+        elif notional_leverage >= 2.6:
+            emergency_reason = f"LEVERAGE_CRITICAL ({notional_leverage:.2f}x >= 2.60x)"
+        elif liq_distance_pct is not None and liq_distance_pct <= 0.22:
+            emergency_reason = f"LIQ_DISTANCE_CRITICAL (强平距离仅 {liq_distance_pct * 100:.1f}%)"
         elif next_severe_div_since is not None and (now_ts - next_severe_div_since) >= extreme_div_confirm_sec:
             emergency_reason = f"EXTREME_DIVERGENCE ({price_divergence * 100:.2f}% 持续超过 {extreme_div_confirm_sec}s)"
 
@@ -247,29 +300,33 @@ def evaluate_autonomous_risk(
             "recenter_eth": False,
             "recenter_stable": False,
             "hedge_action": "NONE",
+            "shock_hold": False,
             "out_of_range_since": next_oor_since,
             "stable_oor_since": next_stable_oor_since,
             "severe_depeg_streak": next_depeg_streak,
             "severe_div_since": next_severe_div_since,
         }
 
-    # 5. 自动跨链追保（保证金率 >= 78% 且距离上次跨链 >= 5 分钟，且钱包有 >= 10 USDC）
+    # 5. 自动跨链追保（保证金率 >= 68% 或 实际杠杆 >= 2.0x 且钱包有 >= 10 USDC）
     rescue_deposit_usdc = 0.0
     if (
-        margin_ratio >= margin_rescue_ratio
+        (margin_ratio >= margin_rescue_ratio or notional_leverage >= 2.0)
         and arb_idle_usdc >= 10.0
         and (last_margin_rescue_ts <= 0.0 or (now_ts - last_margin_rescue_ts) >= 300)
     ):
-        # 留 $2 缓冲并至少转入 $10，最高转可用闲置的 85%
         rescue_deposit_usdc = round(min(max(10.0, arb_idle_usdc * 0.85), max(0.0, arb_idle_usdc - 1.5)), 2)
         if rescue_deposit_usdc < 10.0:
             rescue_deposit_usdc = 0.0
 
-    # 6. 自动重开判断（ETH 池 & 稳定币池）
+    # 6. 暴涨暴跌剧烈冲击刹车：30分钟内剧烈波动 >= 8% 时暂停重开 LP，锁死零无常损失对冲态
+    shock_hold = price_move_30m_pct >= shock_freeze_move_pct
+
+    # 7. 自动重开判断（ETH 池 & 稳定币池）
     recenter_cooldown_ok = last_recenter_ts <= 0.0 or (now_ts - last_recenter_ts) >= recenter_cooldown_sec
     recenter_eth = False
     if (
         auto_recenter_enabled
+        and not shock_hold
         and next_oor_since is not None
         and (now_ts - next_oor_since) >= out_of_range_confirm_sec
         and price_divergence <= max_price_divergence
@@ -281,6 +338,7 @@ def evaluate_autonomous_risk(
     recenter_stable = False
     if (
         auto_recenter_enabled
+        and not shock_hold
         and stable_present
         and next_stable_oor_since is not None
         and (now_ts - next_stable_oor_since) >= stable_oor_confirm_sec
@@ -290,17 +348,21 @@ def evaluate_autonomous_risk(
     ):
         recenter_stable = True
 
-    # 7. 常规对冲 vs 突发快速通道（大偏差时绕过 300s 普通冷却，保留 45s 防重锁）
+    # 8. 常规对冲 vs 突发快速通道
+    # - 若偏差较大 (>= max(2.5*th, 10% LP)) 或 正在平空降仓，绕过 300s 冷却走 45s 快速通道
+    # - 减仓平空操作（is_reducing_short=True）永不被日均次数上限阻断！
     hedge_action = "NONE"
-    if not recenter_eth and price_divergence <= max_price_divergence and delta_usd >= effective_threshold_usd:
-        emergency_delta_trigger = max(effective_threshold_usd * 2.5, lp_val_usd * 0.12)
+    # 允许在剧烈行情时（最大 2.5% 价差内）完成紧急风控对冲，平空降风险允许到 3.5%
+    effective_div_limit = extreme_divergence_ratio if is_reducing_short else max(max_price_divergence, 0.025 if delta_usd >= lp_val_usd * 0.10 else max_price_divergence)
+
+    if not recenter_eth and price_divergence <= effective_div_limit and delta_usd >= effective_threshold_usd:
+        emergency_delta_trigger = max(effective_threshold_usd * 2.5, lp_val_usd * 0.10)
         is_urgent = delta_usd >= emergency_delta_trigger
         elapsed = float("inf") if last_trade_ts <= 0.0 else (now_ts - last_trade_ts)
 
-        if is_urgent:
-            # 突发急涨急跌允许 45 秒后快速纠偏，并给予紧急额度上限 (+6)
-            if elapsed >= 45 and trades_24h_count < (max_daily_trades + 6):
-                hedge_action = "EMERGENCY_FAST"
+        if is_urgent or is_reducing_short:
+            if elapsed >= 45 and (is_reducing_short or trades_24h_count < (max_daily_trades + 12)):
+                hedge_action = "EMERGENCY_FAST" if is_urgent else ("NORMAL" if elapsed >= cooldown_seconds else "NONE")
         else:
             if elapsed >= cooldown_seconds and trades_24h_count < max_daily_trades:
                 hedge_action = "NORMAL"
@@ -311,6 +373,7 @@ def evaluate_autonomous_risk(
         "recenter_eth": recenter_eth,
         "recenter_stable": recenter_stable,
         "hedge_action": hedge_action,
+        "shock_hold": shock_hold,
         "out_of_range_since": next_oor_since,
         "stable_oor_since": next_stable_oor_since,
         "severe_depeg_streak": next_depeg_streak,

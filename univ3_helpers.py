@@ -35,6 +35,10 @@ ERC20_ABI = [
     {"inputs": [{"internalType": "address", "name": "to", "type": "address"}, {"internalType": "uint256", "name": "value", "type": "uint256"}], "name": "transfer", "outputs": [{"internalType": "bool", "name": "", "type": "bool"}], "stateMutability": "nonpayable", "type": "function"},
 ]
 
+WETH_ABI = [
+    {"inputs": [{"internalType": "uint256", "name": "wad", "type": "uint256"}], "name": "withdraw", "outputs": [], "stateMutability": "nonpayable", "type": "function"},
+]
+
 FACTORY_ABI = [
     {
         "inputs": [
@@ -431,6 +435,61 @@ def swap_exact_input_single(
     received = max(0, bal_after - bal_before)
     logger.info(f"💱 Swap 完成: 收到 {received} 最小单位代币 ({token_out})")
     return received
+
+
+def unwrap_weth_to_eth(w3: Web3, account: Any, amount_raw: int, dry_run: bool = False) -> None:
+    """将 Arbitrum WETH 解包为原生 ETH（用于自动补充链上 Gas）"""
+    if amount_raw <= 0:
+        return
+    if dry_run:
+        logger.info(f"[DRY_RUN] 将解包 {amount_raw / 1e18:.6f} WETH -> 原生 Arbitrum ETH")
+        return
+    weth = w3.eth.contract(address=ARB_WETH, abi=WETH_ABI)
+    logger.info(f"⛽ 正在将 {amount_raw / 1e18:.6f} WETH 解包为原生 Arbitrum ETH Gas...")
+    send_tx(w3, account, weth.functions.withdraw(int(amount_raw)), dry_run=False)
+
+
+def ensure_arbitrum_gas_eth(
+    w3: Web3,
+    account: Any,
+    eth_price_usd: float,
+    gas_min_usd: float = 5.0,
+    gas_target_usd: float = 8.0,
+    min_keep_usdc: float = 0.0,
+    dry_run: bool = False,
+) -> float:
+    """当 Arbitrum ETH Gas 低于阈值 (默认 $5) 时，自动从钱包 USDC 兑换少量 WETH 并解包补齐至目标 (默认 $8)"""
+    if eth_price_usd <= 0:
+        return 0.0
+
+    eth_bal = w3.eth.get_balance(account.address) / 1e18
+    eth_usd = eth_bal * eth_price_usd
+    if eth_usd >= gas_min_usd:
+        return 0.0
+
+    if not dry_run and eth_bal < 0.00008:
+        raise RuntimeError(
+            f"Arbitrum 原生 ETH 仅 {eth_bal:.6f} ETH (不足 ~$0.20 基础启动费)，无法发出首笔链上兑换交易。"
+            f"请先转入极少量原生 ETH（至少 $0.50），之后系统将全程全自动补齐并维持 ${gas_min_usd:.0f}~${gas_target_usd:.0f} Gas！"
+        )
+
+    usdc_raw, usdc_dec = get_erc20_balance(w3, ARB_USDC, account.address)
+    usdc_bal = usdc_raw / (10 ** usdc_dec)
+    avail_for_gas = max(0.0, usdc_bal - min_keep_usdc)
+    need_usd = min(avail_for_gas, max(0.0, gas_target_usd - eth_usd))
+    if need_usd < 1.5:
+        return 0.0
+
+    swap_in_raw = int(round(need_usd * (10 ** usdc_dec)))
+    logger.info(
+        f"⛽ 检测到 Arbitrum ETH Gas 偏低 (${eth_usd:.2f} < ${gas_min_usd:.2f})，"
+        f"自动从 USDC 划出 ${need_usd:.2f} 兑换并解包补充 ETH Gas 至 ~${gas_target_usd:.2f}..."
+    )
+    got_weth_raw = swap_exact_input_single(
+        w3, account, ARB_USDC, ARB_WETH, 500, swap_in_raw, max_slippage=0.015, dry_run=dry_run
+    )
+    unwrap_weth_to_eth(w3, account, got_weth_raw, dry_run=dry_run)
+    return round(need_usd, 2)
 
 
 def mint_v3_position(

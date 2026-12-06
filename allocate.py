@@ -33,6 +33,7 @@ from univ3_helpers import (
     ARB_WETH,
     get_erc20_balance,
     deposit_usdc_to_hyperliquid,
+    ensure_arbitrum_gas_eth,
     get_pool_state,
     compute_ticks_for_range,
     compute_optimal_token0_value_fraction,
@@ -42,7 +43,7 @@ from univ3_helpers import (
     update_env_file,
     write_state_atomic,
 )
-from risk_engine import fetch_adaptive_eth_range_pct
+from risk_engine import fetch_adaptive_eth_range_pct, compute_capital_reserves
 
 logging.basicConfig(
     level=logging.INFO,
@@ -123,23 +124,50 @@ def full_autonomous_allocate() -> None:
     arb_usdc_raw, usdc_dec = get_erc20_balance(w3, ARB_USDC, arb_account.address)
     arb_usdc_bal = arb_usdc_raw / (10 ** usdc_dec)
 
-    user_state = info.user_state(hl_main_addr)
+    user_state = None
+    meta_and_ctxs = None
+    last_err = None
+    for attempt in range(2):
+        try:
+            user_state = info.user_state(hl_main_addr)
+            meta_and_ctxs = info.meta_and_asset_ctxs()
+            break
+        except Exception as e:
+            last_err = e
+            if attempt == 0:
+                time.sleep(0.8)
+    if user_state is None or meta_and_ctxs is None:
+        logger.error(f"❌ 无法读取 Hyperliquid 实时账户状态: {last_err}")
+        sys.exit(1)
+
     hl_account_val = float(user_state["marginSummary"]["accountValue"])
     hl_withdrawable = float(user_state.get("withdrawable", 0.0))
 
-    meta_and_ctxs = info.meta_and_asset_ctxs()
     universe = meta_and_ctxs[0]["universe"]
     eth_idx = next(i for i, a in enumerate(universe) if a["name"] == "ETH")
     eth_sz_decimals = int(universe[eth_idx]["szDecimals"])
     hl_mark_px = float(meta_and_ctxs[1][eth_idx]["markPx"])
 
+    auto_gas_topup = os.getenv("AUTO_GAS_TOPUP", "true").lower() == "true"
+    gas_min_usd = float(os.getenv("GAS_MIN_USD", "5.0"))
+    gas_target_usd = float(os.getenv("GAS_TARGET_USD", "8.0"))
+    idle_usdc_reserve_target = float(os.getenv("IDLE_USDC_RESERVE_USD", "40.0"))
+    arb_gas_usd = arb_eth_bal * hl_mark_px
+
     logger.info(f"运行模式: {'模拟 (DRY_RUN=true)' if dry_run else '实盘真实资金 (DRY_RUN=false)'}")
-    logger.info(f"Arbitrum 钱包 ({arb_account.address}): {arb_eth_bal:.5f} ETH (Gas) | {arb_usdc_bal:.2f} USDC")
+    logger.info(f"Arbitrum 钱包 ({arb_account.address}): {arb_eth_bal:.5f} ETH (${arb_gas_usd:.2f} Gas) | {arb_usdc_bal:.2f} USDC")
     logger.info(f"Hyperliquid 账户 ({hl_main_addr}): 净值=${hl_account_val:.2f} | 可提现=${hl_withdrawable:.2f} | ETH标价=${hl_mark_px:.2f}")
 
-    if not dry_run and arb_eth_bal < 0.0005:
-        logger.error("❌ Arbitrum 钱包 ETH Gas 不足 0.0005 ETH（约 $1.2）。请先转入至少 $3~$5 ETH 作为链上交易手续费！")
-        sys.exit(1)
+    if not dry_run:
+        if auto_gas_topup and arb_eth_bal < 0.00008:
+            logger.error(
+                f"❌ Arbitrum 钱包原生 ETH 仅 {arb_eth_bal:.6f} ETH (< ~$0.20)，不足以发起首笔链上换 Gas 交易。\n"
+                f"   👉 请先往 Arbitrum 转入极少量原生 ETH（至少 $0.50），之后全自动部署将从 USDC 自动补足至 ${gas_target_usd:.0f} ETH Gas！"
+            )
+            sys.exit(1)
+        elif not auto_gas_topup and arb_eth_bal < 0.0005:
+            logger.error("❌ Arbitrum 钱包 ETH Gas 不足 0.0005 ETH（约 $1.2）。请先转入至少 $3~$5 ETH 作为链上交易手续费！")
+            sys.exit(1)
 
     # 检查现有 NFT 是否已存在，并将已部署资产计入总资金（防止半途中断续跑时低估总资产）
     existing_stable_id = int(os.getenv("USDC_USDT_NFT_ID", "0") or "0")
@@ -176,22 +204,37 @@ def full_autonomous_allocate() -> None:
         logger.error(f"❌ 总资金 (${total_capital:.2f}) 过低。受 Hyperliquid 最小 $10 下单限制，建议至少使用 50~100 USDC。")
         sys.exit(1)
 
-    # 读取比例配置（默认 40% 稳定池 + 40% 对冲 LP + 20% 合约保证金缓冲）
-    stable_pct = float(os.getenv("ALLOC_STABLE_PCT", "40"))
-    hedged_pct = float(os.getenv("ALLOC_HEDGED_LP_PCT", "40"))
+    reserves = compute_capital_reserves(
+        total_capital_est_usd=total_capital,
+        available_usdc_usd=total_capital,
+        arb_gas_usd=arb_gas_usd,
+        is_topup=False,
+        auto_gas_topup=auto_gas_topup,
+        gas_min_usd=gas_min_usd,
+        gas_target_usd=gas_target_usd,
+        idle_usdc_reserve_target=idle_usdc_reserve_target,
+    )
+    gas_topup_plan_usd = reserves["gas_topup_usd"]
+    reserve_usdc_usd = reserves["reserve_usdc_usd"]
+    deployable_capital = reserves["deployable_usd"]
+
+    # 读取比例配置（默认 45% 稳定池 + 35% 对冲 LP + 20% 合约保证金缓冲）
+    stable_pct = float(os.getenv("ALLOC_STABLE_PCT", "45"))
+    hedged_pct = float(os.getenv("ALLOC_HEDGED_LP_PCT", "35"))
     margin_pct = float(os.getenv("ALLOC_HL_MARGIN_PCT", "20"))
     if abs((stable_pct + hedged_pct + margin_pct) - 100.0) > 0.1:
         logger.error("❌ 分配比例之和必须等于 100%！")
         sys.exit(1)
 
-    target_stable_usd = total_capital * (stable_pct / 100.0)
-    target_hedged_lp_usd = total_capital * (hedged_pct / 100.0)
-    target_hl_margin_usd = total_capital * (margin_pct / 100.0)
+    target_stable_usd = deployable_capital * (stable_pct / 100.0)
+    target_hedged_lp_usd = deployable_capital * (hedged_pct / 100.0)
+    target_hl_margin_usd = deployable_capital * (margin_pct / 100.0)
 
     logger.info(
-        f"📊 资金分配计划 (总计 ${total_capital:.2f}):\n"
+        f"📊 全自动资金分配计划 (账户总 USDC ≈ ${total_capital:.2f}):\n"
+        f"   0. 自动护盘预留: Gas 补齐 ${gas_topup_plan_usd:.2f} (目标 ~${gas_target_usd:.0f} ETH) + 钱包追保备用金 ${reserve_usdc_usd:.2f} USDC\n"
         f"   1. USDC/USDT 极窄区间 LP ({stable_pct:.0f}%): ${target_stable_usd:.2f}\n"
-        f"   2. WETH/USDC ±10% 对冲 LP ({hedged_pct:.0f}%): ${target_hedged_lp_usd:.2f} (约 ${target_hedged_lp_usd/2:.2f} ETH + ${target_hedged_lp_usd/2:.2f} USDC)\n"
+        f"   2. WETH/USDC 自适应宽区间对冲 LP ({hedged_pct:.0f}%): ${target_hedged_lp_usd:.2f}\n"
         f"   3. Hyperliquid 空单保证金 ({margin_pct:.0f}%): ${target_hl_margin_usd:.2f}"
     )
 
@@ -238,9 +281,14 @@ def full_autonomous_allocate() -> None:
                 logger.error(f"❌ {msg}")
                 sys.exit(1)
 
-    needed_usdc_now = (target_stable_usd if need_stable_mint else 0.0) + (target_hedged_lp_usd if need_eth_mint else 0.0)
+    needed_usdc_now = (
+        (target_stable_usd if need_stable_mint else 0.0)
+        + (target_hedged_lp_usd if need_eth_mint else 0.0)
+        + gas_topup_plan_usd
+        + reserve_usdc_usd
+    )
 
-    # 检查 Arbitrum 钱包 USDC 是否到位；若不足，处理从 Hyperliquid 提现
+    # 检查 Arbitrum 钱包 USDC 是否到位（包含 2 池建仓 + Gas 补齐 + $40 追保备用金）；若不足，自动从 Hyperliquid 提现
     if needed_usdc_now > 0 and arb_usdc_bal < needed_usdc_now - 1.5:
         shortfall = needed_usdc_now - arb_usdc_bal
         withdraw_amt = round(shortfall + 1.0, 2)  # 预留 $1 HL 跨链桥费
@@ -280,6 +328,22 @@ def full_autonomous_allocate() -> None:
             if not dry_run:
                 sys.exit(0)
 
+    # 自动补齐 Arbitrum 原生 ETH Gas 至 $5~$10 安全区（默认补至 $8），全程无需手动转 ETH
+    actual_gas_spent_usd = 0.0
+    if auto_gas_topup and gas_topup_plan_usd >= 1.5:
+        try:
+            actual_gas_spent_usd = ensure_arbitrum_gas_eth(
+                w3,
+                arb_account,
+                hl_mark_px,
+                gas_min_usd=gas_min_usd,
+                gas_target_usd=gas_target_usd,
+                min_keep_usdc=reserve_usdc_usd,
+                dry_run=dry_run,
+            )
+        except Exception as gas_err:
+            logger.warning(f"⚠️ 自动补齐 Arbitrum ETH Gas 提示（跳过并将继续部署）: {gas_err}")
+
     # ================= 策略一：USDC/USDT 极窄区间 LP =================
     stable_nft_id = existing_stable_id
     if need_stable_mint:
@@ -315,17 +379,18 @@ def full_autonomous_allocate() -> None:
             update_env_file({"USDC_USDT_NFT_ID": str(stable_nft_id)})
             logger.info(f"💾 已自动保存 USDC_USDT_NFT_ID={stable_nft_id} 到 .env")
 
-    # ================= 策略二：WETH/USDC ±10% 带对冲做市 LP =================
+    # ================= 策略二：WETH/USDC 自适应宽区间带对冲做市 LP =================
     eth_nft_id = existing_eth_id
     target_short_eth = 0.0
     if need_eth_mint:
         logger.info("----------------------------------------------------------")
-        logger.info(f"⚡ [策略二] 开始部署 WETH/USDC ±10% 做市 LP (${target_hedged_lp_usd:.2f})")
+        logger.info(f"⚡ [策略二] 开始部署 WETH/USDC 自适应宽区间做市 LP (${target_hedged_lp_usd:.2f})")
         pool_eth = get_pool_state(w3, ARB_WETH, ARB_USDC, 500)
         uni_eth_px = pool_eth["price_1_per_0"]
         div = abs(uni_eth_px - hl_mark_px) / hl_mark_px
-        if div > 0.015:
-            logger.error(f"❌ 价差熔断！Uniswap=${uni_eth_px:.2f} vs Hyperliquid=${hl_mark_px:.2f} (偏差 {div*100:.2f}% > 1.5%)")
+        max_div = float(os.getenv("MAX_PRICE_DIVERGENCE", "0.02"))
+        if div > max_div:
+            logger.error(f"❌ 价差熔断！Uniswap=${uni_eth_px:.2f} vs Hyperliquid=${hl_mark_px:.2f} (偏差 {div*100:.2f}% > {max_div*100:.1f}%)")
             sys.exit(1)
 
         eth_range_cfg = os.getenv("ETH_RANGE_PCT", "auto").strip()
@@ -368,10 +433,11 @@ def full_autonomous_allocate() -> None:
         lp_details = get_uniswap_position_details(w3, eth_nft_id)
         target_short_eth = lp_details["amount0"] if lp_details["token0"] == ARB_WETH else lp_details["amount1"]
 
-    # 记录初始投入总本金到 .env（若尚未设置，用于后台计算真实累计盈亏）
+    # 记录初始投入总本金到 .env（扣除转入原生 Gas ETH 的费用，确保未计算 Gas 余额时的盈亏基准准确）
     if not dry_run and not os.getenv("INITIAL_CAPITAL_USD", "").strip():
-        update_env_file({"INITIAL_CAPITAL_USD": f"{total_capital:.2f}"})
-        logger.info(f"💾 已记录初始总本金 INITIAL_CAPITAL_USD={total_capital:.2f} 到 .env")
+        net_init_cap = round(max(10.0, total_capital - actual_gas_spent_usd), 2)
+        update_env_file({"INITIAL_CAPITAL_USD": f"{net_init_cap:.2f}"})
+        logger.info(f"💾 已记录初始总本金 INITIAL_CAPITAL_USD={net_init_cap:.2f} 到 .env (钱包已额外预留 ~${reserve_usdc_usd:.0f} USDC + Gas)")
 
     # ================= 策略二后半段：Hyperliquid 1:1 空单对冲 =================
     logger.info("----------------------------------------------------------")

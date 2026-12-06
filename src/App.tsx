@@ -1,6 +1,7 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { MonitorView } from './components/MonitorView';
 import { LoginView } from './components/LoginView';
+import { fetchWithNetworkRetry, formatNetworkErrorMessage } from './utils/network';
 import type {
   ActionName,
   ActionTaskState,
@@ -33,14 +34,21 @@ export default function App() {
   const [trendLoading, setTrendLoading] = useState<boolean>(false);
   const [trendError, setTrendError] = useState<string | null>(null);
 
+  const customHlAddressRef = useRef<string>('');
+  customHlAddressRef.current = customHlAddress;
+  const hasLoadedStatusRef = useRef<boolean>(false);
+  const statusFailureStreakRef = useRef<number>(0);
+
   const refreshAuthState = useCallback(async () => {
     setAuthLoading(true);
     try {
-      const res = await fetch('/api/auth/state');
+      const res = await fetchWithNetworkRetry('/api/auth/state', { timeoutMs: 8000, retries: 2 });
       if (res.ok) {
         const data = (await res.json()) as AuthStateResponse;
         setAuthState(data);
       }
+    } catch {
+      // LoginView handles null authState cleanly without crashing
     } finally {
       setAuthLoading(false);
     }
@@ -56,49 +64,86 @@ export default function App() {
     setLiveHl(null);
     setActionTask(null);
     setMarketTrend(null);
+    hasLoadedStatusRef.current = false;
+    statusFailureStreakRef.current = 0;
     refreshAuthState();
   }, [refreshAuthState]);
 
   const fetchDashboardData = useCallback(
-    async (overrideAddress?: string) => {
+    async (overrideAddress?: string, options: { isManual?: boolean } = {}) => {
       if (!authToken) return;
-      setLoading(true);
-      setError(null);
+      const isManual = Boolean(options.isManual);
+      if (isManual || !hasLoadedStatusRef.current) {
+        setLoading(true);
+      }
+
       try {
         const headers = { Authorization: `Bearer ${authToken}` };
-        const addrQuery = overrideAddress ? `?address=${encodeURIComponent(overrideAddress)}` : '';
-        const [statusRes, hlRes, taskRes] = await Promise.all([
-          fetch('/api/status', { headers }),
-          fetch(`/api/live-hl${addrQuery}`, { headers }),
-          fetch('/api/actions/status', { headers }),
+        const addrToQuery = (overrideAddress ?? customHlAddressRef.current).trim();
+        const addrQuery = addrToQuery ? `?address=${encodeURIComponent(addrToQuery)}` : '';
+
+        const [statusSettled, hlSettled, taskSettled] = await Promise.allSettled([
+          fetchWithNetworkRetry('/api/status', { headers, timeoutMs: 10000, retries: 1 }),
+          fetchWithNetworkRetry(`/api/live-hl${addrQuery}`, { headers, timeoutMs: 12000, retries: 1 }),
+          fetchWithNetworkRetry('/api/actions/status', { headers, timeoutMs: 8000, retries: 1 }),
         ]);
 
-        if (statusRes.status === 401 || hlRes.status === 401 || taskRes.status === 401) {
+        const responses = [statusSettled, hlSettled, taskSettled]
+          .filter((r): r is PromiseFulfilledResult<Response> => r.status === 'fulfilled')
+          .map((r) => r.value);
+
+        if (responses.some((r) => r.status === 401)) {
           handleLogout();
           return;
         }
 
-        if (!statusRes.ok) {
-          throw new Error(`无法读取 /api/status (${statusRes.status})`);
-        }
-
-        const statusData = (await statusRes.json()) as ServerStatusResponse;
-        setStatus(statusData);
-
-        if (hlRes.ok) {
-          const hlData = (await hlRes.json()) as LiveHlResponse;
-          setLiveHl(hlData);
+        // 1) 主状态接口（独立容错，不被外部 HL 接口拖累）
+        if (statusSettled.status === 'fulfilled' && statusSettled.value.ok) {
+          const statusData = (await statusSettled.value.json()) as ServerStatusResponse;
+          setStatus(statusData);
+          hasLoadedStatusRef.current = true;
+          statusFailureStreakRef.current = 0;
+          setError(null);
         } else {
-          const errBody = (await hlRes.json().catch(() => null)) as LiveHlResponse | null;
-          setLiveHl(errBody || { configured: true, error: `Hyperliquid 接口返回 ${hlRes.status}` });
+          statusFailureStreakRef.current += 1;
+          const errDetail =
+            statusSettled.status === 'rejected'
+              ? formatNetworkErrorMessage(statusSettled.reason)
+              : `无法读取 /api/status (${statusSettled.value.status})`;
+          // 若已有历史数据且为后台自动轮询的首次偶发波动，先静默等待下次自动重连
+          if (isManual || !hasLoadedStatusRef.current || statusFailureStreakRef.current >= 2) {
+            setError(errDetail);
+          }
         }
 
-        if (taskRes.ok) {
-          const taskData = (await taskRes.json()) as { task: ActionTaskState | null };
+        // 2) Hyperliquid 只读核验（独立处理，即使偶发超时也不触发顶部状态报错）
+        if (hlSettled.status === 'fulfilled') {
+          const hlRes = hlSettled.value;
+          if (hlRes.ok) {
+            const hlData = (await hlRes.json()) as LiveHlResponse;
+            setLiveHl(hlData);
+          } else {
+            const errBody = (await hlRes.json().catch(() => null)) as LiveHlResponse | null;
+            setLiveHl(errBody || { configured: true, error: `Hyperliquid 接口返回 ${hlRes.status}` });
+          }
+        } else {
+          setLiveHl((prev) =>
+            prev?.configured
+              ? prev
+              : { configured: true, error: formatNetworkErrorMessage(hlSettled.reason, 'Hyperliquid 查询暂时超时') },
+          );
+        }
+
+        // 3) 一键任务状态
+        if (taskSettled.status === 'fulfilled' && taskSettled.value.ok) {
+          const taskData = (await taskSettled.value.json()) as { task: ActionTaskState | null };
           setActionTask(taskData.task);
         }
       } catch (err) {
-        setError(err instanceof Error ? err.message : '读取服务器状态失败');
+        statusFailureStreakRef.current += 1;
+        if (isManual || !hasLoadedStatusRef.current || statusFailureStreakRef.current >= 2) {
+          setError(formatNetworkErrorMessage(err));
+        }
       } finally {
         setLoading(false);
       }
@@ -112,9 +157,14 @@ export default function App() {
       setTrendLoading(true);
       setTrendError(null);
       try {
-        const res = await fetch(`/api/market-trend?coin=${encodeURIComponent(coin)}&range=${encodeURIComponent(range)}`, {
-          headers: { Authorization: `Bearer ${authToken}` },
-        });
+        const res = await fetchWithNetworkRetry(
+          `/api/market-trend?coin=${encodeURIComponent(coin)}&range=${encodeURIComponent(range)}`,
+          {
+            headers: { Authorization: `Bearer ${authToken}` },
+            timeoutMs: 13000,
+            retries: 1,
+          },
+        );
         if (res.status === 401) {
           handleLogout();
           return;
@@ -125,8 +175,8 @@ export default function App() {
           return;
         }
         setMarketTrend(payload);
-      } catch {
-        setTrendError('无法读取 BTC / ETH 历史走势数据');
+      } catch (err) {
+        setTrendError(formatNetworkErrorMessage(err, '无法读取 BTC / ETH 历史走势数据'));
       } finally {
         setTrendLoading(false);
       }
@@ -138,10 +188,23 @@ export default function App() {
     if (!authToken) return;
     fetchDashboardData();
     const timer = setInterval(() => {
-      fetchDashboardData(customHlAddress.trim() || undefined);
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        fetchDashboardData();
+      }
     }, 30000);
-    return () => clearInterval(timer);
-  }, [authToken, fetchDashboardData, customHlAddress]);
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        fetchDashboardData();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, [authToken, fetchDashboardData]);
 
   useEffect(() => {
     if (!authToken) return;
@@ -153,8 +216,10 @@ export default function App() {
     if (!authToken || actionTask?.status !== 'running') return;
     const poller = setInterval(async () => {
       try {
-        const res = await fetch('/api/actions/status', {
+        const res = await fetchWithNetworkRetry('/api/actions/status', {
           headers: { Authorization: `Bearer ${authToken}` },
+          timeoutMs: 8000,
+          retries: 0,
         });
         if (res.status === 401) {
           handleLogout();
@@ -165,7 +230,7 @@ export default function App() {
         if (data.task) {
           setActionTask(data.task);
           if (data.task.status !== 'running') {
-            fetchDashboardData(customHlAddress.trim() || undefined);
+            fetchDashboardData();
           }
         }
       } catch {
@@ -173,11 +238,11 @@ export default function App() {
       }
     }, 1500);
     return () => clearInterval(poller);
-  }, [authToken, actionTask?.status, fetchDashboardData, customHlAddress, handleLogout]);
+  }, [authToken, actionTask?.status, fetchDashboardData, handleLogout]);
 
   const handleLookupHl = (addr: string) => {
     setCustomHlAddress(addr);
-    fetchDashboardData(addr);
+    fetchDashboardData(addr, { isManual: true });
   };
 
   const handleTriggerAction = async (action: ActionName) => {
@@ -255,7 +320,7 @@ export default function App() {
           <button
             type="button"
             onClick={() => {
-              fetchDashboardData(customHlAddress.trim() || undefined);
+              fetchDashboardData(customHlAddress.trim() || undefined, { isManual: true });
               fetchMarketTrend(trendCoin, trendRange);
             }}
             disabled={loading}
@@ -275,7 +340,7 @@ export default function App() {
           customHlAddress={customHlAddress}
           onCustomHlAddressChange={setCustomHlAddress}
           onLookupHl={handleLookupHl}
-          onRefresh={() => fetchDashboardData(customHlAddress.trim() || undefined)}
+          onRefresh={() => fetchDashboardData(customHlAddress.trim() || undefined, { isManual: true })}
           onLogout={handleLogout}
           actionTask={actionTask}
           actionSubmitting={actionSubmitting}

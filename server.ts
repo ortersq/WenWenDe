@@ -359,8 +359,8 @@ async function createServer() {
         usdcUsdtNftId: (env.USDC_USDT_NFT_ID || '').trim(),
         initialCapitalUsd: Number(env.INITIAL_CAPITAL_USD) || 0,
         allocPcts: {
-          stable: Number(env.ALLOC_STABLE_PCT) || 40,
-          hedgedLp: Number(env.ALLOC_HEDGED_LP_PCT) || 40,
+          stable: Number(env.ALLOC_STABLE_PCT) || 45,
+          hedgedLp: Number(env.ALLOC_HEDGED_LP_PCT) || 35,
           hlMargin: Number(env.ALLOC_HL_MARGIN_PCT) || 20,
         },
         rebalanceThresholdUsd: Number(env.REBALANCE_THRESHOLD_USD) || 15,
@@ -368,9 +368,13 @@ async function createServer() {
         autoRecenter: (env.AUTO_RECENTER || 'true').toLowerCase() === 'true',
         outOfRangeConfirmSeconds: Number(env.OUT_OF_RANGE_CONFIRM_SECONDS) || 900,
         autoBlackSwanExit: (env.AUTO_BLACK_SWAN_EXIT || 'true').toLowerCase() === 'true',
-        autoMarginRescueRatio: Number(env.AUTO_MARGIN_RESCUE_RATIO) || 0.78,
-        autoMarginEmergencyRatio: Number(env.AUTO_MARGIN_EMERGENCY_RATIO) || 0.85,
-        maxDailyTrades: Number(env.MAX_DAILY_TRADES) || 24,
+        autoMarginRescueRatio: Number(env.AUTO_MARGIN_RESCUE_RATIO) || 0.68,
+        autoMarginEmergencyRatio: Number(env.AUTO_MARGIN_EMERGENCY_RATIO) || 0.78,
+        maxDailyTrades: Number(env.MAX_DAILY_TRADES) || 36,
+        autoGasTopup: (env.AUTO_GAS_TOPUP || 'true').toLowerCase() === 'true',
+        gasMinUsd: Number(env.GAS_MIN_USD) || 5.0,
+        gasTargetUsd: Number(env.GAS_TARGET_USD) || 8.0,
+        idleUsdcReserveUsd: Number(env.IDLE_USDC_RESERVE_USD) || 40.0,
       },
       botState,
       botStateUpdatedAt,
@@ -813,9 +817,12 @@ async function createServer() {
     app.use(vite.middlewares);
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const httpServer = app.listen(PORT, '0.0.0.0', () => {
     console.log(`Crypto Hedged LP Terminal running on port ${PORT} (${isProd ? 'production' : 'development'})`);
   });
+  // 防止默认 5 秒 keep-alive 与浏览器长连接池竞争导致偶发 Failed to fetch / ERR_CONNECTION_RESET
+  httpServer.keepAliveTimeout = 65000;
+  httpServer.headersTimeout = 66000;
 }
 
 createServer().catch((err) => {

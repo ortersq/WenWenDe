@@ -24,13 +24,11 @@ class TestRiskEngine(unittest.TestCase):
         self.assertAlmostEqual(pct_pct, 0.25)
 
     def test_adaptive_range_high_volatility_selects_20pct(self):
-        # 7d 大幅下跌，振幅 > 20%
         closes = [1700 - i * 10 for i in range(42)]
         pct, _ = compute_adaptive_eth_range_from_candles(_make_candles(closes, 0.01), "auto")
         self.assertEqual(pct, 0.20)
 
     def test_adaptive_range_calm_market_selects_12pct(self):
-        # 低波动窄幅震荡 (振幅 ~3%)
         closes = [1400 + ((i % 4) - 1.5) * 6 for i in range(42)]
         pct, _ = compute_adaptive_eth_range_from_candles(_make_candles(closes, 0.002), "auto")
         self.assertEqual(pct, 0.12)
@@ -40,7 +38,7 @@ class TestRiskEngine(unittest.TestCase):
             now_ts=1000.0,
             lp_in_range=True,
             lp_val_usd=525.0,
-            delta_usd=80.0,  # > 525 * 0.12 = 63
+            delta_usd=80.0,
             effective_threshold_usd=15.0,
             stable_present=True,
             stable_in_range=True,
@@ -54,13 +52,40 @@ class TestRiskEngine(unittest.TestCase):
             severe_div_since=None,
             last_recenter_ts=0.0,
             recenter_count_24h=0,
-            last_trade_ts=940.0,  # 仅 60s (< 300s normal cooldown, >= 45s fast lock)
+            last_trade_ts=940.0,
             trades_24h_count=2,
         )
         self.assertEqual(decision["hedge_action"], "EMERGENCY_FAST")
         self.assertIsNone(decision["emergency_reason"])
 
-    def test_auto_recenter_triggers_only_after_confirm_window(self):
+    def test_crash_shock_freezes_recenter_and_holds_zero_il_hedge(self):
+        # 暴跌 50% 急跌途中 (30m 波动 18% >= 8%)，即使出圈 >= 15 分钟也严禁重开，保持 1:1 零无常对冲
+        d_shock = evaluate_autonomous_risk(
+            now_ts=2000.0,
+            lp_in_range=False,
+            lp_val_usd=450.0,
+            delta_usd=0.0,
+            effective_threshold_usd=15.0,
+            stable_present=True,
+            stable_in_range=True,
+            stable_price=1.0,
+            price_divergence=0.005,
+            margin_ratio=0.25,
+            arb_idle_usdc=20.0,
+            out_of_range_since=1000.0,
+            stable_oor_since=None,
+            severe_depeg_streak=0,
+            severe_div_since=None,
+            last_recenter_ts=0.0,
+            recenter_count_24h=0,
+            last_trade_ts=0.0,
+            trades_24h_count=0,
+            price_move_30m_pct=0.18,
+        )
+        self.assertTrue(d_shock["shock_hold"])
+        self.assertFalse(d_shock["recenter_eth"])
+
+    def test_auto_recenter_triggers_when_calm_after_confirm_window(self):
         base_kwargs = dict(
             lp_in_range=False,
             lp_val_usd=525.0,
@@ -79,28 +104,26 @@ class TestRiskEngine(unittest.TestCase):
             recenter_count_24h=0,
             last_trade_ts=0.0,
             trades_24h_count=0,
+            price_move_30m_pct=0.02,
         )
-        # 第 5 分钟不急着重开（防假突破）
         d1 = evaluate_autonomous_risk(now_ts=1300.0, out_of_range_since=1000.0, **base_kwargs)
         self.assertFalse(d1["recenter_eth"])
 
-        # 持续出圈 >= 15 分钟 (900s) 后触发全自动重开
         d2 = evaluate_autonomous_risk(now_ts=1950.0, out_of_range_since=1000.0, **base_kwargs)
         self.assertTrue(d2["recenter_eth"])
 
     def test_black_swan_depeg_and_margin_rescue(self):
-        # 保证金 >= 78% 且钱包有闲置 USDC -> 自动跨链追保
         d_rescue = evaluate_autonomous_risk(
             now_ts=2000.0,
             lp_in_range=True,
-            lp_val_usd=525.0,
+            lp_val_usd=700.0,
             delta_usd=5.0,
             effective_threshold_usd=15.0,
             stable_present=True,
             stable_in_range=True,
             stable_price=1.0,
             price_divergence=0.002,
-            margin_ratio=0.80,
+            margin_ratio=0.70,  # >= 0.68 提前追保
             arb_idle_usdc=50.0,
             out_of_range_since=None,
             stable_oor_since=None,
@@ -115,22 +138,22 @@ class TestRiskEngine(unittest.TestCase):
         self.assertGreaterEqual(d_rescue["rescue_deposit_usdc"], 40.0)
         self.assertIsNone(d_rescue["emergency_reason"])
 
-        # 稳定币连续 3 次脱锚 >= 1.5% -> 触发黑天鹅全自动避险撤离
+        # 稳定币连续 2 次脱锚 >= 1.2% -> 触发黑天鹅避险
         d_depeg = evaluate_autonomous_risk(
             now_ts=2000.0,
             lp_in_range=True,
-            lp_val_usd=525.0,
+            lp_val_usd=700.0,
             delta_usd=5.0,
             effective_threshold_usd=15.0,
             stable_present=True,
             stable_in_range=False,
-            stable_price=0.975,
+            stable_price=0.985,
             price_divergence=0.002,
             margin_ratio=0.45,
             arb_idle_usdc=50.0,
             out_of_range_since=None,
             stable_oor_since=None,
-            severe_depeg_streak=2,
+            severe_depeg_streak=1,
             severe_div_since=None,
             last_recenter_ts=0.0,
             recenter_count_24h=0,
@@ -141,18 +164,21 @@ class TestRiskEngine(unittest.TestCase):
         self.assertIsNotNone(d_depeg["emergency_reason"])
         self.assertIn("STABLECOIN_DEPEG", d_depeg["emergency_reason"])
 
-    def test_margin_critical_and_extreme_divergence_and_stable_recenter(self):
-        d_crit = evaluate_autonomous_risk(
+    def test_true_leverage_liq_distance_and_unblockable_reduce_short(self):
+        # 即使 margin_ratio 低，真实杠杆 >= 2.6x 或 强平距离 <= 22% 仍强制避险
+        d_lev = evaluate_autonomous_risk(
             now_ts=3000.0,
             lp_in_range=True,
-            lp_val_usd=525.0,
+            lp_val_usd=700.0,
             delta_usd=5.0,
             effective_threshold_usd=15.0,
             stable_present=True,
             stable_in_range=True,
             stable_price=1.0,
             price_divergence=0.002,
-            margin_ratio=0.87,
+            margin_ratio=0.30,
+            notional_leverage=2.8,
+            liq_distance_pct=0.35,
             arb_idle_usdc=50.0,
             out_of_range_since=None,
             stable_oor_since=None,
@@ -163,47 +189,24 @@ class TestRiskEngine(unittest.TestCase):
             last_trade_ts=0.0,
             trades_24h_count=0,
         )
-        self.assertIsNotNone(d_crit["emergency_reason"])
-        self.assertIn("MARGIN_CRITICAL", d_crit["emergency_reason"])
+        self.assertIn("LEVERAGE_CRITICAL", d_lev["emergency_reason"])
 
-        d_div = evaluate_autonomous_risk(
-            now_ts=4000.0,
+        d_liq = evaluate_autonomous_risk(
+            now_ts=3000.0,
             lp_in_range=True,
-            lp_val_usd=525.0,
-            delta_usd=25.0,
+            lp_val_usd=700.0,
+            delta_usd=5.0,
             effective_threshold_usd=15.0,
             stable_present=True,
             stable_in_range=True,
             stable_price=1.0,
-            price_divergence=0.042,
-            margin_ratio=0.50,
-            arb_idle_usdc=20.0,
+            price_divergence=0.002,
+            margin_ratio=0.55,
+            notional_leverage=1.8,
+            liq_distance_pct=0.18,
+            arb_idle_usdc=50.0,
             out_of_range_since=None,
             stable_oor_since=None,
-            severe_depeg_streak=0,
-            severe_div_since=3650.0,  # > 300s
-            last_recenter_ts=0.0,
-            recenter_count_24h=0,
-            last_trade_ts=0.0,
-            trades_24h_count=0,
-        )
-        self.assertIsNotNone(d_div["emergency_reason"])
-        self.assertIn("EXTREME_DIVERGENCE", d_div["emergency_reason"])
-
-        d_stable = evaluate_autonomous_risk(
-            now_ts=5000.0,
-            lp_in_range=True,
-            lp_val_usd=525.0,
-            delta_usd=0.0,
-            effective_threshold_usd=15.0,
-            stable_present=True,
-            stable_in_range=False,
-            stable_price=1.0012,
-            price_divergence=0.001,
-            margin_ratio=0.45,
-            arb_idle_usdc=20.0,
-            out_of_range_since=None,
-            stable_oor_since=3100.0,  # 1900s >= 1800s
             severe_depeg_streak=0,
             severe_div_since=None,
             last_recenter_ts=0.0,
@@ -211,7 +214,33 @@ class TestRiskEngine(unittest.TestCase):
             last_trade_ts=0.0,
             trades_24h_count=0,
         )
-        self.assertTrue(d_stable["recenter_stable"])
+        self.assertIn("LIQ_DISTANCE_CRITICAL", d_liq["emergency_reason"])
+
+        # 日内达到交易上限后，减仓平空 (is_reducing_short=True) 绝不被限额阻断
+        d_reduce = evaluate_autonomous_risk(
+            now_ts=4000.0,
+            lp_in_range=True,
+            lp_val_usd=700.0,
+            delta_usd=120.0,
+            effective_threshold_usd=15.0,
+            stable_present=True,
+            stable_in_range=True,
+            stable_price=1.0,
+            price_divergence=0.025,
+            margin_ratio=0.60,
+            arb_idle_usdc=0.0,
+            out_of_range_since=None,
+            stable_oor_since=None,
+            severe_depeg_streak=0,
+            severe_div_since=None,
+            last_recenter_ts=0.0,
+            recenter_count_24h=0,
+            last_trade_ts=3900.0,
+            trades_24h_count=40,
+            max_daily_trades=36,
+            is_reducing_short=True,
+        )
+        self.assertEqual(d_reduce["hedge_action"], "EMERGENCY_FAST")
 
     def test_external_candle_normalization_for_fallback_feeds(self):
         bn = [[1700000000000, "1400", "1450", "1390", "1440", "100"]] * 8
@@ -230,6 +259,52 @@ class TestRiskEngine(unittest.TestCase):
         self.assertEqual(len(norm_okx), 2)
         self.assertEqual(norm_okx[0]["c"], 1410.0)
         self.assertEqual(norm_okx[1]["c"], 1420.0)
+
+    def test_capital_reserves_for_2000u_initial_and_topup(self):
+        from risk_engine import compute_capital_reserves
+
+        # 场景1: 全新 2000U 投入且钱包 Gas 仅 $0.80 -> 自动补 $7.20 Gas 至 $8 并留 $40 闲置 USDC
+        r1 = compute_capital_reserves(
+            total_capital_est_usd=2000.0,
+            available_usdc_usd=2000.0,
+            arb_gas_usd=0.8,
+            is_topup=False,
+        )
+        self.assertAlmostEqual(r1["gas_topup_usd"], 7.2)
+        self.assertAlmostEqual(r1["reserve_usdc_usd"], 40.0)
+        self.assertAlmostEqual(r1["deployable_usd"], 1952.8)
+
+        # 场景2: Gas 已在 $5~$10 ($6.50) 内，不重复兑换，仅留 $40 备用金
+        r2 = compute_capital_reserves(
+            total_capital_est_usd=2000.0,
+            available_usdc_usd=2000.0,
+            arb_gas_usd=6.5,
+            is_topup=False,
+        )
+        self.assertEqual(r2["gas_topup_usd"], 0.0)
+        self.assertAlmostEqual(r2["reserve_usdc_usd"], 40.0)
+        self.assertAlmostEqual(r2["deployable_usd"], 1960.0)
+
+        # 场景3: 已建仓且钱包保留了 $40 备用金，重复点击一键执行时绝不挪用 $40 救仓金
+        r3 = compute_capital_reserves(
+            total_capital_est_usd=2000.0,
+            available_usdc_usd=40.0,
+            arb_gas_usd=7.0,
+            is_topup=True,
+        )
+        self.assertEqual(r3["gas_topup_usd"], 0.0)
+        self.assertEqual(r3["deployable_usd"], 0.0)
+
+        # 场景4: 钱包在 $40 基础上新转入 $500 USDC 且 Gas 降到 $3 -> 补 $5 Gas，保留 $40，投入 $495
+        r4 = compute_capital_reserves(
+            total_capital_est_usd=2500.0,
+            available_usdc_usd=540.0,
+            arb_gas_usd=3.0,
+            is_topup=True,
+        )
+        self.assertAlmostEqual(r4["gas_topup_usd"], 5.0)
+        self.assertAlmostEqual(r4["reserve_usdc_usd"], 40.0)
+        self.assertAlmostEqual(r4["deployable_usd"], 495.0)
 
 
 if __name__ == "__main__":

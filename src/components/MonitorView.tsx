@@ -58,8 +58,8 @@ const ACTION_META: Record<
 > = {
   deploy: {
     title: '一键执行 · 建仓 / 追加投入',
-    subtitle: '未建仓时按当前配置比例建双池（支持自适应波动率宽区间）并开空单；已建仓且新转入 USDC 时自动原地加池、补齐保证金并启动 24 小时全自动护盘。',
-    confirmText: '确认执行一键建仓 / 追加资金并启动 24 小时守护机器人？',
+    subtitle: '只需转入 USDC 即可全自动完成：自动换入并维持 $5~$10 Arbitrum ETH Gas、锁定预留 ~$40 闲置 USDC 备急涨追保，其余资金按比例自动建仓/追投双池、开空并启动 24h 守护。',
+    confirmText: '确认执行一键建仓 / 追加资金（自动维护 $5~$10 ETH Gas + 预留 ~$40 追保 USDC）并启动 24 小时守护机器人？',
     buttonLabel: '一键执行',
   },
   emergency: {
@@ -206,11 +206,12 @@ export function MonitorView({
               ? '自适应 ±12%~±20%'
               : `固定 ±${(Number(cfg.ethRangePct) * 100 || 15).toFixed(0)}%`;
             const confirmMins = Math.max(1, Math.round((cfg.outOfRangeConfirmSeconds ?? 900) / 60));
-            const rescuePct = Math.round((cfg.autoMarginRescueRatio ?? 0.78) * 100);
-            const exitPct = Math.round((cfg.autoMarginEmergencyRatio ?? 0.85) * 100);
+            const rescuePct = Math.round((cfg.autoMarginRescueRatio ?? 0.68) * 100);
+            const exitPct = Math.round((cfg.autoMarginEmergencyRatio ?? 0.78) * 100);
             const oorSec = botState?.automation?.out_of_range_seconds ?? 0;
             const oorInfo = oorSec > 0 ? ` · 已出圈 ${oorSec}s/${confirmMins * 60}s` : '';
-            return `${rangeMode} · 出圈${confirmMins}分重开(${(cfg.autoRecenter ?? true) ? '开' : '关'}) · 追保${rescuePct}%/撤离${exitPct}%${oorInfo}`;
+            const shockInfo = botState?.automation?.shock_hold ? ' · 剧烈冲击已冻结重开(保本模式)' : '';
+            return `${rangeMode} · 出圈${confirmMins}分重开(${(cfg.autoRecenter ?? true) ? '开' : '关'}) · 追保${rescuePct}%/撤离${exitPct}%${oorInfo}${shockInfo}`;
           })(),
         },
       ]
@@ -563,7 +564,15 @@ export function MonitorView({
                 <td className="py-3 pr-4 font-sans text-slate-200">策略二对冲 · Hyperliquid ETH 空单</td>
                 <td className="py-3 pr-4 text-slate-300">
                   {hlShortEth !== null
-                    ? `${hlShortEth.toFixed(4)} ETH · 保证金占用 ${(hlSummary?.marginRatioPct ?? botState?.hyperliquid?.margin_ratio_pct ?? 0).toFixed(1)}% · 资金费年化 ${(hlSummary?.annualFundingPct ?? botState?.hyperliquid?.annual_funding_pct ?? 0).toFixed(1)}%`
+                    ? `${hlShortEth.toFixed(4)} ETH · 保证金 ${(hlSummary?.marginRatioPct ?? botState?.hyperliquid?.margin_ratio_pct ?? 0).toFixed(1)}%${
+                        botState?.hyperliquid?.notional_leverage !== undefined
+                          ? ` · 杠杆 ${botState.hyperliquid.notional_leverage.toFixed(2)}x`
+                          : ''
+                      }${
+                        botState?.hyperliquid?.liq_distance_pct !== undefined && botState.hyperliquid.liq_distance_pct !== null
+                          ? ` · 距强平 ${botState.hyperliquid.liq_distance_pct.toFixed(1)}%`
+                          : ''
+                      } · 资金费 ${(hlSummary?.annualFundingPct ?? botState?.hyperliquid?.annual_funding_pct ?? 0).toFixed(1)}%`
                     : '暂无合约数据'}
                 </td>
                 <td className="py-3 pr-4 text-right text-slate-100">
@@ -611,8 +620,8 @@ export function MonitorView({
             ) : (
               <ul className="divide-y divide-slate-800/80 mt-2">
                 {readinessItems.map((item) => (
-                  <li key={item.label} className="py-3 flex items-start justify-between gap-4">
-                    <div className="flex items-start gap-2.5 min-w-0">
+                  <li key={item.label} className="py-3 flex flex-col sm:flex-row sm:items-start sm:justify-between gap-1.5 sm:gap-4">
+                    <div className="flex items-start gap-2.5 sm:shrink-0">
                       {item.ok ? (
                         <CheckCircle2 className="h-4 w-4 text-emerald-400 shrink-0 mt-0.5" />
                       ) : (
@@ -620,7 +629,9 @@ export function MonitorView({
                       )}
                       <span className="text-sm font-medium text-slate-200">{item.label}</span>
                     </div>
-                    <span className="text-xs text-slate-400 font-mono text-right break-words">{item.detail}</span>
+                    <span className="text-xs text-slate-400 font-mono sm:text-right break-all sm:max-w-[58%] pl-6 sm:pl-0">
+                      {item.detail}
+                    </span>
                   </li>
                 ))}
               </ul>
@@ -629,10 +640,10 @@ export function MonitorView({
 
           <div className="pt-4 mt-4 border-t border-slate-800 text-xs text-slate-400 font-mono tabular-nums space-y-1">
             <div>
-              分配比例：{cfg?.allocPcts.stable ?? 40}% 稳健池 / {cfg?.allocPcts.hedgedLp ?? 40}% ETH LP / {cfg?.allocPcts.hlMargin ?? 20}% HL 保证金
+              分配比例：{cfg?.allocPcts.stable ?? 45}% 稳健池 / {cfg?.allocPcts.hedgedLp ?? 35}% ETH LP / {cfg?.allocPcts.hlMargin ?? 20}% HL 保证金 · 自动预留 ${cfg?.idleUsdcReserveUsd ?? 40} 追保金 & ${cfg?.gasMinUsd ?? 5}~${(cfg?.gasTargetUsd ?? 8) + 2} Gas
             </div>
             <div>
-              自动风控：日均对冲上限 {cfg?.maxDailyTrades ?? 24} 次 · 本日重开区间 {botState?.automation?.recenters_24h ?? 0} 次 · 黑天鹅自动清仓撤离 {(cfg?.autoBlackSwanExit ?? true) ? '已启用' : '已关闭'}
+              自动风控：日均常规对冲上限 {cfg?.maxDailyTrades ?? 36} 次(平空降仓无上限) · 本日重开 {botState?.automation?.recenters_24h ?? 0} 次 · 黑天鹅自动避险 {(cfg?.autoBlackSwanExit ?? true) ? '已启用' : '已关闭'}
             </div>
           </div>
         </section>

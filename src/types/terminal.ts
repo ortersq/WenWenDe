@@ -27,6 +27,10 @@ export interface ServerConfigStatus {
   autoMarginRescueRatio?: number;
   autoMarginEmergencyRatio?: number;
   maxDailyTrades?: number;
+  autoGasTopup?: boolean;
+  gasMinUsd?: number;
+  gasTargetUsd?: number;
+  idleUsdcReserveUsd?: number;
 }
 
 export interface BotStatePayload {
@@ -44,6 +48,8 @@ export interface BotStatePayload {
     eth_range_cfg?: string;
     auto_recenter?: boolean;
     auto_black_swan_exit?: boolean;
+    shock_hold?: boolean;
+    price_move_30m_pct?: number;
     out_of_range_seconds?: number;
     out_of_range_confirm_sec?: number;
     recenters_24h?: number;
@@ -91,6 +97,8 @@ export interface BotStatePayload {
   hyperliquid?: {
     account_val: number;
     margin_ratio_pct: number;
+    notional_leverage?: number;
+    liq_distance_pct?: number | null;
     eth_szi: number;
     entry_px?: number;
     unrealized_pnl?: number;
