@@ -150,6 +150,28 @@ class AutonomousHedgedLPBot:
                 os.environ["ALLOC_STABLE_PCT"] = f"{int(st_pct)}"
                 os.environ["ALLOC_HEDGED_LP_PCT"] = f"{int(lp_pct)}"
                 os.environ["ALLOC_HL_MARGIN_PCT"] = f"{int(hl_pct)}"
+        self.hl_cross_leverage = resolve_hl_cross_leverage(os.getenv("HL_CROSS_LEVERAGE", "3"))
+
+        st_pct, lp_pct, hl_pct, alloc_migrated = resolve_alloc_pcts_config(
+            os.getenv("ALLOC_STABLE_PCT"),
+            os.getenv("ALLOC_HEDGED_LP_PCT"),
+            os.getenv("ALLOC_HL_MARGIN_PCT"),
+        )
+        if alloc_migrated:
+            logger.info(
+                "ℹ️ 检测到旧版紧绷分配比例 10/65/25，已自动升级 .env 为 10/60/30（不重开当前存量 LP，仅用于后续加仓/重开降低保证金压力）"
+            )
+            if os.path.exists(".env") and not self.dry_run:
+                update_env_file(
+                    {
+                        "ALLOC_STABLE_PCT": f"{int(st_pct)}",
+                        "ALLOC_HEDGED_LP_PCT": f"{int(lp_pct)}",
+                        "ALLOC_HL_MARGIN_PCT": f"{int(hl_pct)}",
+                    }
+                )
+                os.environ["ALLOC_STABLE_PCT"] = f"{int(st_pct)}"
+                os.environ["ALLOC_HEDGED_LP_PCT"] = f"{int(lp_pct)}"
+                os.environ["ALLOC_HL_MARGIN_PCT"] = f"{int(hl_pct)}"
 
         # 无人值守全自动策略与极速生息提效参数（保留黑天鹅/冲击刹车保本底线）
         self.eth_range_cfg = os.getenv("ETH_RANGE_PCT", "auto").strip() or "auto"
@@ -236,6 +258,8 @@ class AutonomousHedgedLPBot:
         self.last_stable_compound_ts: float = 0.0
         self.last_sweep_ts: float = 0.0
         self.emergency_halted: bool = False
+        self._hl_lev_synced: bool = False
+        self._hl_lev_sync_ts: float = 0.0
         self._hl_lev_synced: bool = False
         self._hl_lev_sync_ts: float = 0.0
 
@@ -723,6 +747,8 @@ class AutonomousHedgedLPBot:
             raise RuntimeError("指定的 NFT Token ID 不是 ETH 交易对！")
 
         hl = self.get_hl_eth_state()
+        if self.ensure_hl_cross_leverage(hl):
+            hl = self.get_hl_eth_state()
         if self.ensure_hl_cross_leverage(hl):
             hl = self.get_hl_eth_state()
         target_szi = -lp_eth_amt
