@@ -394,11 +394,15 @@ async function createServer() {
         ethUsdcNftId: (env.ETH_USDC_NFT_ID || '').trim(),
         usdcUsdtNftId: (env.USDC_USDT_NFT_ID || '').trim(),
         initialCapitalUsd: Number(env.INITIAL_CAPITAL_USD) || 0,
-        allocPcts: {
-          stable: Number(env.ALLOC_STABLE_PCT) || 10,
-          hedgedLp: Number(env.ALLOC_HEDGED_LP_PCT) || 65,
-          hlMargin: Number(env.ALLOC_HL_MARGIN_PCT) || 25,
-        },
+        allocPcts: (() => {
+          const st = Number(env.ALLOC_STABLE_PCT) || 10;
+          const lp = Number(env.ALLOC_HEDGED_LP_PCT) || 60;
+          const hl = Number(env.ALLOC_HL_MARGIN_PCT) || 30;
+          if (st === 10 && lp === 65 && hl === 25) {
+            return { stable: 10, hedgedLp: 60, hlMargin: 30 };
+          }
+          return { stable: st, hedgedLp: lp, hlMargin: hl };
+        })(),
         rebalanceThresholdCfg: (() => {
           const raw = (env.REBALANCE_THRESHOLD_USD || 'auto').trim();
           if (!raw || raw.toLowerCase() === 'auto') return 'auto';

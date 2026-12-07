@@ -702,7 +702,7 @@ export function MonitorView({
 
           <div className="pt-4 mt-4 border-t border-slate-800 text-xs text-slate-400 font-mono tabular-nums space-y-1">
             <div>
-              分配比例：{cfg?.allocPcts.stable ?? 10}% 稳健池(±{((cfg?.stableRangePct ?? 0.0004) * 100).toFixed(2)}%) / {cfg?.allocPcts.hedgedLp ?? 65}% ETH LP / {cfg?.allocPcts.hlMargin ?? 25}% HL 保证金 · 自动预留 ${cfg?.idleUsdcReserveUsd ?? 40} 追保金 & ${cfg?.gasMinUsd ?? 5}~${(cfg?.gasTargetUsd ?? 8) + 2} Gas
+              分配比例：{cfg?.allocPcts.stable ?? 10}% 稳健池(±{((cfg?.stableRangePct ?? 0.0004) * 100).toFixed(2)}%) / {cfg?.allocPcts.hedgedLp ?? 60}% ETH LP / {cfg?.allocPcts.hlMargin ?? 30}% HL 保证金 · 自动预留 ${cfg?.idleUsdcReserveUsd ?? 40} 追保金 & ${cfg?.gasMinUsd ?? 5}~${(cfg?.gasTargetUsd ?? 8) + 2} Gas
             </div>
             <div>
               自动风控：调仓阈值{' '}

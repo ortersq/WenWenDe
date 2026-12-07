@@ -390,9 +390,13 @@ def _topup_existing_positions(ctx: Dict[str, Any], stable_id: int, eth_id: int) 
     gas_target_usd = float(os.getenv("GAS_TARGET_USD", "8.0"))
     idle_usdc_reserve_target = float(os.getenv("IDLE_USDC_RESERVE_USD", "40.0"))
 
-    stable_pct = float(os.getenv("ALLOC_STABLE_PCT", "10"))
-    hedged_pct = float(os.getenv("ALLOC_HEDGED_LP_PCT", "65"))
-    margin_pct = float(os.getenv("ALLOC_HL_MARGIN_PCT", "25"))
+    from risk_engine import resolve_alloc_pcts_config, resolve_hl_cross_leverage
+    stable_pct, hedged_pct, margin_pct, _ = resolve_alloc_pcts_config(
+        os.getenv("ALLOC_STABLE_PCT"),
+        os.getenv("ALLOC_HEDGED_LP_PCT"),
+        os.getenv("ALLOC_HL_MARGIN_PCT"),
+    )
+    hl_cross_lev = resolve_hl_cross_leverage(os.getenv("HL_CROSS_LEVERAGE", "3"))
     if abs((stable_pct + hedged_pct + margin_pct) - 100.0) > 0.1:
         raise RuntimeError("ALLOC_* 比例之和必须等于 100")
 
@@ -539,7 +543,7 @@ def _topup_existing_positions(ctx: Dict[str, Any], stable_id: int, eth_id: int) 
                     break
             logger.info(f"✅ Hyperliquid 追加保证金已到账 (当前净值 ${now_hl:.2f})")
     elif add_hl_usd > 0:
-        logger.info(f"ℹ️ 本次 20% 保证金份额 (${add_hl_usd:.2f}) 低于 HL Bridge2 最低 $5.5 门槛，跳过小额跨链。")
+        logger.info(f"ℹ️ 本次 {margin_pct:.0f}% 保证金份额 (${add_hl_usd:.2f}) 低于 HL Bridge2 最低 $5.5 门槛，跳过小额跨链。")
 
     # 2. 追加策略一：USDC/USDT0
     pool_st = get_pool_state(w3, ARB_USDC, ARB_USDT, 100)
@@ -641,7 +645,7 @@ def _topup_existing_positions(ctx: Dict[str, Any], stable_id: int, eth_id: int) 
         if dry_run:
             logger.info(f"[DRY_RUN] 追加后对齐空单: {'买入平空' if is_buy else '卖出加空'} {sz} ETH")
         else:
-            exchange.update_leverage(2, "ETH", is_cross=True)
+            exchange.update_leverage(hl_cross_lev, "ETH", is_cross=True)
             res = exchange.order("ETH", is_buy, sz, limit_px, {"limit": {"tif": "Ioc"}}, reduce_only=is_buy)
             logger.info(f"✅ 追加后 HL 空单对齐结果: {res}")
 

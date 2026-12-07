@@ -218,10 +218,14 @@ def full_autonomous_allocate() -> None:
     reserve_usdc_usd = reserves["reserve_usdc_usd"]
     deployable_capital = reserves["deployable_usd"]
 
-    # 读取比例配置（高效复利默认：10% 稳定池 + 65% ETH 对冲 LP + 25% 合约保证金缓冲）
-    stable_pct = float(os.getenv("ALLOC_STABLE_PCT", "10"))
-    hedged_pct = float(os.getenv("ALLOC_HEDGED_LP_PCT", "65"))
-    margin_pct = float(os.getenv("ALLOC_HL_MARGIN_PCT", "25"))
+    # 读取比例配置（稳健高利用率默认：10% 稳定池 + 60% ETH 对冲 LP + 30% 合约保证金缓冲）
+    from risk_engine import resolve_alloc_pcts_config, resolve_hl_cross_leverage
+    stable_pct, hedged_pct, margin_pct, _ = resolve_alloc_pcts_config(
+        os.getenv("ALLOC_STABLE_PCT"),
+        os.getenv("ALLOC_HEDGED_LP_PCT"),
+        os.getenv("ALLOC_HL_MARGIN_PCT"),
+    )
+    hl_cross_lev = resolve_hl_cross_leverage(os.getenv("HL_CROSS_LEVERAGE", "3"))
     if abs((stable_pct + hedged_pct + margin_pct) - 100.0) > 0.1:
         logger.error("❌ 分配比例之和必须等于 100%！")
         sys.exit(1)
@@ -272,7 +276,7 @@ def full_autonomous_allocate() -> None:
                 logger.info(f"✅ Hyperliquid 充值到账！当前 HL 净值=${hl_account_val:.2f} | Arbitrum 剩余 {arb_usdc_bal:.2f} USDC")
         else:
             msg = (
-                f"Hyperliquid 账户保证金不足：当前净值 ${hl_account_val:.2f}，开立 2x 对冲空单需要约 ${target_hl_margin_usd:.2f} 保证金！\n"
+                f"Hyperliquid 账户保证金不足：当前净值 ${hl_account_val:.2f}，开立 {hl_cross_lev}x 对冲空单需要约 ${target_hl_margin_usd:.2f} 保证金！\n"
                 f"   👉 请先打开 Hyperliquid 网页点击【Deposit】，存入约 {deposit_needed:.2f} USDC 到 Hyperliquid ({hl_main_addr})。"
             )
             if dry_run:
@@ -459,9 +463,9 @@ def full_autonomous_allocate() -> None:
         raw_px = hl_mark_px * 1.005 if is_buy else hl_mark_px * 0.995
         limit_px = format_hl_px(raw_px, eth_sz_decimals)
         if dry_run:
-            logger.info(f"[DRY_RUN] 将在 Hyperliquid 设置 2x 杠杆并下单: {'买入平空' if is_buy else '卖出做空'} {sz} ETH (~${sz*hl_mark_px:.2f})")
+            logger.info(f"[DRY_RUN] 将在 Hyperliquid 设置 {hl_cross_lev}x 全仓杠杆并下单: {'买入平空' if is_buy else '卖出做空'} {sz} ETH (~${sz*hl_mark_px:.2f})")
         else:
-            exchange.update_leverage(2, "ETH", is_cross=True)
+            exchange.update_leverage(hl_cross_lev, "ETH", is_cross=True)
             res = exchange.order("ETH", is_buy, sz, limit_px, {"limit": {"tif": "Ioc"}}, reduce_only=is_buy)
             logger.info(f"✅ Hyperliquid 初始空单对冲结果: {res}")
     else:

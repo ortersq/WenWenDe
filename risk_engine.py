@@ -239,6 +239,46 @@ def compute_adaptive_rebalance_threshold(
     return effective, f"按总资金自适应 ${effective:.2f} (总资产=${safe_total:.0f}, ETH池=${safe_lp:.0f})"
 
 
+DEFAULT_ALLOC_PCTS = (10.0, 60.0, 30.0)
+
+
+def resolve_hl_cross_leverage(raw_value: Optional[str]) -> int:
+    """解析 Hyperliquid 全仓杠杆倍数设置（默认 3x，范围 2~5；决定初始保证金占用分母，不改变全仓强平价）"""
+    raw = (raw_value or "").strip()
+    if not raw:
+        return 3
+    try:
+        val = int(round(float(raw)))
+        return max(2, min(5, val))
+    except ValueError:
+        return 3
+
+
+def resolve_alloc_pcts_config(
+    raw_stable: Optional[str],
+    raw_hedged_lp: Optional[str],
+    raw_hl_margin: Optional[str],
+) -> Tuple[float, float, float, bool]:
+    """标准化多策略资金分配比例：将空值或旧版紧绷默认 (10/65/25) 自动升级为稳健高利用率 (10/60/30)"""
+    def _parse(val: Optional[str], default: float) -> float:
+        s = (val or "").strip()
+        if not s:
+            return default
+        try:
+            return float(s)
+        except ValueError:
+            return default
+
+    st = _parse(raw_stable, DEFAULT_ALLOC_PCTS[0])
+    lp = _parse(raw_hedged_lp, DEFAULT_ALLOC_PCTS[1])
+    hl = _parse(raw_hl_margin, DEFAULT_ALLOC_PCTS[2])
+
+    if abs(st - 10.0) < 1e-6 and abs(lp - 65.0) < 1e-6 and abs(hl - 25.0) < 1e-6:
+        return DEFAULT_ALLOC_PCTS[0], DEFAULT_ALLOC_PCTS[1], DEFAULT_ALLOC_PCTS[2], True
+
+    return st, lp, hl, False
+
+
 def compute_capital_reserves(
     *,
     total_capital_est_usd: float,

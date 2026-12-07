@@ -57,6 +57,8 @@ from risk_engine import (
     compute_idle_sweep_plan,
     resolve_rebalance_threshold_config,
     compute_adaptive_rebalance_threshold,
+    resolve_hl_cross_leverage,
+    resolve_alloc_pcts_config,
 )
 
 logging.basicConfig(
@@ -126,6 +128,28 @@ class AutonomousHedgedLPBot:
         self.cooldown_seconds = int(os.getenv("COOLDOWN_SECONDS", "300"))
         self.max_daily_trades = int(os.getenv("MAX_DAILY_TRADES", "36"))
         self.margin_usage_alert = float(os.getenv("MARGIN_USAGE_ALERT", "0.65"))
+        self.hl_cross_leverage = resolve_hl_cross_leverage(os.getenv("HL_CROSS_LEVERAGE", "3"))
+
+        st_pct, lp_pct, hl_pct, alloc_migrated = resolve_alloc_pcts_config(
+            os.getenv("ALLOC_STABLE_PCT"),
+            os.getenv("ALLOC_HEDGED_LP_PCT"),
+            os.getenv("ALLOC_HL_MARGIN_PCT"),
+        )
+        if alloc_migrated:
+            logger.info(
+                "ℹ️ 检测到旧版紧绷分配比例 10/65/25，已自动升级 .env 为 10/60/30（不重开当前存量 LP，仅用于后续加仓/重开降低保证金压力）"
+            )
+            if os.path.exists(".env") and not self.dry_run:
+                update_env_file(
+                    {
+                        "ALLOC_STABLE_PCT": f"{int(st_pct)}",
+                        "ALLOC_HEDGED_LP_PCT": f"{int(lp_pct)}",
+                        "ALLOC_HL_MARGIN_PCT": f"{int(hl_pct)}",
+                    }
+                )
+                os.environ["ALLOC_STABLE_PCT"] = f"{int(st_pct)}"
+                os.environ["ALLOC_HEDGED_LP_PCT"] = f"{int(lp_pct)}"
+                os.environ["ALLOC_HL_MARGIN_PCT"] = f"{int(hl_pct)}"
 
         # 无人值守全自动策略与极速生息提效参数（保留黑天鹅/冲击刹车保本底线）
         self.eth_range_cfg = os.getenv("ETH_RANGE_PCT", "auto").strip() or "auto"
@@ -212,6 +236,8 @@ class AutonomousHedgedLPBot:
         self.last_stable_compound_ts: float = 0.0
         self.last_sweep_ts: float = 0.0
         self.emergency_halted: bool = False
+        self._hl_lev_synced: bool = False
+        self._hl_lev_sync_ts: float = 0.0
 
     def rate_limited_alert(self, key: str, msg: str, interval: int = 1800) -> None:
         now = time.time()
@@ -245,6 +271,8 @@ class AutonomousHedgedLPBot:
         unrealized_pnl = 0.0
         entry_px = 0.0
         liquidation_px = None
+        eth_lev_type = ""
+        eth_lev_val = 0
         for p in user_state.get("assetPositions", []):
             pos = p.get("position", {})
             if pos.get("coin") == "ETH":
@@ -252,6 +280,12 @@ class AutonomousHedgedLPBot:
                 unrealized_pnl = float(pos.get("unrealizedPnl", 0.0))
                 entry_px = float(pos.get("entryPx") or 0.0)
                 liquidation_px = float(pos["liquidationPx"]) if pos.get("liquidationPx") else None
+                lev_info = pos.get("leverage") or {}
+                eth_lev_type = str(lev_info.get("type") or "")
+                try:
+                    eth_lev_val = int(round(float(lev_info.get("value") or 0)))
+                except (TypeError, ValueError):
+                    eth_lev_val = 0
                 break
 
         universe = meta_and_ctxs[0]["universe"]
@@ -281,7 +315,37 @@ class AutonomousHedgedLPBot:
             "mark_px": mark_px,
             "hourly_funding": hourly_funding,
             "annual_funding": hourly_funding * 24.0 * 365.0,
+            "eth_lev_type": eth_lev_type,
+            "eth_lev_val": eth_lev_val,
         }
+
+    def ensure_hl_cross_leverage(self, hl_state: Dict[str, Any]) -> bool:
+        """确保 Hyperliquid ETH 全仓杠杆上限已同步至目标倍数（默认 3x），释放冗余初始保证金占用而不改变强平价"""
+        if self.dry_run:
+            return False
+        has_pos = abs(hl_state.get("eth_szi", 0.0)) > 0
+        cur_type = hl_state.get("eth_lev_type", "")
+        cur_val = int(hl_state.get("eth_lev_val", 0) or 0)
+        needs_sync = (not self._hl_lev_synced) or (
+            has_pos and (cur_type != "cross" or cur_val != self.hl_cross_leverage)
+        )
+        if not needs_sync:
+            return False
+        now_ts = time.time()
+        if (now_ts - self._hl_lev_sync_ts) < 300:
+            return False
+        self._hl_lev_sync_ts = now_ts
+        try:
+            self.exchange.update_leverage(self.hl_cross_leverage, "ETH", is_cross=True)
+            self._hl_lev_synced = True
+            logger.info(
+                f"⚙️ 已同步 Hyperliquid ETH 全仓杠杆上限为 {self.hl_cross_leverage}x"
+                f"（不改变强平价与真实敞口，消除虚高保证金占用并对齐风控阈值）"
+            )
+            return True
+        except Exception as e:
+            logger.warning(f"⚠️ 同步 Hyperliquid ETH 全仓 {self.hl_cross_leverage}x 杠杆提示: {e}")
+            return False
 
     def check_circuit_breakers(self, uni_eth_px: float, hl_state: Dict[str, Any], is_reducing_short: bool = False) -> str:
         div = abs(uni_eth_px - hl_state["mark_px"]) / hl_state["mark_px"]
@@ -504,7 +568,7 @@ class AutonomousHedgedLPBot:
 
         try:
             if not self.dry_run:
-                self.exchange.update_leverage(2, "ETH", is_cross=True)
+                self.exchange.update_leverage(self.hl_cross_leverage, "ETH", is_cross=True)
         except Exception:
             pass
 
@@ -659,6 +723,8 @@ class AutonomousHedgedLPBot:
             raise RuntimeError("指定的 NFT Token ID 不是 ETH 交易对！")
 
         hl = self.get_hl_eth_state()
+        if self.ensure_hl_cross_leverage(hl):
+            hl = self.get_hl_eth_state()
         target_szi = -lp_eth_amt
         current_szi = hl["eth_szi"]
         delta_eth = target_szi - current_szi
@@ -1025,6 +1091,7 @@ class AutonomousHedgedLPBot:
                     "account_val": round(hl["account_val"], 2),
                     "margin_ratio_pct": round(hl["margin_ratio"] * 100, 2),
                     "notional_leverage": round(hl["notional_leverage"], 2),
+                    "cross_leverage_cap": hl.get("eth_lev_val") or self.hl_cross_leverage,
                     "liq_distance_pct": round(hl["liq_distance_pct"] * 100, 1) if hl["liq_distance_pct"] is not None else None,
                     "eth_szi": round(current_szi, 5),
                     "entry_px": round(hl["entry_px"], 2),

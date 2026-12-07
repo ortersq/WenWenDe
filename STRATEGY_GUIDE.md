@@ -24,10 +24,10 @@
 | `ETH_USDC_NFT_ID` | **自动回填** | 首次留空。运行实盘 `allocate.py` 或 `bot.py --recenter` 后自动抓取链上真实 Token ID 写入 |
 | `USDC_USDT_NFT_ID` | **自动回填** | 首次留空。运行实盘 `allocate.py` 建仓后自动抓取写入 |
 | `INITIAL_CAPITAL_USD` | **自动回填** | 首次实盘建仓后自动记录初始总本金（美元），用于前台计算组合真实净盈亏与收益率 |
-| `ALLOC_STABLE_PCT` | 默认 `40` | 策略一（`USDC/USDT` 稳健池）占比（%） |
-| `ALLOC_HEDGED_LP_PCT` | 默认 `40` | 策略二（`WETH/USDC ±10%` 对冲池）占比（%）。前两项加下一项之和必须等于 `100` |
-| `ALLOC_HL_MARGIN_PCT` | 默认 `20` | 留存 Hyperliquid 作为 2x ETH 空单的保证金占比（%） |
-| `REBALANCE_THRESHOLD_USD` | 默认 `15.0` | 大资金默认 Delta 纠偏阈值；小资金（如 100 USDC）时 `bot.py` 自动适配为 `max(11.0, min(15.0, lp_val * 0.25))` |
+| `ALLOC_STABLE_PCT` | 默认 `10` | 策略一（`USDC/USDT` 稳健池）占比（%） |
+| `ALLOC_HEDGED_LP_PCT` | 默认 `60` | 策略二（`WETH/USDC` 自适应对冲池）占比（%）。前两项加下一项之和必须等于 `100` |
+| `ALLOC_HL_MARGIN_PCT` | 默认 `30` | 留存 Hyperliquid 作为 ETH 空单的保证金占比（%，起始真实杠杆约 1.0x，默认开启 3x 全仓上限校准占保率） |
+| `REBALANCE_THRESHOLD_USD` | 默认 `auto` | 智能按总资金与 ETH LP 规模自适应纠偏阈值（满足 HL `$10.5` 最小下单限制） |
 | `MAX_SLIPPAGE` | 默认 `0.005` | 换币与合约限价滑点保护（0.5%） |
 | `MAX_PRICE_DIVERGENCE` | 默认 `0.015` | 双预言机价差熔断阈值（Uniswap vs Hyperliquid 偏差 > 1.5% 暂停调仓） |
 | `COOLDOWN_SECONDS` | 默认 `300` | 两次对冲下单之间最小冷却时间（秒） |

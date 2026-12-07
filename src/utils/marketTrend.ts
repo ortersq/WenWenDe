@@ -178,7 +178,7 @@ export function analyzeMarketTrend(
     );
   } else {
     notes.push(
-      `当前策略已启用极速高利用率模式：建议配合 ${widthLabel} 参考上下限 [${recommendedLowerPx.toFixed(0)}, ${recommendedUpperPx.toFixed(0)}] 与 10% 稳健池(±0.04%) + 65% ETH LP + 25% HL 保证金比例运行，资金利用率最大化。`,
+      `当前策略已启用极速高利用率模式：建议配合 ${widthLabel} 参考上下限 [${recommendedLowerPx.toFixed(0)}, ${recommendedUpperPx.toFixed(0)}] 与 10% 稳健池(±0.04%) + 60% ETH LP + 30% HL 保证金（3x 全仓上限）运行，兼顾高收益与下行抗压。`,
     );
   }
 

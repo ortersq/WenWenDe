@@ -377,6 +377,81 @@ class TestRiskEngine(unittest.TestCase):
         th_unwound, _ = compute_adaptive_rebalance_threshold(total_portfolio_usd=282.0, lp_val_usd=0.0, config_value="auto")
         self.assertGreaterEqual(th_unwound, 13.0)
 
+    def test_hl_cross_leverage_calibration_and_alloc_migration(self):
+        from risk_engine import resolve_alloc_pcts_config, resolve_hl_cross_leverage
+
+        # 全仓杠杆默认 3x（不改变强平价，解决 2x 下 1.31x 真实杠杆虚高至 65.4% 误报问题）
+        self.assertEqual(resolve_hl_cross_leverage(""), 3)
+        self.assertEqual(resolve_hl_cross_leverage("3"), 3)
+        self.assertEqual(resolve_hl_cross_leverage("1"), 2)
+        self.assertEqual(resolve_hl_cross_leverage("10"), 5)
+
+        # 旧版紧绷默认 10/65/25 自动升级为 10/60/30；自定义比例（如 40/40/20）原样保留
+        self.assertEqual(resolve_alloc_pcts_config("10", "65", "25"), (10.0, 60.0, 30.0, True))
+        self.assertEqual(resolve_alloc_pcts_config("", "", ""), (10.0, 60.0, 30.0, False))
+        self.assertEqual(resolve_alloc_pcts_config("40", "40", "20"), (40.0, 40.0, 20.0, False))
+
+        # 实盘 1576U 场景复现（HL净值=$386.76, 空单名义=$506.11, 真实杠杆=1.31x）:
+        # 2x 下 margin_ratio = 65.4% 立即触发预警/接近 68% 追保；3x 下 margin_ratio = 43.6% 不误报
+        account_val = 386.76117
+        notional = 506.11462
+        notional_lev = notional / account_val
+        margin_ratio_3x = (notional / 3.0) / account_val
+        self.assertLess(margin_ratio_3x, 0.45)
+
+        d_live_3x = evaluate_autonomous_risk(
+            now_ts=5000.0,
+            lp_in_range=True,
+            lp_val_usd=995.09,
+            delta_usd=6.63,
+            effective_threshold_usd=29.85,
+            stable_present=True,
+            stable_in_range=True,
+            stable_price=1.0005,
+            price_divergence=0.0007,
+            margin_ratio=margin_ratio_3x,
+            notional_leverage=notional_lev,
+            liq_distance_pct=0.731,
+            arb_idle_usdc=40.0,
+            out_of_range_since=None,
+            stable_oor_since=None,
+            severe_depeg_streak=0,
+            severe_div_since=None,
+            last_recenter_ts=0.0,
+            recenter_count_24h=0,
+            last_trade_ts=4000.0,
+            trades_24h_count=1,
+        )
+        self.assertEqual(d_live_3x["rescue_deposit_usdc"], 0.0)
+        self.assertIsNone(d_live_3x["emergency_reason"])
+
+        # 即使跌至 -11% 区间下沿 (100% ETH ~$895, HL 净值 ~$450 -> 真实杠杆 ~1.99x)，3x 下占保 66.3% 仍不会误触发 78% 黑天鹅强平
+        margin_ratio_bottom_3x = (895.0 / 3.0) / 450.0
+        d_bottom_3x = evaluate_autonomous_risk(
+            now_ts=5000.0,
+            lp_in_range=True,
+            lp_val_usd=895.0,
+            delta_usd=0.0,
+            effective_threshold_usd=28.0,
+            stable_present=True,
+            stable_in_range=True,
+            stable_price=1.0,
+            price_divergence=0.001,
+            margin_ratio=margin_ratio_bottom_3x,
+            notional_leverage=895.0 / 450.0,
+            liq_distance_pct=0.50,
+            arb_idle_usdc=40.0,
+            out_of_range_since=None,
+            stable_oor_since=None,
+            severe_depeg_streak=0,
+            severe_div_since=None,
+            last_recenter_ts=0.0,
+            recenter_count_24h=0,
+            last_trade_ts=4000.0,
+            trades_24h_count=2,
+        )
+        self.assertIsNone(d_bottom_3x["emergency_reason"])
+
 
 if __name__ == "__main__":
     unittest.main()
