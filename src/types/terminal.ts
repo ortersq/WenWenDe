@@ -121,6 +121,13 @@ export interface BotStatePayload {
   };
 }
 
+export interface LogFileMeta {
+  totalBytes: number;
+  totalLines: number;
+  chunkCount: number;
+  maxChunkBytes: number;
+}
+
 export interface ServerStatusResponse {
   serverTime: string;
   envExists: boolean;
@@ -128,6 +135,7 @@ export interface ServerStatusResponse {
   botState: BotStatePayload | null;
   botStateUpdatedAt: string | null;
   logs: string[];
+  logMeta?: LogFileMeta;
 }
 
 export interface LiveHlResponse {

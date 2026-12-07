@@ -1,0 +1,78 @@
+{
+  "timestamp": "2026-12-07T07:32:59Z",
+  "mode": "LIVE",
+  "wallet_address": "0x5e916C9B12694dA2098cD4F1dd7A97318Dd07cF3",
+  "guard_status": "OK",
+  "effective_threshold_usd": 15.0,
+  "trades_24h": 0,
+  "automation": {
+    "eth_range_cfg": "auto",
+    "eth_range_profile": "turbo",
+    "stable_range_pct": 0.04,
+    "auto_compound": true,
+    "auto_sweep_idle": true,
+    "auto_recenter": true,
+    "auto_black_swan_exit": true,
+    "shock_hold": false,
+    "price_move_30m_pct": 0.57,
+    "out_of_range_seconds": 0,
+    "out_of_range_confirm_sec": 600,
+    "recenters_24h": 0,
+    "margin_rescue_ratio_pct": 68.0,
+    "margin_emergency_ratio_pct": 78.0
+  },
+  "pnl": {
+    "initial_capital_usd": 281.42,
+    "total_portfolio_usd": 282.09,
+    "net_pnl_usd": 0.67,
+    "net_pnl_pct": 0.24,
+    "total_unclaimed_fees_usd": 0.054,
+    "eth_lp_fees_usd": 0.0156,
+    "stable_pool_fees_usd": 0.0384,
+    "hl_unrealized_pnl_usd": -1.35,
+    "arb_gas_eth": 0.00279,
+    "arb_idle_usdc": 4.46,
+    "arb_idle_usdt": 0.0,
+    "arb_idle_weth": 0.0,
+    "arb_idle_total_usd": 4.46
+  },
+  "uniswap": {
+    "nft_id": 5795648,
+    "eth_amt": 0.001859,
+    "usdc_amt": 112.6,
+    "lp_value_usd": 115.37,
+    "eth_price": 1489.82,
+    "price_lower": 1222.98,
+    "price_upper": 1496.73,
+    "in_range": true,
+    "unclaimed_fees_eth": 5e-06,
+    "unclaimed_fees_usdc": 0.0079
+  },
+  "stable_pool": {
+    "nft_id": 5795646,
+    "amount0": 74.3827,
+    "amount1": 37.5386,
+    "sym0": "USDC",
+    "sym1": "USD₮0",
+    "price": 1.00057,
+    "in_range": true,
+    "value_usd": 111.92,
+    "unclaimed_fees_usd": 0.0384
+  },
+  "hyperliquid": {
+    "account_val": 50.29,
+    "margin_ratio_pct": 12.44,
+    "notional_leverage": 0.25,
+    "liq_distance_pct": 391.9,
+    "eth_szi": -0.0084,
+    "entry_px": 1329.0,
+    "unrealized_pnl": -1.35,
+    "liquidation_px": 7329.98,
+    "mark_px": 1490.0,
+    "annual_funding_pct": 5.13
+  },
+  "delta": {
+    "delta_eth": 0.00654,
+    "delta_usd": 9.75
+  }
+}

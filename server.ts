@@ -13,6 +13,12 @@ import {
   parseOkxFundingAnnualPct,
   parseOkxSwapSnapshots,
 } from './src/utils/marketData';
+import {
+  buildDiagnosticBundleText,
+  redactPotentialSecrets,
+  sanitizeEnvForDiagnostics,
+  splitLogIntoSizedChunks,
+} from './src/utils/diagnostics';
 import type { MarketTrendResponse } from './src/types/terminal';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -210,9 +216,36 @@ function readTailLines(filePath: string, maxLines = 120): string[] {
     return content
       .split(/\r?\n/)
       .filter((line) => line.trim().length > 0)
-      .slice(-maxLines);
+      .slice(-maxLines)
+      .map(redactPotentialSecrets);
   } catch {
     return [];
+  }
+}
+
+function readLogLinesForDiagnostics(filePath: string, maxReadBytes = 12 * 1024 * 1024): {
+  lines: string[];
+  totalBytes: number;
+} {
+  if (!fs.existsSync(filePath)) return { lines: [], totalBytes: 0 };
+  try {
+    const stat = fs.statSync(filePath);
+    let content = '';
+    if (stat.size <= maxReadBytes) {
+      content = fs.readFileSync(filePath, 'utf-8');
+    } else {
+      const fd = fs.openSync(filePath, 'r');
+      const buf = Buffer.alloc(maxReadBytes);
+      fs.readSync(fd, buf, 0, maxReadBytes, stat.size - maxReadBytes);
+      fs.closeSync(fd);
+      content = buf.toString('utf-8');
+      const firstNewline = content.indexOf('\n');
+      if (firstNewline >= 0) content = content.slice(firstNewline + 1);
+    }
+    const lines = content.split(/\r?\n/).filter((line) => line.trim().length > 0);
+    return { lines, totalBytes: stat.size };
+  } catch {
+    return { lines: [], totalBytes: 0 };
   }
 }
 
@@ -337,7 +370,10 @@ async function createServer() {
     const hasHlMainAddress = Boolean(resolvedHlAddr) || unifiedKeyMode;
     const hasHlSigner = explicitAgentKey || unifiedKeyMode || (hasArbPrivateKey && isPlaceholder(env.HL_AGENT_PRIVATE_KEY));
 
-    const logs = readTailLines(logPath, 120);
+    const logs = readTailLines(logPath, 200);
+    const { lines: allLogLines, totalBytes } = readLogLinesForDiagnostics(logPath);
+    const maxChunkBytes = 38000;
+    const chunks = splitLogIntoSizedChunks(allLogLines, maxChunkBytes, true);
 
     res.json({
       serverTime: new Date().toISOString(),
@@ -384,7 +420,116 @@ async function createServer() {
       botState,
       botStateUpdatedAt,
       logs,
+      logMeta: {
+        totalBytes,
+        totalLines: allLogLines.length,
+        chunkCount: chunks.length,
+        maxChunkBytes,
+      },
     });
+  });
+
+  // Authenticated one-click AI diagnostic bundle (strictly <= 42 KB, redacted secrets)
+  app.get('/api/diagnostics/bundle', requireAuth, async (_req, res) => {
+    const env = readEnvSnapshot();
+    const { botState, botStateUpdatedAt } = readBotState();
+    const logPath = path.resolve(__dirname, 'bot.log');
+    const { lines: allLogLines, totalBytes } = readLogLinesForDiagnostics(logPath);
+
+    const explicitHlAddr = (env.HL_MAIN_ADDRESS || '').trim();
+    const stateWalletAddr = typeof botState?.wallet_address === 'string' ? botState.wallet_address : '';
+    const resolvedHlAddr = ETH_ADDRESS_RE.test(explicitHlAddr)
+      ? explicitHlAddr
+      : ETH_ADDRESS_RE.test(stateWalletAddr)
+        ? stateWalletAddr
+        : '';
+
+    let liveHlSnapshot: Record<string, unknown> | null = null;
+    if (ETH_ADDRESS_RE.test(resolvedHlAddr)) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 3500);
+      try {
+        const hlRes = await fetch(HL_INFO_URL, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ type: 'clearinghouseState', user: resolvedHlAddr }),
+          signal: controller.signal,
+        });
+        if (hlRes.ok) {
+          const userData = (await hlRes.json()) as {
+            marginSummary?: { accountValue?: string; totalMarginUsed?: string };
+            withdrawable?: string;
+            assetPositions?: Array<{ position?: Record<string, unknown> }>;
+          };
+          liveHlSnapshot = {
+            address: resolvedHlAddr,
+            accountValue: userData.marginSummary?.accountValue ?? null,
+            totalMarginUsed: userData.marginSummary?.totalMarginUsed ?? null,
+            withdrawable: userData.withdrawable ?? null,
+            ethPosition: userData.assetPositions?.find((p) => p.position?.coin === 'ETH')?.position ?? null,
+          };
+        }
+      } catch {
+        // Live HL query is best-effort for diagnostics; bot_state.json already holds recent snapshot
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    const now = new Date();
+    const text = buildDiagnosticBundleText({
+      generatedAt: now.toISOString(),
+      sanitizedEnv: sanitizeEnvForDiagnostics(env),
+      botState,
+      botStateUpdatedAt,
+      liveHlSnapshot,
+      rawLogLines: allLogLines,
+      totalLogBytes: totalBytes,
+      maxTotalBytes: 42000,
+    });
+
+    const stamp = now.toISOString().replace(/[:T]/g, '-').slice(0, 19);
+    const filename = `wenwende-diagnostics-${stamp}.txt`;
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(text);
+  });
+
+  // Authenticated chunked raw bot.log export (newest-first, each part strictly <= 40 KB)
+  app.get('/api/diagnostics/log-part', requireAuth, (req, res) => {
+    const rawPart = typeof req.query.part === 'string' ? req.query.part : '1';
+    const partNum = Number.parseInt(rawPart, 10);
+    if (!Number.isFinite(partNum) || partNum < 1) {
+      res.status(400).json({ error: '无效的分片编号，必须为 >= 1 的整数' });
+      return;
+    }
+
+    const logPath = path.resolve(__dirname, 'bot.log');
+    const { lines: allLogLines } = readLogLinesForDiagnostics(logPath);
+    const chunks = splitLogIntoSizedChunks(allLogLines, 38000, true);
+    if (chunks.length === 0) {
+      res.status(404).json({ error: '当前服务器上尚无 bot.log 日志内容' });
+      return;
+    }
+
+    const target = chunks[partNum - 1];
+    if (!target) {
+      res.status(404).json({ error: `分片 ${partNum} 不存在（当前共 ${chunks.length} 片）` });
+      return;
+    }
+
+    const header = [
+      `# WenWenDe bot.log 分片 ${target.part}/${target.totalParts} (倒序：最新在最前 | 本片 ${target.lineCount} 行 | ${(target.byteLength / 1024).toFixed(1)} KB)`,
+      `# 导出时间: ${new Date().toISOString()}`,
+      '',
+    ].join('\n');
+
+    const filename = `wenwende-bot-log-part-${target.part}-of-${target.totalParts}.txt`;
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(`${header}${target.content}`);
   });
 
   // Authenticated & read-only Hyperliquid Info API proxy

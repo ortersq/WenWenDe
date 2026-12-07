@@ -10,7 +10,10 @@ import {
   ShieldAlert,
   RotateCcw,
   Lock,
+  Download,
+  FileArchive,
 } from 'lucide-react';
+import { reverseLogsForDisplay } from '../utils/diagnostics';
 import type {
   ActionName,
   ActionTaskState,
@@ -45,6 +48,8 @@ interface MonitorViewProps {
   onTrendCoinChange: (coin: MarketCoin) => void;
   onTrendRangeChange: (range: MarketRange) => void;
   onRefreshTrend: () => void;
+  onDownloadDiagnostics: () => Promise<{ filename: string; sizeBytes: number }>;
+  onDownloadLogPart: (part: number) => Promise<{ filename: string; sizeBytes: number }>;
 }
 
 const ACTION_META: Record<
@@ -99,10 +104,16 @@ export function MonitorView({
   onTrendCoinChange,
   onTrendRangeChange,
   onRefreshTrend,
+  onDownloadDiagnostics,
+  onDownloadLogPart,
 }: MonitorViewProps) {
   const [addressError, setAddressError] = useState<string | null>(null);
   const [logFilter, setLogFilter] = useState<'all' | 'alerts'>('all');
   const [pendingConfirm, setPendingConfirm] = useState<ActionName | null>(null);
+  const [downloadingDiag, setDownloadingDiag] = useState<boolean>(false);
+  const [downloadingPart, setDownloadingPart] = useState<number | null>(null);
+  const [showChunkPicker, setShowChunkPicker] = useState<boolean>(false);
+  const [downloadNotice, setDownloadNotice] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
   const cfg = status?.config;
   const botState = status?.botState;
@@ -134,10 +145,50 @@ export function MonitorView({
     (netPnlUsd !== null && baselineCap && baselineCap > 0 ? (netPnlUsd / baselineCap) * 100 : null);
 
   const filteredLogs = useMemo(() => {
-    const raw = status?.logs || [];
+    const raw = reverseLogsForDisplay(status?.logs || []);
     if (logFilter === 'all') return raw;
     return raw.filter((line) => /\[WARNING\]|\[ERROR\]|❌|⚠️|🚨|🛑/.test(line));
   }, [status?.logs, logFilter]);
+
+  const handleRunDiagnosticDownload = async () => {
+    setDownloadingDiag(true);
+    setDownloadNotice(null);
+    try {
+      const result = await onDownloadDiagnostics();
+      const kb = (result.sizeBytes / 1024).toFixed(1);
+      setDownloadNotice({
+        kind: 'ok',
+        text: `已导出 ${result.filename}（${kb} KB，含脱敏配置 / 实时仓位 / 全量关键事件摘要 / 最新原始日志，可直接发给 AI 分析）`,
+      });
+    } catch (err) {
+      setDownloadNotice({
+        kind: 'err',
+        text: err instanceof Error ? err.message : '导出诊断包失败',
+      });
+    } finally {
+      setDownloadingDiag(false);
+    }
+  };
+
+  const handleRunLogPartDownload = async (part: number) => {
+    setDownloadingPart(part);
+    setDownloadNotice(null);
+    try {
+      const result = await onDownloadLogPart(part);
+      const kb = (result.sizeBytes / 1024).toFixed(1);
+      setDownloadNotice({
+        kind: 'ok',
+        text: `已导出日志分片 ${result.filename}（${kb} KB，≤ 40 KB 安全长度，可直接发给 AI）`,
+      });
+    } catch (err) {
+      setDownloadNotice({
+        kind: 'err',
+        text: err instanceof Error ? err.message : `导出日志分片 #${part} 失败`,
+      });
+    } finally {
+      setDownloadingPart(null);
+    }
+  };
 
   const handleAddressSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -732,13 +783,14 @@ export function MonitorView({
 
       {/* 底部：真实 bot.log 运行日志 */}
       <section id="logs" className="scroll-mt-20 rounded-xl border border-slate-800 bg-slate-900 p-6 space-y-4">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-slate-800">
-          <div className="flex items-center gap-2">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 pb-3 border-b border-slate-800">
+          <div className="flex flex-wrap items-center gap-2.5">
             <Terminal className="h-4 w-4 text-emerald-400 shrink-0" />
             <h2 className="text-base font-semibold text-slate-100">实时运行日志 (bot.log)</h2>
+            <span className="text-xs font-mono text-emerald-400/90">最新在最前 · 倒序</span>
           </div>
 
-          <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center gap-2.5">
             <div className="flex items-center gap-1 p-1 rounded-lg bg-slate-950 border border-slate-800">
               <button
                 type="button"
@@ -759,11 +811,83 @@ export function MonitorView({
                 仅警告与报错
               </button>
             </div>
-            <span className="text-xs text-slate-400 font-mono hidden md:inline">
+
+            <button
+              type="button"
+              onClick={handleRunDiagnosticDownload}
+              disabled={downloadingDiag}
+              aria-label="一键下载 AI 诊断包"
+              className="px-3.5 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-semibold transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-50"
+            >
+              <Download className="h-3.5 w-3.5" />
+              {downloadingDiag ? '打包导出中...' : '一键下载 AI 诊断包'}
+            </button>
+
+            {status?.logMeta && status.logMeta.chunkCount > 1 && (
+              <button
+                type="button"
+                onClick={() => setShowChunkPicker((prev) => !prev)}
+                aria-expanded={showChunkPicker}
+                className="px-3 py-1.5 rounded-lg border border-slate-700 hover:bg-slate-800 text-slate-200 text-xs font-medium transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+              >
+                <FileArchive className="h-3.5 w-3.5 text-slate-400" />
+                日志分片 ({status.logMeta.chunkCount} 片 · ≤38KB/片)
+              </button>
+            )}
+
+            <span className="text-xs text-slate-400 font-mono hidden xl:inline">
               {status?.botStateUpdatedAt ? `更新于 ${new Date(status.botStateUpdatedAt).toLocaleString('zh-CN')}` : '尚未生成 bot_state.json'}
             </span>
           </div>
         </div>
+
+        {downloadNotice && (
+          <div
+            role={downloadNotice.kind === 'err' ? 'alert' : 'status'}
+            className={`rounded-lg border px-3.5 py-2.5 text-xs flex items-center justify-between gap-3 ${
+              downloadNotice.kind === 'err'
+                ? 'border-rose-500/40 bg-rose-950/30 text-rose-200'
+                : 'border-emerald-500/40 bg-emerald-950/30 text-emerald-200'
+            }`}
+          >
+            <span>{downloadNotice.text}</span>
+            <button
+              type="button"
+              onClick={() => setDownloadNotice(null)}
+              className="text-xs opacity-75 hover:opacity-100 whitespace-nowrap"
+            >
+              关闭
+            </button>
+          </div>
+        )}
+
+        {showChunkPicker && status?.logMeta && status.logMeta.chunkCount > 1 && (
+          <div className="rounded-lg border border-slate-800 bg-slate-950/80 p-3.5 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-300">
+              <span>
+                当前完整 bot.log 共 {(status.logMeta.totalBytes / 1024).toFixed(1)} KB（{status.logMeta.totalLines} 行），已按最新倒序切割为{' '}
+                {status.logMeta.chunkCount} 个小文件（每片 ≤ 38 KB，防止超出 AI 单次读取上限）：
+              </span>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              {Array.from({ length: status.logMeta.chunkCount }, (_, idx) => idx + 1).map((part) => (
+                <button
+                  key={part}
+                  type="button"
+                  disabled={downloadingPart !== null}
+                  onClick={() => handleRunLogPartDownload(part)}
+                  className="px-2.5 py-1.5 rounded border border-slate-700 bg-slate-900 hover:bg-slate-800 text-slate-200 text-xs font-mono transition-colors disabled:opacity-50"
+                >
+                  {downloadingPart === part
+                    ? `下载第 ${part} 片...`
+                    : part === 1
+                      ? `第 1 片 (最新)`
+                      : `第 ${part} 片`}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
 
         <div className="rounded-lg border border-slate-800 bg-slate-950 p-4 font-mono text-xs text-slate-300 h-80 overflow-y-auto space-y-1.5">
           {filteredLogs.length > 0 ? (

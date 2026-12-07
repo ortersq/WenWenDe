@@ -277,6 +277,55 @@ export default function App() {
     }
   };
 
+  const triggerAuthenticatedDownload = useCallback(
+    async (endpoint: string, fallbackFilename: string): Promise<{ filename: string; sizeBytes: number }> => {
+      if (!authToken) {
+        throw new Error('请先登录后再导出诊断文件');
+      }
+      const res = await fetchWithNetworkRetry(endpoint, {
+        headers: { Authorization: `Bearer ${authToken}` },
+        timeoutMs: 15000,
+        retries: 1,
+      });
+      if (res.status === 401) {
+        handleLogout();
+        throw new Error('登录已过期，请重新登录');
+      }
+      if (!res.ok) {
+        const errJson = (await res.json().catch(() => null)) as { error?: string } | null;
+        throw new Error(errJson?.error || `导出失败 (${res.status})`);
+      }
+
+      const disposition = res.headers.get('content-disposition') || '';
+      const nameMatch = /filename="?([^";]+)"?/i.exec(disposition);
+      const filename = nameMatch ? nameMatch[1] : fallbackFilename;
+
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = filename;
+      anchor.style.display = 'none';
+      document.body.appendChild(anchor);
+      anchor.click();
+      document.body.removeChild(anchor);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      return { filename, sizeBytes: blob.size };
+    },
+    [authToken, handleLogout],
+  );
+
+  const handleDownloadDiagnostics = useCallback(
+    () => triggerAuthenticatedDownload('/api/diagnostics/bundle', 'wenwende-diagnostics.txt'),
+    [triggerAuthenticatedDownload],
+  );
+
+  const handleDownloadLogPart = useCallback(
+    (part: number) =>
+      triggerAuthenticatedDownload(`/api/diagnostics/log-part?part=${encodeURIComponent(String(part))}`, `wenwende-bot-log-part-${part}.txt`),
+    [triggerAuthenticatedDownload],
+  );
+
   if (!authToken) {
     return (
       <LoginView
@@ -355,6 +404,8 @@ export default function App() {
           onTrendCoinChange={setTrendCoin}
           onTrendRangeChange={setTrendRange}
           onRefreshTrend={() => fetchMarketTrend(trendCoin, trendRange)}
+          onDownloadDiagnostics={handleDownloadDiagnostics}
+          onDownloadLogPart={handleDownloadLogPart}
         />
       </main>
 
