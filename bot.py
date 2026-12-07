@@ -46,10 +46,12 @@ from univ3_helpers import (
     mint_v3_position,
     get_uniswap_position_details,
     close_and_collect_position,
+    compound_v3_position_fees,
+    sweep_idle_surplus_to_lp,
     update_env_file,
     write_state_atomic,
 )
-from risk_engine import fetch_adaptive_eth_range_pct, evaluate_autonomous_risk
+from risk_engine import fetch_adaptive_eth_range_pct, evaluate_autonomous_risk, compute_idle_sweep_plan
 
 logging.basicConfig(
     level=logging.INFO,
@@ -104,19 +106,26 @@ class AutonomousHedgedLPBot:
         init_cap_raw = os.getenv("INITIAL_CAPITAL_USD", "").strip()
         self.initial_capital_usd = float(init_cap_raw) if init_cap_raw else 0.0
 
-        self.rebalance_threshold_usd = float(os.getenv("REBALANCE_THRESHOLD_USD", "15.0"))
+        self.rebalance_threshold_usd = float(os.getenv("REBALANCE_THRESHOLD_USD", "28.0"))
         self.max_slippage = float(os.getenv("MAX_SLIPPAGE", "0.005"))
         self.max_price_divergence = float(os.getenv("MAX_PRICE_DIVERGENCE", "0.02"))
         self.cooldown_seconds = int(os.getenv("COOLDOWN_SECONDS", "300"))
         self.max_daily_trades = int(os.getenv("MAX_DAILY_TRADES", "36"))
         self.margin_usage_alert = float(os.getenv("MARGIN_USAGE_ALERT", "0.65"))
 
-        # 无人值守全自动策略参数（默认对齐 2000U 极端行情保本阈值）
+        # 无人值守全自动策略与极速生息提效参数（保留黑天鹅/冲击刹车保本底线）
         self.eth_range_cfg = os.getenv("ETH_RANGE_PCT", "auto").strip() or "auto"
+        self.eth_range_profile = (os.getenv("ETH_RANGE_PROFILE", "turbo").strip() or "turbo").lower()
+        self.stable_range_pct = max(0.0002, min(0.005, float(os.getenv("STABLE_RANGE_PCT", "0.0004"))))
         self.auto_recenter = os.getenv("AUTO_RECENTER", "true").lower() == "true"
-        self.out_of_range_confirm_sec = int(os.getenv("OUT_OF_RANGE_CONFIRM_SECONDS", "900"))
-        self.recenter_cooldown_sec = int(os.getenv("RECENTER_COOLDOWN_SECONDS", "7200"))
-        self.max_daily_recenters = int(os.getenv("MAX_DAILY_RECENTERS", "3"))
+        self.out_of_range_confirm_sec = int(os.getenv("OUT_OF_RANGE_CONFIRM_SECONDS", "600"))
+        self.stable_oor_confirm_sec = int(os.getenv("STABLE_OOR_CONFIRM_SECONDS", "600"))
+        self.recenter_cooldown_sec = int(os.getenv("RECENTER_COOLDOWN_SECONDS", "3600"))
+        self.max_daily_recenters = int(os.getenv("MAX_DAILY_RECENTERS", "5"))
+        self.auto_compound = os.getenv("AUTO_COMPOUND", "true").lower() == "true"
+        self.auto_compound_min_usd = float(os.getenv("AUTO_COMPOUND_MIN_USD", "3.0"))
+        self.compound_cooldown_sec = int(os.getenv("COMPOUND_COOLDOWN_SECONDS", "10800"))
+        self.auto_sweep_idle = os.getenv("AUTO_SWEEP_IDLE", "true").lower() == "true"
         self.auto_black_swan_exit = os.getenv("AUTO_BLACK_SWAN_EXIT", "true").lower() == "true"
         self.auto_margin_rescue_ratio = float(os.getenv("AUTO_MARGIN_RESCUE_RATIO", "0.68"))
         self.auto_margin_emergency_ratio = float(os.getenv("AUTO_MARGIN_EMERGENCY_RATIO", "0.78"))
@@ -185,6 +194,9 @@ class AutonomousHedgedLPBot:
         self.recenter_timestamps_24h = []
         self.last_margin_rescue_ts: float = 0.0
         self.last_gas_topup_ts: float = 0.0
+        self.last_eth_compound_ts: float = 0.0
+        self.last_stable_compound_ts: float = 0.0
+        self.last_sweep_ts: float = 0.0
         self.emergency_halted: bool = False
 
     def rate_limited_alert(self, key: str, msg: str, interval: int = 1800) -> None:
@@ -372,7 +384,7 @@ class AutonomousHedgedLPBot:
 
     def recenter_range(self, trigger_source: str = "自动巡检触发") -> None:
         """全自动重置到新台阶：撤出旧 LP -> 兑换为最优比例 -> 按最新波动率自适应 Mint 新区间 LP -> 更新 .env -> 对齐 HL 空单"""
-        eth_range_pct, eth_range_reason = fetch_adaptive_eth_range_pct(self.eth_range_cfg)
+        eth_range_pct, eth_range_reason = fetch_adaptive_eth_range_pct(self.eth_range_cfg, profile=self.eth_range_profile)
         logger.info(f"🔄 正在执行【ETH LP 重置到新台阶】({trigger_source} | {eth_range_reason})...")
         if self.eth_usdc_nft_id <= 0:
             raise RuntimeError("未配置 ETH_USDC_NFT_ID，无法重置")
@@ -504,13 +516,13 @@ class AutonomousHedgedLPBot:
         """稳定币底池偏离区间且锚定正常时，全自动按新中心价重铸以恢复赚取手续费"""
         if self.stable_nft_id <= 0 or (not self.arb_account and not self.dry_run):
             return
-        logger.info("🔄 检测到稳定币底池持续偏离区间且汇率锚定正常，开始全自动重铸...")
+        logger.info(f"🔄 检测到稳定币底池持续偏离区间且汇率锚定正常，开始按 ±{self.stable_range_pct*100:.2f}% 全自动重铸...")
         pool_st = get_pool_state(self.w3, ARB_USDC, ARB_USDT, 100)
-        tick_l, tick_u = compute_ticks_for_range(pool_st["current_tick"], pool_st["tick_spacing"], 0.002)
+        tick_l, tick_u = compute_ticks_for_range(pool_st["current_tick"], pool_st["tick_spacing"], self.stable_range_pct)
         frac_0 = compute_optimal_token0_value_fraction(pool_st["sqrt_p"], tick_l, tick_u)
 
         if self.dry_run:
-            logger.info(f"[DRY_RUN] 将撤出稳定币池 #{self.stable_nft_id} 并以中心价 {pool_st['price_1_per_0']:.5f} 重开 ±0.2% 区间")
+            logger.info(f"[DRY_RUN] 将撤出稳定币池 #{self.stable_nft_id} 并以中心价 {pool_st['price_1_per_0']:.5f} 重开 ±{self.stable_range_pct*100:.2f}% 区间")
             new_id = self.stable_nft_id
         else:
             usdc_before, _ = get_erc20_balance(self.w3, ARB_USDC, self.arb_account.address)
@@ -735,7 +747,7 @@ class AutonomousHedgedLPBot:
 
         is_reducing_short = delta_eth > 0 and current_szi < 0
         guard_status = self.check_circuit_breakers(uni_eth_px, hl, is_reducing_short=is_reducing_short)
-        effective_threshold = max(11.0, min(self.rebalance_threshold_usd, lp_val * 0.25))
+        effective_threshold = max(11.0, min(max(self.rebalance_threshold_usd, lp_val * 0.032), lp_val * 0.25))
 
         now_ts = time.time()
         self.recenter_timestamps_24h = [t for t in self.recenter_timestamps_24h if now_ts - t < 86400]
@@ -778,6 +790,7 @@ class AutonomousHedgedLPBot:
             auto_recenter_enabled=self.auto_recenter,
             auto_black_swan_enabled=self.auto_black_swan_exit,
             out_of_range_confirm_sec=self.out_of_range_confirm_sec,
+            stable_oor_confirm_sec=self.stable_oor_confirm_sec,
             recenter_cooldown_sec=self.recenter_cooldown_sec,
             max_daily_recenters=self.max_daily_recenters,
             cooldown_seconds=self.cooldown_seconds,
@@ -838,6 +851,103 @@ class AutonomousHedgedLPBot:
         elif guard_status == "OK" and delta_usd >= effective_threshold:
             logger.info(f"偏差 ${delta_usd:.2f} >= ${effective_threshold:.2f}，等待冷却或限额保护。")
 
+        # 6. 双池独立自动利滚利复投（区间内且累计待领手续费 >= $3 且各自满足 3 小时冷却即复投，绝不挪用 $40 备用金）
+        if (
+            self.auto_compound
+            and not _reentered
+            and (self.arb_account or self.dry_run)
+            and guard_status == "OK"
+            and not decision["shock_hold"]
+            and not decision["recenter_eth"]
+            and not decision["recenter_stable"]
+            and (self.dry_run or arb_gas_eth >= 0.00025)
+        ):
+            try:
+                if (
+                    lp["in_range"]
+                    and eth_lp_fees_usd >= self.auto_compound_min_usd
+                    and (now_ts - self.last_eth_compound_ts) >= self.compound_cooldown_sec
+                ):
+                    comp_usd = compound_v3_position_fees(
+                        self.w3,
+                        self.arb_account,
+                        self.eth_usdc_nft_id,
+                        eth_price_usd=hl["mark_px"],
+                        min_compound_usd=self.auto_compound_min_usd,
+                        dry_run=self.dry_run,
+                    )
+                    if comp_usd > 0:
+                        self.last_eth_compound_ts = now_ts
+                        send_tg(f"🌾 <b>ETH/USDC 手续费自动复投完成</b>\n已将 <code>${comp_usd:.2f}</code> 待领手续费原池复投利滚利。")
+                if (
+                    stable_state.get("nft_id")
+                    and stable_state.get("in_range")
+                    and stable_fees_usd >= self.auto_compound_min_usd
+                    and (now_ts - self.last_stable_compound_ts) >= self.compound_cooldown_sec
+                ):
+                    comp_usd = compound_v3_position_fees(
+                        self.w3,
+                        self.arb_account,
+                        int(stable_state["nft_id"]),
+                        eth_price_usd=hl["mark_px"],
+                        min_compound_usd=self.auto_compound_min_usd,
+                        dry_run=self.dry_run,
+                    )
+                    if comp_usd > 0:
+                        self.last_stable_compound_ts = now_ts
+                        send_tg(f"🌾 <b>USDC/USDT0 手续费自动复投完成</b>\n已将 <code>${comp_usd:.2f}</code> 稳健手续费原池复投利滚利。")
+            except Exception as comp_err:
+                logger.warning(f"⚠️ 手续费自动复投提示: {comp_err}")
+
+        # 7. 钱包闲置溢出零钱自动归集生息（保持 $40 USDC 追保金不动，其余溢出 >= $10 的 USDC/WETH 自动归集进 ETH LP 生息）
+        if (
+            self.auto_sweep_idle
+            and not _reentered
+            and self.arb_account
+            and guard_status == "OK"
+            and not decision["shock_hold"]
+            and not decision["recenter_eth"]
+            and not decision["recenter_stable"]
+            and (now_ts - self.last_sweep_ts) >= 1800
+            and (self.dry_run or arb_gas_eth >= 0.0003)
+        ):
+            try:
+                sweep_plan = compute_idle_sweep_plan(
+                    arb_idle_usdc=arb_idle_usdc,
+                    arb_idle_usdt=arb_idle_usdt,
+                    arb_idle_weth=arb_idle_weth,
+                    eth_mark_px=hl["mark_px"],
+                    idle_usdc_reserve_target=self.idle_usdc_reserve_usd,
+                    min_sweep_usd=10.0,
+                )
+                if lp["in_range"] and sweep_plan["eth_lp_sweep_usd"] >= 10.0:
+                    swept_eth_usd = sweep_idle_surplus_to_lp(
+                        self.w3,
+                        self.arb_account,
+                        self.eth_usdc_nft_id,
+                        eth_price_usd=hl["mark_px"],
+                        reserve_usdc_usd=self.idle_usdc_reserve_usd,
+                        min_sweep_usd=10.0,
+                        dry_run=self.dry_run,
+                    )
+                    if swept_eth_usd > 0:
+                        self.last_sweep_ts = now_ts
+                        send_tg(f"🧲 <b>闲置溢出余额已自动归集生息</b>\n已将超出 ${self.idle_usdc_reserve_usd:.0f} 追保金的 <code>${swept_eth_usd:.2f}</code> 自动投入 ETH/USDC LP。")
+                elif stable_state.get("nft_id") and stable_state.get("in_range") and sweep_plan["stable_lp_sweep_usd"] >= 5.0:
+                    swept_st_usd = sweep_idle_surplus_to_lp(
+                        self.w3,
+                        self.arb_account,
+                        int(stable_state["nft_id"]),
+                        eth_price_usd=hl["mark_px"],
+                        reserve_usdc_usd=self.idle_usdc_reserve_usd,
+                        min_sweep_usd=5.0,
+                        dry_run=self.dry_run,
+                    )
+                    if swept_st_usd > 0:
+                        self.last_sweep_ts = now_ts
+            except Exception as sweep_err:
+                logger.warning(f"⚠️ 零钱自动归集生息提示: {sweep_err}")
+
         write_state_atomic(
             {
                 "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -848,6 +958,10 @@ class AutonomousHedgedLPBot:
                 "trades_24h": len(self.trade_timestamps_24h),
                 "automation": {
                     "eth_range_cfg": self.eth_range_cfg,
+                    "eth_range_profile": self.eth_range_profile,
+                    "stable_range_pct": round(self.stable_range_pct * 100, 3),
+                    "auto_compound": self.auto_compound,
+                    "auto_sweep_idle": self.auto_sweep_idle,
                     "auto_recenter": self.auto_recenter,
                     "auto_black_swan_exit": self.auto_black_swan_exit,
                     "shock_hold": bool(decision["shock_hold"]),

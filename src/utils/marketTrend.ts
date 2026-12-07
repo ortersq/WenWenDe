@@ -17,7 +17,7 @@ export interface MarketTrendAnalysis {
   emaFastLatest: number;
   emaSlowLatest: number;
   regime: TrendRegime;
-  recommendedRangePct: 0.1 | 0.15 | 0.2;
+  recommendedRangePct: 0.045 | 0.07 | 0.11;
   recommendedLowerPx: number;
   recommendedUpperPx: number;
   strategyHeadline: string;
@@ -64,9 +64,9 @@ export function analyzeMarketTrend(
       emaFastLatest: px,
       emaSlowLatest: px,
       regime: '区间震荡',
-      recommendedRangePct: 0.15,
-      recommendedLowerPx: px * 0.85,
-      recommendedUpperPx: px * 1.15,
+      recommendedRangePct: 0.07,
+      recommendedLowerPx: px * 0.93,
+      recommendedUpperPx: px * 1.07,
       strategyHeadline: '暂无 K 线数据，请点击刷新获取行情',
       strategyNotes: ['未能读取到有效行情数据，建议先核实网络后再评估区间与仓位。'],
     };
@@ -123,20 +123,20 @@ export function analyzeMarketTrend(
     regime = '下跌趋势';
   }
 
-  // 根据振幅和波动率推荐稳健 LP 区间宽度
+  // 根据振幅和波动率推荐极速复利 LP 区间宽度 (±4.5% / ±7% / ±11%)
   const highAmpThreshold = range === '24h' ? 7 : range === '7d' ? 16 : 25;
   const lowAmpThreshold = range === '24h' ? 3.5 : range === '7d' ? 9 : 14;
 
-  let recommendedRangePct: 0.1 | 0.15 | 0.2 = 0.15;
+  let recommendedRangePct: 0.045 | 0.07 | 0.11 = 0.07;
   if (amplitudePct >= highAmpThreshold || annualizedVolPct >= 75) {
-    recommendedRangePct = 0.2;
+    recommendedRangePct = 0.11;
   } else if (regime === '区间震荡' && amplitudePct <= lowAmpThreshold && annualizedVolPct < 55) {
-    recommendedRangePct = 0.1;
+    recommendedRangePct = 0.045;
   }
 
   const recommendedLowerPx = latestPrice * (1 - recommendedRangePct);
   const recommendedUpperPx = latestPrice * (1 + recommendedRangePct);
-  const widthLabel = `±${Math.round(recommendedRangePct * 100)}%`;
+  const widthLabel = `±${Number((recommendedRangePct * 100).toFixed(1))}%`;
 
   const notes: string[] = [];
   let strategyHeadline = '';
@@ -178,7 +178,7 @@ export function analyzeMarketTrend(
     );
   } else {
     notes.push(
-      `若计划将本金扩充至大额稳健运行（如 1500U 级别），结合当前 ${widthLabel} 参考上下限 [${recommendedLowerPx.toFixed(0)}, ${recommendedUpperPx.toFixed(0)}] 设置并配合 40%~45% 稳定池，净值曲线会更平滑。`,
+      `当前策略已启用极速高利用率模式：建议配合 ${widthLabel} 参考上下限 [${recommendedLowerPx.toFixed(0)}, ${recommendedUpperPx.toFixed(0)}] 与 10% 稳健池(±0.04%) + 65% ETH LP + 25% HL 保证金比例运行，资金利用率最大化。`,
     );
   }
 

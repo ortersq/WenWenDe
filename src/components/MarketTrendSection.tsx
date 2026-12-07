@@ -552,7 +552,7 @@ export function MarketTrendSection({
               <div className="flex items-center justify-between text-xs">
                 <span className="text-slate-400">建议 LP 区间宽度</span>
                 <span className="font-mono tabular-nums font-semibold text-emerald-400">
-                  ±{Math.round(analysis.recommendedRangePct * 100)}%
+                  ±{Number((analysis.recommendedRangePct * 100).toFixed(1))}%
                 </span>
               </div>
               <div className="flex items-center justify-between text-xs">

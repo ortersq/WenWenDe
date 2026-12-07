@@ -218,10 +218,10 @@ def full_autonomous_allocate() -> None:
     reserve_usdc_usd = reserves["reserve_usdc_usd"]
     deployable_capital = reserves["deployable_usd"]
 
-    # 读取比例配置（默认 45% 稳定池 + 35% 对冲 LP + 20% 合约保证金缓冲）
-    stable_pct = float(os.getenv("ALLOC_STABLE_PCT", "45"))
-    hedged_pct = float(os.getenv("ALLOC_HEDGED_LP_PCT", "35"))
-    margin_pct = float(os.getenv("ALLOC_HL_MARGIN_PCT", "20"))
+    # 读取比例配置（高效复利默认：10% 稳定池 + 65% ETH 对冲 LP + 25% 合约保证金缓冲）
+    stable_pct = float(os.getenv("ALLOC_STABLE_PCT", "10"))
+    hedged_pct = float(os.getenv("ALLOC_HEDGED_LP_PCT", "65"))
+    margin_pct = float(os.getenv("ALLOC_HL_MARGIN_PCT", "25"))
     if abs((stable_pct + hedged_pct + margin_pct) - 100.0) > 0.1:
         logger.error("❌ 分配比例之和必须等于 100%！")
         sys.exit(1)
@@ -347,10 +347,11 @@ def full_autonomous_allocate() -> None:
     # ================= 策略一：USDC/USDT 极窄区间 LP =================
     stable_nft_id = existing_stable_id
     if need_stable_mint:
+        stable_range_pct = max(0.0002, min(0.005, float(os.getenv("STABLE_RANGE_PCT", "0.0004"))))
         logger.info("----------------------------------------------------------")
-        logger.info(f"🛡️ [策略一] 开始部署 USDC/USDT 极窄区间 LP (${target_stable_usd:.2f})")
+        logger.info(f"🛡️ [策略一] 开始部署 USDC/USDT 高密极窄区间 LP (${target_stable_usd:.2f}, ±{stable_range_pct*100:.2f}%)")
         pool_st = get_pool_state(w3, ARB_USDC, ARB_USDT, 100)
-        tick_l, tick_u = compute_ticks_for_range(pool_st["current_tick"], pool_st["tick_spacing"], 0.002)  # 以当前市场 tick 为中心 ±0.2%
+        tick_l, tick_u = compute_ticks_for_range(pool_st["current_tick"], pool_st["tick_spacing"], stable_range_pct)
         frac_token0 = compute_optimal_token0_value_fraction(pool_st["sqrt_p"], tick_l, tick_u)
 
         cur_usdc_raw, _ = get_erc20_balance(w3, ARB_USDC, arb_account.address)
@@ -394,7 +395,8 @@ def full_autonomous_allocate() -> None:
             sys.exit(1)
 
         eth_range_cfg = os.getenv("ETH_RANGE_PCT", "auto").strip()
-        eth_range_pct, eth_range_reason = fetch_adaptive_eth_range_pct(eth_range_cfg)
+        eth_range_profile = (os.getenv("ETH_RANGE_PROFILE", "turbo").strip() or "turbo").lower()
+        eth_range_pct, eth_range_reason = fetch_adaptive_eth_range_pct(eth_range_cfg, profile=eth_range_profile)
         logger.info(f"📐 策略二 ETH LP 区间决策: {eth_range_reason}")
 
         tick_l, tick_u = compute_ticks_for_range(pool_eth["current_tick"], pool_eth["tick_spacing"], eth_range_pct)

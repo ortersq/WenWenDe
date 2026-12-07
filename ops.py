@@ -381,9 +381,9 @@ def _topup_existing_positions(ctx: Dict[str, Any], stable_id: int, eth_id: int) 
     gas_target_usd = float(os.getenv("GAS_TARGET_USD", "8.0"))
     idle_usdc_reserve_target = float(os.getenv("IDLE_USDC_RESERVE_USD", "40.0"))
 
-    stable_pct = float(os.getenv("ALLOC_STABLE_PCT", "45"))
-    hedged_pct = float(os.getenv("ALLOC_HEDGED_LP_PCT", "35"))
-    margin_pct = float(os.getenv("ALLOC_HL_MARGIN_PCT", "20"))
+    stable_pct = float(os.getenv("ALLOC_STABLE_PCT", "10"))
+    hedged_pct = float(os.getenv("ALLOC_HEDGED_LP_PCT", "65"))
+    margin_pct = float(os.getenv("ALLOC_HL_MARGIN_PCT", "25"))
     if abs((stable_pct + hedged_pct + margin_pct) - 100.0) > 0.1:
         raise RuntimeError("ALLOC_* 比例之和必须等于 100")
 
@@ -439,7 +439,7 @@ def _topup_existing_positions(ctx: Dict[str, Any], stable_id: int, eth_id: int) 
             withdraw_amt = round(min(excess_hl, hl_withdrawable - 1.5), 2)
             if withdraw_amt >= 20.0:
                 if dry_run:
-                    logger.info(f"[DRY_RUN] 检测到 Hyperliquid 账户新充入盈余，将自动提现 ${withdraw_amt:.2f} USDC 到 Arbitrum 参与 45/35/20 分配...")
+                    logger.info(f"[DRY_RUN] 检测到 Hyperliquid 账户新充入盈余，将自动提现 ${withdraw_amt:.2f} USDC 到 Arbitrum 参与 {stable_pct:.0f}/{hedged_pct:.0f}/{margin_pct:.0f} 分配...")
                     arb_usdc += withdraw_amt
                     hl_bridged_in = withdraw_amt
                 else:
@@ -547,9 +547,10 @@ def _topup_existing_positions(ctx: Dict[str, Any], stable_id: int, eth_id: int) 
             got_usdt_raw = swap_exact_input_single(w3, arb_account, ARB_USDC, ARB_USDT, 100, swap_raw, max_slippage=0.003, dry_run=dry_run)
             increase_v3_position(w3, arb_account, stable_id, pool_st["token0"], pool_st["token1"], keep_usdc_raw, got_usdt_raw, dry_run=dry_run)
         else:
-            logger.info("ℹ️ 策略一稳定币池已偏离区间，自动撤出旧池并以新中心价重铸...")
+            stable_range_pct = max(0.0002, min(0.005, float(os.getenv("STABLE_RANGE_PCT", "0.0004"))))
+            logger.info(f"ℹ️ 策略一稳定币池已偏离区间，自动撤出旧池并以 ±{stable_range_pct*100:.2f}% 新中心价重铸...")
             close_and_collect_position(w3, arb_account, stable_id, dry_run=dry_run)
-            tick_l, tick_u = compute_ticks_for_range(pool_st["current_tick"], pool_st["tick_spacing"], 0.002)
+            tick_l, tick_u = compute_ticks_for_range(pool_st["current_tick"], pool_st["tick_spacing"], stable_range_pct)
             frac_0 = compute_optimal_token0_value_fraction(pool_st["sqrt_p"], tick_l, tick_u)
             usdc_now, _ = get_erc20_balance(w3, ARB_USDC, arb_account.address)
             usdt_now, _ = get_erc20_balance(w3, ARB_USDT, arb_account.address)
@@ -580,7 +581,8 @@ def _topup_existing_positions(ctx: Dict[str, Any], stable_id: int, eth_id: int) 
             got_weth_raw = swap_exact_input_single(w3, arb_account, ARB_USDC, ARB_WETH, 500, swap_raw, max_slippage=0.005, dry_run=dry_run)
             increase_v3_position(w3, arb_account, eth_id, pool_eth["token0"], pool_eth["token1"], got_weth_raw, keep_usdc_raw, dry_run=dry_run)
         else:
-            eth_range_pct, eth_range_reason = fetch_adaptive_eth_range_pct(os.getenv("ETH_RANGE_PCT", "auto"))
+            eth_range_profile = (os.getenv("ETH_RANGE_PROFILE", "turbo").strip() or "turbo").lower()
+            eth_range_pct, eth_range_reason = fetch_adaptive_eth_range_pct(os.getenv("ETH_RANGE_PCT", "auto"), profile=eth_range_profile)
             logger.info(f"ℹ️ 策略二 WETH/USDC 池已出圈，自动撤出旧池并合并新资金重开 ({eth_range_reason})...")
             close_and_collect_position(w3, arb_account, eth_id, dry_run=dry_run)
             tick_l, tick_u = compute_ticks_for_range(pool_eth["current_tick"], pool_eth["tick_spacing"], eth_range_pct)

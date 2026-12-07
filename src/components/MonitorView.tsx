@@ -202,16 +202,23 @@ export function MonitorView({
           label: '无人值守全自动护盘',
           ok: Boolean(cfg.autoRecenter ?? true) && Boolean(cfg.autoBlackSwanExit ?? true),
           detail: (() => {
+            const prof = (cfg.ethRangeProfile || 'turbo').toLowerCase();
             const rangeMode = (cfg.ethRangePct || 'auto').toLowerCase() === 'auto'
-              ? '自适应 ±12%~±20%'
-              : `固定 ±${(Number(cfg.ethRangePct) * 100 || 15).toFixed(0)}%`;
-            const confirmMins = Math.max(1, Math.round((cfg.outOfRangeConfirmSeconds ?? 900) / 60));
+              ? prof === 'conservative'
+                ? '自适应 ±12%~±20%(保守)'
+                : prof === 'yield'
+                  ? '自适应 ±6%~±14%(均衡)'
+                  : '自适应 ±4.5%~±11%(极速)'
+              : `固定 ±${Number(((Number(cfg.ethRangePct) || 0.07) * 100).toFixed(1))}%`;
+            const confirmMins = Math.max(1, Math.round((cfg.outOfRangeConfirmSeconds ?? 600) / 60));
             const rescuePct = Math.round((cfg.autoMarginRescueRatio ?? 0.68) * 100);
             const exitPct = Math.round((cfg.autoMarginEmergencyRatio ?? 0.78) * 100);
             const oorSec = botState?.automation?.out_of_range_seconds ?? 0;
             const oorInfo = oorSec > 0 ? ` · 已出圈 ${oorSec}s/${confirmMins * 60}s` : '';
+            const compInfo = (cfg.autoCompound ?? true) ? ` · 满$${cfg.autoCompoundMinUsd ?? 3}复投` : '';
+            const sweepInfo = (cfg.autoSweepIdle ?? true) ? ' · 溢出自动归集' : '';
             const shockInfo = botState?.automation?.shock_hold ? ' · 剧烈冲击已冻结重开(保本模式)' : '';
-            return `${rangeMode} · 出圈${confirmMins}分重开(${(cfg.autoRecenter ?? true) ? '开' : '关'}) · 追保${rescuePct}%/撤离${exitPct}%${oorInfo}${shockInfo}`;
+            return `${rangeMode}${compInfo}${sweepInfo} · 出圈${confirmMins}分重开 · 追保${rescuePct}%/撤离${exitPct}%${oorInfo}${shockInfo}`;
           })(),
         },
       ]
@@ -640,10 +647,10 @@ export function MonitorView({
 
           <div className="pt-4 mt-4 border-t border-slate-800 text-xs text-slate-400 font-mono tabular-nums space-y-1">
             <div>
-              分配比例：{cfg?.allocPcts.stable ?? 45}% 稳健池 / {cfg?.allocPcts.hedgedLp ?? 35}% ETH LP / {cfg?.allocPcts.hlMargin ?? 20}% HL 保证金 · 自动预留 ${cfg?.idleUsdcReserveUsd ?? 40} 追保金 & ${cfg?.gasMinUsd ?? 5}~${(cfg?.gasTargetUsd ?? 8) + 2} Gas
+              分配比例：{cfg?.allocPcts.stable ?? 10}% 稳健池(±{((cfg?.stableRangePct ?? 0.0004) * 100).toFixed(2)}%) / {cfg?.allocPcts.hedgedLp ?? 65}% ETH LP / {cfg?.allocPcts.hlMargin ?? 25}% HL 保证金 · 自动预留 ${cfg?.idleUsdcReserveUsd ?? 40} 追保金 & ${cfg?.gasMinUsd ?? 5}~${(cfg?.gasTargetUsd ?? 8) + 2} Gas
             </div>
             <div>
-              自动风控：日均常规对冲上限 {cfg?.maxDailyTrades ?? 36} 次(平空降仓无上限) · 本日重开 {botState?.automation?.recenters_24h ?? 0} 次 · 黑天鹅自动避险 {(cfg?.autoBlackSwanExit ?? true) ? '已启用' : '已关闭'}
+              自动风控：调仓阈值 ${cfg?.rebalanceThresholdUsd ?? 28}+ · 常规上限 {cfg?.maxDailyTrades ?? 36} 次(平空无上限) · 本日重开 {botState?.automation?.recenters_24h ?? 0} 次 · 黑天鹅自动避险 {(cfg?.autoBlackSwanExit ?? true) ? '已启用' : '已关闭'}
             </div>
           </div>
         </section>

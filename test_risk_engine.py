@@ -23,15 +23,27 @@ class TestRiskEngine(unittest.TestCase):
         pct_pct, _ = compute_adaptive_eth_range_from_candles([], "25")
         self.assertAlmostEqual(pct_pct, 0.25)
 
-    def test_adaptive_range_high_volatility_selects_20pct(self):
+    def test_adaptive_range_high_volatility_selects_turbo_yield_and_conservative_bands(self):
         closes = [1700 - i * 10 for i in range(42)]
-        pct, _ = compute_adaptive_eth_range_from_candles(_make_candles(closes, 0.01), "auto")
-        self.assertEqual(pct, 0.20)
+        pct_turbo, _ = compute_adaptive_eth_range_from_candles(_make_candles(closes, 0.01), "auto")
+        self.assertEqual(pct_turbo, 0.11)
 
-    def test_adaptive_range_calm_market_selects_12pct(self):
+        pct_yield, _ = compute_adaptive_eth_range_from_candles(_make_candles(closes, 0.01), "auto", profile="yield")
+        self.assertEqual(pct_yield, 0.14)
+
+        pct_cons, _ = compute_adaptive_eth_range_from_candles(_make_candles(closes, 0.01), "auto", profile="conservative")
+        self.assertEqual(pct_cons, 0.20)
+
+    def test_adaptive_range_calm_market_selects_tighter_turbo_yield_and_conservative_bands(self):
         closes = [1400 + ((i % 4) - 1.5) * 6 for i in range(42)]
-        pct, _ = compute_adaptive_eth_range_from_candles(_make_candles(closes, 0.002), "auto")
-        self.assertEqual(pct, 0.12)
+        pct_turbo, _ = compute_adaptive_eth_range_from_candles(_make_candles(closes, 0.002), "auto")
+        self.assertEqual(pct_turbo, 0.045)
+
+        pct_yield, _ = compute_adaptive_eth_range_from_candles(_make_candles(closes, 0.002), "auto", profile="yield")
+        self.assertEqual(pct_yield, 0.06)
+
+        pct_cons, _ = compute_adaptive_eth_range_from_candles(_make_candles(closes, 0.002), "auto", profile="conservative")
+        self.assertEqual(pct_cons, 0.12)
 
     def test_emergency_fast_hedge_bypasses_normal_cooldown(self):
         decision = evaluate_autonomous_risk(
@@ -109,7 +121,7 @@ class TestRiskEngine(unittest.TestCase):
         d1 = evaluate_autonomous_risk(now_ts=1300.0, out_of_range_since=1000.0, **base_kwargs)
         self.assertFalse(d1["recenter_eth"])
 
-        d2 = evaluate_autonomous_risk(now_ts=1950.0, out_of_range_since=1000.0, **base_kwargs)
+        d2 = evaluate_autonomous_risk(now_ts=1650.0, out_of_range_since=1000.0, **base_kwargs)
         self.assertTrue(d2["recenter_eth"])
 
     def test_black_swan_depeg_and_margin_rescue(self):
@@ -305,6 +317,31 @@ class TestRiskEngine(unittest.TestCase):
         self.assertAlmostEqual(r4["gas_topup_usd"], 5.0)
         self.assertAlmostEqual(r4["reserve_usdc_usd"], 40.0)
         self.assertAlmostEqual(r4["deployable_usd"], 495.0)
+
+    def test_idle_sweep_plan_protects_reserve_and_sweeps_surplus(self):
+        from risk_engine import compute_idle_sweep_plan
+
+        # 仅剩 $40 追保备用金 + $3 零钱，不打扰备用金也不浪费 Gas
+        p1 = compute_idle_sweep_plan(
+            arb_idle_usdc=43.0,
+            arb_idle_usdt=1.5,
+            arb_idle_weth=0.0,
+            eth_mark_px=1500.0,
+        )
+        self.assertEqual(p1["eth_lp_sweep_usd"], 0.0)
+        self.assertEqual(p1["stable_lp_sweep_usd"], 0.0)
+
+        # 钱包溢出 $16 USDC + 0.005 WETH ($7.5) + $8 USDT0 -> 全数归集生息并精准保留 $40
+        p2 = compute_idle_sweep_plan(
+            arb_idle_usdc=56.0,
+            arb_idle_usdt=8.0,
+            arb_idle_weth=0.005,
+            eth_mark_px=1500.0,
+        )
+        self.assertAlmostEqual(p2["sweep_usdc_usd"], 16.0)
+        self.assertAlmostEqual(p2["sweep_weth_usd"], 7.5)
+        self.assertAlmostEqual(p2["eth_lp_sweep_usd"], 23.5)
+        self.assertAlmostEqual(p2["stable_lp_sweep_usd"], 8.0)
 
 
 if __name__ == "__main__":

@@ -565,6 +565,7 @@ def increase_v3_position(
     amount0_desired: int,
     amount1_desired: int,
     dry_run: bool = False,
+    min_ratio: float = 0.75,
 ) -> Tuple[int, int]:
     """向已有 Uniswap V3 LP NFT 原地追加流动性"""
     token0 = Web3.to_checksum_address(token0)
@@ -584,8 +585,9 @@ def increase_v3_position(
     ensure_allowance(w3, account, token0, UNISWAP_V3_POS_MANAGER, amount0_desired, dry_run=dry_run)
     ensure_allowance(w3, account, token1, UNISWAP_V3_POS_MANAGER, amount1_desired, dry_run=dry_run)
 
-    amount0_min = int(amount0_desired * 0.75)
-    amount1_min = int(amount1_desired * 0.75)
+    safe_min_ratio = max(0.0, min(0.99, float(min_ratio)))
+    amount0_min = int(amount0_desired * safe_min_ratio)
+    amount1_min = int(amount1_desired * safe_min_ratio)
     deadline = int(time.time()) + 600
     pos_mgr = w3.eth.contract(address=UNISWAP_V3_POS_MANAGER, abi=POS_MANAGER_ABI)
     inc_params = (
@@ -736,6 +738,189 @@ def close_and_collect_position(
     bal0, _ = get_erc20_balance(w3, details["token0"], account.address)
     bal1, _ = get_erc20_balance(w3, details["token1"], account.address)
     return bal0, bal1
+
+
+def compound_v3_position_fees(
+    w3: Web3,
+    account: Any,
+    token_id: int,
+    eth_price_usd: float = 0.0,
+    min_compound_usd: float = 6.0,
+    dry_run: bool = False,
+) -> float:
+    """当 LP 处于区间内且待领手续费达到阈值时，仅使用本次领回的手续费原地复投（绝不挪用钱包 $40 备用金）"""
+    details = get_uniswap_position_details(w3, token_id)
+    if details["liquidity"] <= 0 or not details["in_range"]:
+        return 0.0
+
+    if details["token0"] == ARB_WETH:
+        fee_usd = details["unclaimed_fees0"] * max(eth_price_usd, details["price_1_per_0"]) + details["unclaimed_fees1"]
+    elif details["token1"] == ARB_WETH:
+        px = eth_price_usd if eth_price_usd > 0 else (1.0 / details["price_1_per_0"] if details["price_1_per_0"] > 0 else 0.0)
+        fee_usd = details["unclaimed_fees1"] * px + details["unclaimed_fees0"]
+    else:
+        fee_usd = details["unclaimed_fees0"] + details["unclaimed_fees1"]
+
+    if fee_usd < min_compound_usd:
+        return 0.0
+
+    if dry_run:
+        logger.info(f"[DRY_RUN] 自动复投 LP #{token_id} 累计手续费 ${fee_usd:.2f}")
+        return round(fee_usd, 4)
+
+    pos_mgr = w3.eth.contract(address=UNISWAP_V3_POS_MANAGER, abi=POS_MANAGER_ABI)
+    bal0_before, _ = get_erc20_balance(w3, details["token0"], account.address)
+    bal1_before, _ = get_erc20_balance(w3, details["token1"], account.address)
+
+    max_u128 = (2 ** 128) - 1
+    collect_params = (int(token_id), account.address, max_u128, max_u128)
+    logger.info(f"🌾 [自动利滚利复投] 正在领取 LP #{token_id} 手续费 (~${fee_usd:.2f}) 并按区间比例原地复投...")
+    send_tx(w3, account, pos_mgr.functions.collect(collect_params), dry_run=False)
+
+    bal0_after, _ = get_erc20_balance(w3, details["token0"], account.address)
+    bal1_after, _ = get_erc20_balance(w3, details["token1"], account.address)
+    got0 = max(0, bal0_after - bal0_before)
+    got1 = max(0, bal1_after - bal1_before)
+    if got0 <= 0 and got1 <= 0:
+        return 0.0
+
+    pool = get_pool_state(w3, details["token0"], details["token1"], details["fee"])
+    frac0 = compute_optimal_token0_value_fraction(pool["sqrt_p"], details["tick_lower"], details["tick_upper"])
+    raw_px_1_per_0 = pool["sqrt_p"] ** 2
+    total_in_1 = got0 * raw_px_1_per_0 + got1
+    if total_in_1 > 0:
+        target0_in_1 = total_in_1 * frac0
+        cur0_in_1 = got0 * raw_px_1_per_0
+        if details["token0"] == ARB_WETH:
+            min_swap_usd_in_1 = 1.0 * (10 ** details["dec1"])
+        else:
+            min_swap_usd_in_1 = 1.0 * (10 ** details["dec1"])
+        is_stable_pool = details["token0"] != ARB_WETH and details["token1"] != ARB_WETH
+        swap_slip = 0.003 if is_stable_pool else 0.005
+
+        if cur0_in_1 > target0_in_1 + min_swap_usd_in_1 and raw_px_1_per_0 > 0:
+            swap0_raw = min(got0, int((cur0_in_1 - target0_in_1) / raw_px_1_per_0))
+            if swap0_raw > 0:
+                got1 += swap_exact_input_single(
+                    w3, account, details["token0"], details["token1"], details["fee"], swap0_raw, swap_slip, dry_run=False
+                )
+                got0 -= swap0_raw
+        elif target0_in_1 > cur0_in_1 + min_swap_usd_in_1:
+            swap1_raw = min(got1, int(target0_in_1 - cur0_in_1))
+            if swap1_raw > 0:
+                got0 += swap_exact_input_single(
+                    w3, account, details["token1"], details["token0"], details["fee"], swap1_raw, swap_slip, dry_run=False
+                )
+                got1 -= swap1_raw
+
+    if got0 > 0 or got1 > 0:
+        increase_v3_position(
+            w3,
+            account,
+            token_id,
+            details["token0"],
+            details["token1"],
+            got0,
+            got1,
+            dry_run=False,
+            min_ratio=0.0,
+        )
+    return round(fee_usd, 4)
+
+
+def sweep_idle_surplus_to_lp(
+    w3: Web3,
+    account: Any,
+    token_id: int,
+    eth_price_usd: float = 0.0,
+    reserve_usdc_usd: float = 40.0,
+    min_sweep_usd: float = 10.0,
+    dry_run: bool = False,
+) -> float:
+    """将钱包内超出 $40 追保应急金的闲置零钱（多出的 USDC/WETH 或多余 USDT0）自动按区间比例归集进活跃 LP 生息"""
+    details = get_uniswap_position_details(w3, token_id)
+    if details["liquidity"] <= 0 or not details["in_range"]:
+        return 0.0
+
+    token0 = details["token0"]
+    token1 = details["token1"]
+    dec0 = details["dec0"]
+    dec1 = details["dec1"]
+    is_eth_pool = token0 == ARB_WETH or token1 == ARB_WETH
+
+    if dry_run:
+        return 0.0
+
+    bal0_raw, _ = get_erc20_balance(w3, token0, account.address)
+    bal1_raw, _ = get_erc20_balance(w3, token1, account.address)
+
+    if is_eth_pool:
+        if token1 == ARB_USDC:
+            reserve1_raw = int(max(0.0, reserve_usdc_usd) * (10 ** dec1))
+            avail0 = bal0_raw
+            avail1 = max(0, bal1_raw - reserve1_raw)
+        elif token0 == ARB_USDC:
+            reserve0_raw = int(max(0.0, reserve_usdc_usd) * (10 ** dec0))
+            avail0 = max(0, bal0_raw - reserve0_raw)
+            avail1 = bal1_raw
+        else:
+            return 0.0
+    else:
+        # 稳定币池仅归集闲置 USDT0 零钱，避免把应投给 ETH 池的多余 USDC 锁进低波动稳定币池
+        avail0 = bal0_raw if token0 == ARB_USDT else 0
+        avail1 = bal1_raw if token1 == ARB_USDT else 0
+
+    pool = get_pool_state(w3, token0, token1, details["fee"])
+    px_eth = eth_price_usd if eth_price_usd > 0 else (pool["price_1_per_0"] if token0 == ARB_WETH else (1.0 / pool["price_1_per_0"] if pool["price_1_per_0"] > 0 else 0.0))
+    if token0 == ARB_WETH:
+        total_usd = (avail0 / (10 ** dec0)) * px_eth + (avail1 / (10 ** dec1))
+    elif token1 == ARB_WETH:
+        total_usd = (avail0 / (10 ** dec0)) + (avail1 / (10 ** dec1)) * px_eth
+    else:
+        total_usd = (avail0 / (10 ** dec0)) + (avail1 / (10 ** dec1))
+
+    if total_usd < min_sweep_usd:
+        return 0.0
+
+    frac0 = compute_optimal_token0_value_fraction(pool["sqrt_p"], details["tick_lower"], details["tick_upper"])
+    raw_px_1_per_0 = pool["sqrt_p"] ** 2
+    total_in_1 = avail0 * raw_px_1_per_0 + avail1
+    if total_in_1 > 0:
+        target0_in_1 = total_in_1 * frac0
+        cur0_in_1 = avail0 * raw_px_1_per_0
+        min_swap_usd_in_1 = 1.0 * (10 ** dec1)
+        swap_slip = 0.005 if is_eth_pool else 0.003
+
+        if cur0_in_1 > target0_in_1 + min_swap_usd_in_1 and raw_px_1_per_0 > 0:
+            swap0_raw = min(avail0, int((cur0_in_1 - target0_in_1) / raw_px_1_per_0))
+            if swap0_raw > 0:
+                avail1 += swap_exact_input_single(
+                    w3, account, token0, token1, details["fee"], swap0_raw, swap_slip, dry_run=False
+                )
+                avail0 -= swap0_raw
+        elif target0_in_1 > cur0_in_1 + min_swap_usd_in_1:
+            swap1_raw = min(avail1, int(target0_in_1 - cur0_in_1))
+            if swap1_raw > 0:
+                avail0 += swap_exact_input_single(
+                    w3, account, token1, token0, details["fee"], swap1_raw, swap_slip, dry_run=False
+                )
+                avail1 -= swap1_raw
+
+    if avail0 > 0 or avail1 > 0:
+        logger.info(f"🧲 [零钱自动归集生息] 已自动扫入约 ${total_usd:.2f} 溢出闲置余额到 LP #{token_id}（已完好保留 ${reserve_usdc_usd:.0f} 追保金）")
+        increase_v3_position(
+            w3,
+            account,
+            token_id,
+            token0,
+            token1,
+            avail0,
+            avail1,
+            dry_run=False,
+            min_ratio=0.0,
+        )
+        return round(total_usd, 2)
+    return 0.0
 
 
 def update_env_file(updates: Dict[str, str], env_path: str = ".env") -> None:

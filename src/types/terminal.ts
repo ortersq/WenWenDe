@@ -21,6 +21,11 @@ export interface ServerConfigStatus {
   };
   rebalanceThresholdUsd: number;
   ethRangePct?: string;
+  ethRangeProfile?: string;
+  stableRangePct?: number;
+  autoCompound?: boolean;
+  autoCompoundMinUsd?: number;
+  autoSweepIdle?: boolean;
   autoRecenter?: boolean;
   outOfRangeConfirmSeconds?: number;
   autoBlackSwanExit?: boolean;
@@ -46,6 +51,10 @@ export interface BotStatePayload {
   target_short_eth?: number;
   automation?: {
     eth_range_cfg?: string;
+    eth_range_profile?: string;
+    stable_range_pct?: number;
+    auto_compound?: boolean;
+    auto_sweep_idle?: boolean;
     auto_recenter?: boolean;
     auto_black_swan_exit?: boolean;
     shock_hold?: boolean;

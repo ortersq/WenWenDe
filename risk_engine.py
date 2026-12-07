@@ -2,7 +2,10 @@
 """
 纯量化风控与自适应参数决策引擎 (risk_engine.py)
 负责：
-  1. 根据近期 7 日 4h K 线振幅与年化波动率，自动选择稳健 ETH LP 区间宽度 (±12% / ±15% / ±20%)
+  1. 根据近期 7 日 4h K 线振幅与年化波动率，自动选择 ETH LP 区间宽度：
+     - 极速复利模式 profile=turbo (默认)：温和 ±4.5% / 常规 ±7% / 高波动 ±11%（资金效率最高，配合 10 分钟出圈重开与冲击刹车保本）
+     - 均衡增效模式 profile=yield：温和 ±6% / 常规 ±9% / 高波动 ±14%
+     - 保守防出圈模式 profile=conservative：温和 ±12% / 常规 ±15% / 高波动 ±20%
      （主源 Hyperliquid 拥堵时自动切换 Binance / OKX 备用 K 线）
   2. 全自动无人值守风控状态机（针对 2000U 级别与 -50%~-80% / +50%~+100% 极端行情保本优化）：
      - 剧烈急跌/暴涨冲击刹车（30 分钟振幅 >= 8% 时暂停重开 LP，锁死 1:1 零无常损失对冲态）
@@ -26,7 +29,7 @@ HL_INFO_URL = "https://api.hyperliquid.xyz/info"
 
 
 def compute_adaptive_eth_range_from_candles(
-    candles: List[Dict[str, Any]], config_value: str = "auto"
+    candles: List[Dict[str, Any]], config_value: str = "auto", profile: str = "turbo"
 ) -> Tuple[float, str]:
     """根据配置或近期 7 日 4h K 线波动率自动计算 ETH LP 单边区间宽度"""
     raw = (config_value or "auto").strip().lower()
@@ -35,13 +38,21 @@ def compute_adaptive_eth_range_from_candles(
             val = float(raw)
             if val > 1.0:
                 val = val / 100.0
-            clamped = max(0.06, min(0.35, val))
-            return clamped, f"固定配置 ±{clamped * 100:.0f}%"
+            clamped = max(0.03, min(0.35, val))
+            return clamped, f"固定配置 ±{round(clamped * 100, 1):g}%"
         except ValueError:
             pass
 
+    prof = (profile or "turbo").strip().lower()
+    if prof == "conservative":
+        calm_w, normal_w, wide_w, prof_tag = 0.12, 0.15, 0.20, "保守"
+    elif prof == "yield":
+        calm_w, normal_w, wide_w, prof_tag = 0.06, 0.09, 0.14, "均衡增效"
+    else:
+        calm_w, normal_w, wide_w, prof_tag = 0.045, 0.07, 0.11, "极速复利"
+
     if not candles or len(candles) < 6:
-        return 0.15, "默认稳健 ±15%（K 线样本不足）"
+        return normal_w, f"默认{prof_tag} ±{round(normal_w * 100, 1):g}%（K 线样本不足）"
 
     highs = []
     lows = []
@@ -59,7 +70,7 @@ def compute_adaptive_eth_range_from_candles(
             continue
 
     if len(closes) < 6 or min(lows) <= 0:
-        return 0.15, "默认稳健 ±15%"
+        return normal_w, f"默认{prof_tag} ±{normal_w * 100:.0f}%"
 
     max_high = max(highs)
     min_low = min(lows)
@@ -78,10 +89,10 @@ def compute_adaptive_eth_range_from_candles(
         annual_vol_pct = math.sqrt(var) * math.sqrt(365.0 * 6.0) * 100.0
 
     if amplitude_pct >= 16.0 or annual_vol_pct >= 75.0:
-        return 0.20, f"高波动自动放宽至 ±20% (7d振幅 {amplitude_pct:.1f}% / 年化波动 {annual_vol_pct:.0f}%)"
+        return wide_w, f"高波动({prof_tag})放宽至 ±{round(wide_w * 100, 1):g}% (7d振幅 {amplitude_pct:.1f}% / 年化波动 {annual_vol_pct:.0f}%)"
     if amplitude_pct <= 9.0 and annual_vol_pct < 55.0:
-        return 0.12, f"温和震荡自动收窄至 ±12% (7d振幅 {amplitude_pct:.1f}% / 年化波动 {annual_vol_pct:.0f}%)"
-    return 0.15, f"常规行情自动匹配 ±15% (7d振幅 {amplitude_pct:.1f}% / 年化波动 {annual_vol_pct:.0f}%)"
+        return calm_w, f"温和震荡({prof_tag})收窄提效至 ±{round(calm_w * 100, 1):g}% (7d振幅 {amplitude_pct:.1f}% / 年化波动 {annual_vol_pct:.0f}%)"
+    return normal_w, f"常规行情({prof_tag})匹配 ±{round(normal_w * 100, 1):g}% (7d振幅 {amplitude_pct:.1f}% / 年化波动 {annual_vol_pct:.0f}%)"
 
 
 def normalize_external_candles(source: str, payload: Any) -> List[Dict[str, Any]]:
@@ -109,10 +120,13 @@ def normalize_external_candles(source: str, payload: Any) -> List[Dict[str, Any]
     return out
 
 
-def fetch_adaptive_eth_range_pct(config_value: str = "auto") -> Tuple[float, str]:
+def fetch_adaptive_eth_range_pct(config_value: str = "auto", profile: str = "turbo") -> Tuple[float, str]:
     raw = (config_value or "auto").strip().lower()
     if raw and raw != "auto":
-        return compute_adaptive_eth_range_from_candles([], config_value)
+        return compute_adaptive_eth_range_from_candles([], config_value, profile=profile)
+
+    prof = (profile or "turbo").strip().lower()
+    fallback_w = 0.15 if prof == "conservative" else (0.09 if prof == "yield" else 0.07)
 
     # 1. 主源 Hyperliquid (含 1 次快速重试)
     for _ in range(2):
@@ -134,7 +148,7 @@ def fetch_adaptive_eth_range_pct(config_value: str = "auto") -> Tuple[float, str
             with urllib.request.urlopen(req, timeout=6) as resp:
                 candles = json.loads(resp.read().decode("utf-8"))
             if isinstance(candles, list) and len(candles) >= 6:
-                return compute_adaptive_eth_range_from_candles(candles, "auto")
+                return compute_adaptive_eth_range_from_candles(candles, "auto", profile=prof)
         except Exception as e:
             logger.warning(f"Hyperliquid 7 日 K 线获取重试中: {e}")
 
@@ -147,7 +161,7 @@ def fetch_adaptive_eth_range_pct(config_value: str = "auto") -> Tuple[float, str
         with urllib.request.urlopen(req, timeout=6) as resp:
             candles = normalize_external_candles("binance", json.loads(resp.read().decode("utf-8")))
         if len(candles) >= 6:
-            pct, reason = compute_adaptive_eth_range_from_candles(candles, "auto")
+            pct, reason = compute_adaptive_eth_range_from_candles(candles, "auto", profile=prof)
             return pct, f"{reason} [Binance镜像]"
     except Exception as e:
         logger.warning(f"Binance 镜像 K 线获取失败: {e}")
@@ -161,12 +175,12 @@ def fetch_adaptive_eth_range_pct(config_value: str = "auto") -> Tuple[float, str
         with urllib.request.urlopen(req, timeout=6) as resp:
             candles = normalize_external_candles("okx", json.loads(resp.read().decode("utf-8")))
         if len(candles) >= 6:
-            pct, reason = compute_adaptive_eth_range_from_candles(candles, "auto")
+            pct, reason = compute_adaptive_eth_range_from_candles(candles, "auto", profile=prof)
             return pct, f"{reason} [OKX备用]"
     except Exception as e:
-        logger.warning(f"OKX 备用 K 线获取失败，回退默认 ±15%: {e}")
+        logger.warning(f"OKX 备用 K 线获取失败，回退默认 ±{round(fallback_w * 100, 1):g}%: {e}")
 
-    return 0.15, "回退稳健 ±15%"
+    return fallback_w, f"回退默认 ±{round(fallback_w * 100, 1):g}%"
 
 
 def compute_capital_reserves(
@@ -212,6 +226,36 @@ def compute_capital_reserves(
     }
 
 
+def compute_idle_sweep_plan(
+    *,
+    arb_idle_usdc: float,
+    arb_idle_usdt: float,
+    arb_idle_weth: float,
+    eth_mark_px: float,
+    idle_usdc_reserve_target: float = 40.0,
+    min_sweep_usd: float = 10.0,
+) -> Dict[str, float]:
+    """计算钱包内超出 $40 追保应急金的零钱闲置余额（仅归集溢出部分进活跃 LP 生息，绝不触碰 $40 备用金）"""
+    surplus_usdc = round(max(0.0, arb_idle_usdc - max(0.0, idle_usdc_reserve_target)), 2)
+    surplus_usdt = round(max(0.0, arb_idle_usdt), 2)
+    surplus_weth_usd = round(max(0.0, arb_idle_weth * max(0.0, eth_mark_px)), 2)
+
+    eth_lp_sweep_usd = round(surplus_usdc + surplus_weth_usd, 2)
+    if eth_lp_sweep_usd < min_sweep_usd:
+        surplus_usdc = 0.0
+        surplus_weth_usd = 0.0
+        eth_lp_sweep_usd = 0.0
+
+    stable_lp_sweep_usd = surplus_usdt if surplus_usdt >= 5.0 else 0.0
+    return {
+        "sweep_usdc_usd": surplus_usdc,
+        "sweep_weth_usd": surplus_weth_usd,
+        "sweep_usdt_usd": round(stable_lp_sweep_usd, 2),
+        "eth_lp_sweep_usd": eth_lp_sweep_usd,
+        "stable_lp_sweep_usd": round(stable_lp_sweep_usd, 2),
+    }
+
+
 def evaluate_autonomous_risk(
     *,
     now_ts: float,
@@ -240,10 +284,10 @@ def evaluate_autonomous_risk(
     is_reducing_short: bool = False,
     auto_recenter_enabled: bool = True,
     auto_black_swan_enabled: bool = True,
-    out_of_range_confirm_sec: int = 900,
-    stable_oor_confirm_sec: int = 1800,
-    recenter_cooldown_sec: int = 7200,
-    max_daily_recenters: int = 3,
+    out_of_range_confirm_sec: int = 600,
+    stable_oor_confirm_sec: int = 600,
+    recenter_cooldown_sec: int = 3600,
+    max_daily_recenters: int = 5,
     cooldown_seconds: int = 300,
     max_daily_trades: int = 36,
     max_price_divergence: float = 0.02,
