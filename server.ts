@@ -399,7 +399,20 @@ async function createServer() {
           hedgedLp: Number(env.ALLOC_HEDGED_LP_PCT) || 65,
           hlMargin: Number(env.ALLOC_HL_MARGIN_PCT) || 25,
         },
-        rebalanceThresholdUsd: Number(env.REBALANCE_THRESHOLD_USD) || 28,
+        rebalanceThresholdCfg: (() => {
+          const raw = (env.REBALANCE_THRESHOLD_USD || 'auto').trim();
+          if (!raw || raw.toLowerCase() === 'auto') return 'auto';
+          const parsed = Number(raw);
+          if (parsed === 15 || parsed === 28) return 'auto';
+          return raw;
+        })(),
+        rebalanceThresholdUsd: (() => {
+          const raw = (env.REBALANCE_THRESHOLD_USD || 'auto').trim();
+          if (!raw || raw.toLowerCase() === 'auto') return null;
+          const parsed = Number(raw);
+          if (!Number.isFinite(parsed) || parsed <= 0 || parsed === 15 || parsed === 28) return null;
+          return parsed;
+        })(),
         ethRangePct: (env.ETH_RANGE_PCT || 'auto').trim(),
         ethRangeProfile: (env.ETH_RANGE_PROFILE || 'turbo').trim(),
         stableRangePct: Number(env.STABLE_RANGE_PCT) || 0.0004,

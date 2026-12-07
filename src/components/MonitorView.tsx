@@ -564,7 +564,11 @@ export function MonitorView({
           <h2 className="text-base font-semibold text-slate-100">各策略仓位与实时盈亏明细</h2>
           <span className="text-xs text-slate-400 font-mono tabular-nums">
             {deltaUsd !== null && deltaEth !== null
-              ? `当前对冲偏差：${deltaEth >= 0 ? '+' : ''}${deltaEth.toFixed(4)} ETH ($${deltaUsd.toFixed(2)}) · 触发阈值 $${botState?.effective_threshold_usd ?? 11}`
+              ? `当前对冲偏差：${deltaEth >= 0 ? '+' : ''}${deltaEth.toFixed(4)} ETH ($${deltaUsd.toFixed(2)}) · 触发阈值 $${botState?.effective_threshold_usd !== undefined ? botState.effective_threshold_usd.toFixed(2) : '--'}${
+                  (botState?.automation?.rebalance_threshold_cfg || cfg?.rebalanceThresholdCfg || 'auto').toLowerCase() === 'auto'
+                    ? ' (按总资金自适应)'
+                    : ''
+                }`
               : '由 bot.py 每 30 秒自动核对'}
           </span>
         </div>
@@ -701,7 +705,11 @@ export function MonitorView({
               分配比例：{cfg?.allocPcts.stable ?? 10}% 稳健池(±{((cfg?.stableRangePct ?? 0.0004) * 100).toFixed(2)}%) / {cfg?.allocPcts.hedgedLp ?? 65}% ETH LP / {cfg?.allocPcts.hlMargin ?? 25}% HL 保证金 · 自动预留 ${cfg?.idleUsdcReserveUsd ?? 40} 追保金 & ${cfg?.gasMinUsd ?? 5}~${(cfg?.gasTargetUsd ?? 8) + 2} Gas
             </div>
             <div>
-              自动风控：调仓阈值 ${cfg?.rebalanceThresholdUsd ?? 28}+ · 常规上限 {cfg?.maxDailyTrades ?? 36} 次(平空无上限) · 本日重开 {botState?.automation?.recenters_24h ?? 0} 次 · 黑天鹅自动避险 {(cfg?.autoBlackSwanExit ?? true) ? '已启用' : '已关闭'}
+              自动风控：调仓阈值{' '}
+              {(botState?.automation?.rebalance_threshold_cfg || cfg?.rebalanceThresholdCfg || 'auto').toLowerCase() === 'auto'
+                ? `按总资金自适应${botState?.effective_threshold_usd !== undefined ? ` (当前 $${botState.effective_threshold_usd.toFixed(2)})` : ''}`
+                : `固定 $${cfg?.rebalanceThresholdUsd ?? botState?.effective_threshold_usd ?? '--'}`}
+              {' '}· 常规上限 {cfg?.maxDailyTrades ?? 36} 次(平空无上限) · 本日重开 {botState?.automation?.recenters_24h ?? 0} 次 · 黑天鹅自动避险 {(cfg?.autoBlackSwanExit ?? true) ? '已启用' : '已关闭'}
             </div>
           </div>
         </section>

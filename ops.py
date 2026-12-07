@@ -45,7 +45,12 @@ from univ3_helpers import (
 )
 from allocate import full_autonomous_allocate
 from bot import AutonomousHedgedLPBot, send_tg
-from risk_engine import fetch_adaptive_eth_range_pct, compute_capital_reserves
+from risk_engine import (
+    fetch_adaptive_eth_range_pct,
+    compute_capital_reserves,
+    resolve_rebalance_threshold_config,
+    compute_adaptive_rebalance_threshold,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -324,7 +329,11 @@ def unwind_all_to_usdc(emergency: bool = False) -> Dict[str, Any]:
             "status": "emergency_stopped" if emergency else "unwound",
             "wallet_address": hl_main_addr,
             "guard_status": "EMERGENCY_EXIT" if emergency else "UNWOUND_PENDING_REDEPLOY",
-            "effective_threshold_usd": float(os.getenv("REBALANCE_THRESHOLD_USD", "15.0")),
+            "effective_threshold_usd": compute_adaptive_rebalance_threshold(
+                total_portfolio_usd=total_portfolio,
+                lp_val_usd=0.0,
+                config_value=resolve_rebalance_threshold_config(os.getenv("REBALANCE_THRESHOLD_USD", "auto"))[0],
+            )[0],
             "trades_24h": 0,
             "pnl": {
                 "initial_capital_usd": round(baseline, 2),

@@ -51,7 +51,13 @@ from univ3_helpers import (
     update_env_file,
     write_state_atomic,
 )
-from risk_engine import fetch_adaptive_eth_range_pct, evaluate_autonomous_risk, compute_idle_sweep_plan
+from risk_engine import (
+    fetch_adaptive_eth_range_pct,
+    evaluate_autonomous_risk,
+    compute_idle_sweep_plan,
+    resolve_rebalance_threshold_config,
+    compute_adaptive_rebalance_threshold,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -106,7 +112,15 @@ class AutonomousHedgedLPBot:
         init_cap_raw = os.getenv("INITIAL_CAPITAL_USD", "").strip()
         self.initial_capital_usd = float(init_cap_raw) if init_cap_raw else 0.0
 
-        self.rebalance_threshold_usd = float(os.getenv("REBALANCE_THRESHOLD_USD", "28.0"))
+        raw_th_cfg = os.getenv("REBALANCE_THRESHOLD_USD", "auto").strip() or "auto"
+        self.rebalance_threshold_cfg, th_migrated = resolve_rebalance_threshold_config(raw_th_cfg)
+        if th_migrated:
+            logger.info(
+                f"ℹ️ 检测到旧版固定阈值 REBALANCE_THRESHOLD_USD={raw_th_cfg}，已自动升级为 auto（按当前总资产与 LP 规模实时自适应）"
+            )
+            if os.path.exists(".env") and not self.dry_run:
+                update_env_file({"REBALANCE_THRESHOLD_USD": "auto"})
+                os.environ["REBALANCE_THRESHOLD_USD"] = "auto"
         self.max_slippage = float(os.getenv("MAX_SLIPPAGE", "0.005"))
         self.max_price_divergence = float(os.getenv("MAX_PRICE_DIVERGENCE", "0.02"))
         self.cooldown_seconds = int(os.getenv("COOLDOWN_SECONDS", "300"))
@@ -710,12 +724,18 @@ class AutonomousHedgedLPBot:
         net_pnl_usd = total_portfolio_usd - baseline_cap
         net_pnl_pct = (net_pnl_usd / baseline_cap * 100.0) if baseline_cap > 0 else 0.0
 
+        effective_threshold, threshold_reason = compute_adaptive_rebalance_threshold(
+            total_portfolio_usd=total_portfolio_usd,
+            lp_val_usd=lp_val,
+            config_value=self.rebalance_threshold_cfg,
+        )
+
         logger.info(
             f"[巡检] 总资产=${total_portfolio_usd:.2f} (净盈亏 {net_pnl_usd:+.2f} / {net_pnl_pct:+.2f}%) | "
             f"LP={lp_eth_amt:.4f} ETH + {lp_usdc_amt:.2f} USDC (InRange={lp['in_range']}, "
             f"区间=[${price_lower:.0f}, ${price_upper:.0f}]) | "
             f"HL空单={current_szi:.4f} ETH (净值=${hl['account_val']:.2f}, 保证金={hl['margin_ratio']*100:.1f}%) | "
-            f"偏差={delta_eth:+.4f} ETH (${delta_usd:.2f})"
+            f"偏差={delta_eth:+.4f} ETH (${delta_usd:.2f}, 阈值=${effective_threshold:.2f})"
         )
 
         if self.was_in_range and not lp["in_range"]:
@@ -747,7 +767,6 @@ class AutonomousHedgedLPBot:
 
         is_reducing_short = delta_eth > 0 and current_szi < 0
         guard_status = self.check_circuit_breakers(uni_eth_px, hl, is_reducing_short=is_reducing_short)
-        effective_threshold = max(11.0, min(max(self.rebalance_threshold_usd, lp_val * 0.032), lp_val * 0.25))
 
         now_ts = time.time()
         self.recenter_timestamps_24h = [t for t in self.recenter_timestamps_24h if now_ts - t < 86400]
@@ -959,6 +978,8 @@ class AutonomousHedgedLPBot:
                 "automation": {
                     "eth_range_cfg": self.eth_range_cfg,
                     "eth_range_profile": self.eth_range_profile,
+                    "rebalance_threshold_cfg": self.rebalance_threshold_cfg,
+                    "effective_threshold_reason": threshold_reason,
                     "stable_range_pct": round(self.stable_range_pct * 100, 3),
                     "auto_compound": self.auto_compound,
                     "auto_sweep_idle": self.auto_sweep_idle,

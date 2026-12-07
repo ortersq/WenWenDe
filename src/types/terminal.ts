@@ -19,7 +19,8 @@ export interface ServerConfigStatus {
     hedgedLp: number;
     hlMargin: number;
   };
-  rebalanceThresholdUsd: number;
+  rebalanceThresholdCfg?: string;
+  rebalanceThresholdUsd: number | null;
   ethRangePct?: string;
   ethRangeProfile?: string;
   stableRangePct?: number;
@@ -52,6 +53,8 @@ export interface BotStatePayload {
   automation?: {
     eth_range_cfg?: string;
     eth_range_profile?: string;
+    rebalance_threshold_cfg?: string;
+    effective_threshold_reason?: string;
     stable_range_pct?: number;
     auto_compound?: boolean;
     auto_sweep_idle?: boolean;

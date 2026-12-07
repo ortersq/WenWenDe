@@ -183,6 +183,62 @@ def fetch_adaptive_eth_range_pct(config_value: str = "auto", profile: str = "tur
     return fallback_w, f"回退默认 ±{round(fallback_w * 100, 1):g}%"
 
 
+LEGACY_REBALANCE_THRESHOLD_DEFAULTS = {15.0, 28.0}
+
+
+def resolve_rebalance_threshold_config(raw_value: Optional[str]) -> Tuple[str, bool]:
+    """标准化 REBALANCE_THRESHOLD_USD：将空值或历史模板默认值 (15.0 / 28.0) 自动升级为 auto"""
+    raw = (raw_value or "").strip()
+    if not raw or raw.lower() == "auto":
+        return "auto", False
+    try:
+        val = float(raw)
+        if val <= 0:
+            return "auto", False
+        if val in LEGACY_REBALANCE_THRESHOLD_DEFAULTS:
+            return "auto", True
+        return raw, False
+    except ValueError:
+        return "auto", False
+
+
+def compute_adaptive_rebalance_threshold(
+    *,
+    total_portfolio_usd: float,
+    lp_val_usd: float,
+    config_value: Optional[str] = "auto",
+) -> Tuple[float, str]:
+    """根据当前总资产与 ETH LP 规模自动计算最合理的对冲触发阈值（满足 HL $10.5 最小下单门槛）"""
+    safe_total = max(0.0, float(total_portfolio_usd or 0.0))
+    safe_lp = max(0.0, float(lp_val_usd or 0.0))
+    raw = (config_value or "auto").strip().lower()
+
+    if raw and raw != "auto":
+        try:
+            manual_val = float(raw)
+            if manual_val > 0:
+                lp_cap = max(11.0, safe_lp * 0.16) if safe_lp > 0 else manual_val
+                effective = round(max(11.0, min(manual_val, lp_cap)), 2)
+                return effective, f"固定配置 ${effective:.2f} (设定值 ${manual_val:g})"
+        except ValueError:
+            pass
+
+    # 自适应公式：
+    # - 100U (LP ~$40) -> $11.00 (HL 最小可下单门槛)
+    # - 282U (LP ~$115) -> $13.88 (~12% LP，紧跟小资金对冲不迟钝)
+    # - 500U (LP ~$300) -> $16.50
+    # - 1500U (LP ~$945) -> $28.50 (~3% LP，过滤震荡磨损)
+    # - 2000U+ (LP ~$1270+) -> $38.10+ (~3% LP)
+    base_auto = max(10.5 + safe_total * 0.012, safe_lp * 0.03)
+    if safe_lp > 0:
+        lp_cap = max(11.0, safe_lp * 0.14)
+        effective = round(max(11.0, min(base_auto, lp_cap)), 2)
+    else:
+        effective = round(max(11.0, base_auto), 2)
+
+    return effective, f"按总资金自适应 ${effective:.2f} (总资产=${safe_total:.0f}, ETH池=${safe_lp:.0f})"
+
+
 def compute_capital_reserves(
     *,
     total_capital_est_usd: float,
