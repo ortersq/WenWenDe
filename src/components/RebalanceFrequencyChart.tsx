@@ -1,15 +1,4 @@
-import React from 'react';
-import {
-  Bar,
-  BarChart,
-  CartesianGrid,
-  Cell,
-  ReferenceLine,
-  ResponsiveContainer,
-  Tooltip,
-  XAxis,
-  YAxis,
-} from 'recharts';
+import React, { useState } from 'react';
 import type { DailyRebalancePoint, TerminalAnalyticsPayload } from '../types/terminal';
 
 interface RebalanceFrequencyChartProps {
@@ -29,53 +18,45 @@ function getZoneLabel(zone: DailyRebalancePoint['zone']): string {
   return '正常调仓区间';
 }
 
-interface CustomTooltipProps {
-  active?: boolean;
-  payload?: Array<{ payload: DailyRebalancePoint }>;
-}
-
-function RebalanceTooltip({ active, payload }: CustomTooltipProps) {
-  if (!active || !payload || payload.length === 0) return null;
-  const item = payload[0].payload;
-  const color = getZoneColor(item.zone);
-
-  return (
-    <div className="rounded-lg border border-slate-700 bg-slate-950/95 px-3 py-2.5 text-xs shadow-lg space-y-1 font-mono tabular-nums">
-      <div className="font-semibold text-slate-100">{item.date}</div>
-      <div className="flex items-center justify-between gap-4 text-slate-300">
-        <span>对冲调仓次数</span>
-        <span className="font-semibold" style={{ color }}>
-          {item.rebalanceCount} 次
-        </span>
-      </div>
-      <div className="flex items-center justify-between gap-4 text-slate-400">
-        <span>区间重开次数</span>
-        <span>{item.recenterCount} 次</span>
-      </div>
-      <div className="pt-1 border-t border-slate-800 text-[11px]" style={{ color }}>
-        {getZoneLabel(item.zone)}
-      </div>
-    </div>
-  );
-}
-
 export function RebalanceFrequencyChart({ analytics, onJumpToLogs }: RebalanceFrequencyChartProps) {
+  const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
+
   const dailyData = analytics?.dailyRebalances ?? [];
   const summary = analytics?.rebalanceSummary;
   const normalMax = summary?.normalMaxDaily ?? 6;
   const frequentMin = summary?.frequentMinDaily ?? 12;
 
   const hasAnyRebalance = dailyData.some((d) => d.rebalanceCount > 0 || d.recenterCount > 0);
-  const maxBarVal = Math.max(
-    frequentMin + 2,
-    ...dailyData.map((d) => d.rebalanceCount),
-  );
+  const maxVal = Math.max(frequentMin + 3, ...dailyData.map((d) => d.rebalanceCount));
 
   const todayCount = summary?.todayRebalances ?? 0;
   const total7d = summary?.totalRebalances7d ?? 0;
   const avg7d = summary?.avgDailyRebalances ?? 0;
   const todayZone =
     todayCount >= frequentMin ? 'frequent' : todayCount > normalMax ? 'elevated' : 'normal';
+
+  // SVG Chart Geometry
+  const width = 800;
+  const height = 230;
+  const padLeft = 32;
+  const padRight = 100;
+  const padTop = 24;
+  const padBottom = 30;
+  const plotW = width - padLeft - padRight;
+  const plotH = height - padTop - padBottom;
+
+  const toY = (val: number) => {
+    return padTop + ((maxVal - val) / Math.max(1, maxVal)) * plotH;
+  };
+
+  const yTicks = [0, normalMax, frequentMin, Math.round(maxVal)];
+  const distinctYTicks = Array.from(new Set(yTicks)).sort((a, b) => a - b);
+
+  const barCount = dailyData.length;
+  const slotWidth = barCount > 0 ? plotW / barCount : plotW;
+  const barWidth = Math.min(46, Math.max(24, slotWidth * 0.52));
+
+  const hoveredItem = hoveredIdx !== null && dailyData[hoveredIdx] ? dailyData[hoveredIdx] : null;
 
   return (
     <section
@@ -122,7 +103,7 @@ export function RebalanceFrequencyChart({ analytics, onJumpToLogs }: RebalanceFr
           </p>
         </div>
       ) : (
-        <div className="rounded-lg border border-slate-800 bg-slate-950 p-4 space-y-3">
+        <div className="rounded-lg border border-slate-800 bg-slate-950 p-4 space-y-3 relative">
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
             <span>
               {hasAnyRebalance
@@ -140,65 +121,183 @@ export function RebalanceFrequencyChart({ analytics, onJumpToLogs }: RebalanceFr
             )}
           </div>
 
-          <div className="h-56 w-full min-w-0" data-testid="rebalance-frequency-chart">
-            <ResponsiveContainer width="100%" height="100%">
-              <BarChart
-                data={dailyData}
-                margin={{ top: 20, right: 20, left: -8, bottom: 4 }}
-                barCategoryGap="26%"
+          <div
+            className="w-full relative"
+            data-testid="rebalance-frequency-chart"
+            onMouseLeave={() => setHoveredIdx(null)}
+          >
+            <svg
+              viewBox={`0 0 ${width} ${height}`}
+              className="w-full h-auto aspect-[800/230] select-none"
+              role="img"
+              aria-label="过去 7 天每日调仓次数柱状图"
+            >
+              {/* Y轴刻度线与网格 */}
+              {distinctYTicks.map((tick) => {
+                const y = toY(tick);
+                return (
+                  <g key={tick}>
+                    <line
+                      x1={padLeft}
+                      x2={padLeft + plotW}
+                      y1={y}
+                      y2={y}
+                      stroke="#1e293b"
+                      strokeWidth="1"
+                    />
+                    <text
+                      x={padLeft - 8}
+                      y={y + 4}
+                      textAnchor="end"
+                      fill="#64748b"
+                      fontSize="11"
+                      fontFamily="JetBrains Mono, monospace"
+                    >
+                      {tick}
+                    </text>
+                  </g>
+                );
+              })}
+
+              {/* 正常上限参考虚线 (绿色) */}
+              <line
+                x1={padLeft}
+                x2={padLeft + plotW}
+                y1={toY(normalMax)}
+                y2={toY(normalMax)}
+                stroke="#10b981"
+                strokeWidth="1.2"
+                strokeDasharray="4 4"
+                strokeOpacity="0.75"
+              />
+              <text
+                x={padLeft + plotW + 8}
+                y={toY(normalMax) + 4}
+                fill="#34d399"
+                fontSize="11"
+                fontFamily="JetBrains Mono, monospace"
               >
-                <CartesianGrid stroke="#1e293b" strokeDasharray="3 3" vertical={false} />
-                <XAxis
-                  dataKey="label"
-                  stroke="#64748b"
-                  tick={{ fill: '#94a3b8', fontSize: 11, fontFamily: 'JetBrains Mono, monospace' }}
-                  axisLine={{ stroke: '#1e293b' }}
-                  tickLine={false}
-                />
-                <YAxis
-                  allowDecimals={false}
-                  domain={[0, maxBarVal]}
-                  tickCount={5}
-                  stroke="#64748b"
-                  tick={{ fill: '#94a3b8', fontSize: 11, fontFamily: 'JetBrains Mono, monospace' }}
-                  axisLine={false}
-                  tickLine={false}
-                />
-                <Tooltip
-                  cursor={{ fill: 'rgba(148, 163, 184, 0.08)' }}
-                  content={<RebalanceTooltip />}
-                />
-                <ReferenceLine
-                  y={normalMax}
-                  stroke="#10b981"
-                  strokeDasharray="4 4"
-                  strokeOpacity={0.65}
-                  label={{
-                    value: `正常上限 ${normalMax}次`,
-                    position: 'insideTopRight',
-                    fill: '#34d399',
-                    fontSize: 10,
-                  }}
-                />
-                <ReferenceLine
-                  y={frequentMin}
-                  stroke="#f43f5e"
-                  strokeDasharray="4 4"
-                  strokeOpacity={0.7}
-                  label={{
-                    value: `频繁警戒 ${frequentMin}次`,
-                    position: 'insideTopRight',
-                    fill: '#fb7185',
-                    fontSize: 10,
-                  }}
-                />
-                <Bar dataKey="rebalanceCount" name="日调仓次数" radius={[4, 4, 0, 0]} maxBarSize={44}>
-                  {dailyData.map((entry) => (
-                    <Cell key={entry.date} fill={getZoneColor(entry.zone)} fillOpacity={0.9} />
-                  ))}
-                </Bar>
-              </BarChart>
-            </ResponsiveContainer>
+                正常上限 {normalMax}次
+              </text>
+
+              {/* 频繁警戒参考虚线 (红色) */}
+              <line
+                x1={padLeft}
+                x2={padLeft + plotW}
+                y1={toY(frequentMin)}
+                y2={toY(frequentMin)}
+                stroke="#f43f5e"
+                strokeWidth="1.2"
+                strokeDasharray="4 4"
+                strokeOpacity="0.8"
+              />
+              <text
+                x={padLeft + plotW + 8}
+                y={toY(frequentMin) + 4}
+                fill="#fb7185"
+                fontSize="11"
+                fontFamily="JetBrains Mono, monospace"
+              >
+                频繁警戒 {frequentMin}次
+              </text>
+
+              {/* 柱子与柱顶数字 */}
+              {dailyData.map((d, idx) => {
+                const cx = padLeft + idx * slotWidth + slotWidth / 2;
+                const barX = cx - barWidth / 2;
+                const barH = d.rebalanceCount > 0 ? (d.rebalanceCount / maxVal) * plotH : 2;
+                const barY = toY(d.rebalanceCount);
+                const color = getZoneColor(d.zone);
+                const isHovered = hoveredIdx === idx;
+
+                return (
+                  <g key={d.date}>
+                    {/* 背景透明热区 */}
+                    <rect
+                      x={padLeft + idx * slotWidth}
+                      y={padTop}
+                      width={slotWidth}
+                      height={plotH}
+                      fill={isHovered ? 'rgba(255,255,255,0.04)' : 'transparent'}
+                      onMouseEnter={() => setHoveredIdx(idx)}
+                      onClick={() => setHoveredIdx(idx)}
+                    />
+
+                    {/* 柱状主体 */}
+                    <rect
+                      className="recharts-bar-rectangle"
+                      x={barX}
+                      y={d.rebalanceCount > 0 ? barY : padTop + plotH - 2}
+                      width={barWidth}
+                      height={Math.max(2, barH)}
+                      rx={d.rebalanceCount > 0 ? 4 : 1}
+                      ry={d.rebalanceCount > 0 ? 4 : 1}
+                      fill={color}
+                      fillOpacity={isHovered ? 1 : 0.88}
+                      stroke={isHovered ? '#ffffff' : 'none'}
+                      strokeWidth={isHovered ? 1.5 : 0}
+                    />
+
+                    {/* 柱顶数字 */}
+                    {d.rebalanceCount > 0 && (
+                      <text
+                        x={cx}
+                        y={barY - 6}
+                        textAnchor="middle"
+                        fill={color}
+                        fontSize="11"
+                        fontWeight="600"
+                        fontFamily="JetBrains Mono, monospace"
+                      >
+                        {d.rebalanceCount}
+                      </text>
+                    )}
+
+                    {/* X 轴日期 */}
+                    <text
+                      x={cx}
+                      y={padTop + plotH + 20}
+                      textAnchor="middle"
+                      fill={isHovered ? '#f1f5f9' : '#94a3b8'}
+                      fontSize="11"
+                      fontFamily="JetBrains Mono, monospace"
+                    >
+                      {d.label}
+                    </text>
+                  </g>
+                );
+              })}
+            </svg>
+
+            {/* 悬停浮层 Tooltip */}
+            {hoveredItem && (
+              <div
+                className="absolute z-20 pointer-events-none rounded-lg border border-slate-700 bg-slate-950/95 px-3 py-2.5 text-xs shadow-xl space-y-1 font-mono tabular-nums"
+                style={{
+                  left: `${Math.min(78, Math.max(12, ((padLeft + (hoveredIdx ?? 0) * slotWidth + slotWidth / 2) / width) * 100))}%`,
+                  top: '12px',
+                  transform: 'translateX(-50%)',
+                }}
+              >
+                <div className="font-semibold text-slate-100">{hoveredItem.date}</div>
+                <div className="flex items-center justify-between gap-4 text-slate-300">
+                  <span>对冲调仓次数</span>
+                  <span className="font-semibold" style={{ color: getZoneColor(hoveredItem.zone) }}>
+                    {hoveredItem.rebalanceCount} 次
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-4 text-slate-400">
+                  <span>区间重开次数</span>
+                  <span>{hoveredItem.recenterCount} 次</span>
+                </div>
+                <div
+                  className="pt-1 border-t border-slate-800 text-[11px]"
+                  style={{ color: getZoneColor(hoveredItem.zone) }}
+                >
+                  {getZoneLabel(hoveredItem.zone)}
+                </div>
+              </div>
+            )}
           </div>
         </div>
       )}

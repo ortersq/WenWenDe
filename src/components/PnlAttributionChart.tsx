@@ -1,14 +1,4 @@
-import React, { useState } from 'react';
-import {
-  CartesianGrid,
-  Line,
-  LineChart,
-  ReferenceLine,
-  ResponsiveContainer,
-  Tooltip,
-  XAxis,
-  YAxis,
-} from 'recharts';
+import React, { useState, useMemo } from 'react';
 import type { PnlAttributionPoint } from '../types/terminal';
 
 interface PnlAttributionChartProps {
@@ -30,47 +20,13 @@ function formatSignedUsd(val: number): string {
   return `${val >= 0 ? '+' : '-'}$${Math.abs(val).toFixed(2)}`;
 }
 
-interface PnlTooltipProps {
-  active?: boolean;
-  payload?: Array<{ payload: PnlAttributionPoint }>;
-}
-
-function PnlAttributionTooltip({ active, payload }: PnlTooltipProps) {
-  if (!active || !payload || payload.length === 0) return null;
-  const pt = payload[0].payload;
-
-  return (
-    <div className="rounded-lg border border-slate-700 bg-slate-950/95 px-3 py-2.5 text-xs shadow-lg space-y-1.5 font-mono tabular-nums">
-      <div className="font-semibold text-slate-200">{pt.timeLabel}</div>
-      <div className="flex items-center justify-between gap-4">
-        <span className="text-sky-300">LP 实现盈亏</span>
-        <span className="text-slate-100">{formatSignedUsd(pt.lpRealizedPnl)}</span>
-      </div>
-      <div className="flex items-center justify-between gap-4">
-        <span className="text-amber-300">Hyperliquid 空单浮盈</span>
-        <span className="text-slate-100">{formatSignedUsd(pt.hlUnrealizedPnl)}</span>
-      </div>
-      <div className="flex items-center justify-between gap-4 pt-1 border-t border-slate-800">
-        <span className="text-emerald-400 font-semibold">总组合净盈亏</span>
-        <span className={`font-semibold ${pt.netPnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-          {formatSignedUsd(pt.netPnl)}
-        </span>
-      </div>
-      {pt.unclaimedFees !== null && (
-        <div className="text-[11px] text-slate-400">
-          其中待领手续费 {formatSignedUsd(pt.unclaimedFees)} · 总净值 ${pt.totalPortfolio.toFixed(2)}
-        </div>
-      )}
-    </div>
-  );
-}
-
 export function PnlAttributionChart({
   data,
   liveLpPnl,
   liveHlPnl,
   liveNetPnl,
 }: PnlAttributionChartProps) {
+  const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
   const [visibleSeries, setVisibleSeries] = useState<Record<SeriesKey, boolean>>({
     lpRealizedPnl: true,
     hlUnrealizedPnl: true,
@@ -90,6 +46,79 @@ export function PnlAttributionChart({
       }
       return next;
     });
+  };
+
+  // SVG Geometry Calculation
+  const width = 800;
+  const height = 240;
+  const padLeft = 44;
+  const padRight = 36;
+  const padTop = 18;
+  const padBottom = 26;
+  const plotW = width - padLeft - padRight;
+  const plotH = height - padTop - padBottom;
+
+  const chartState = useMemo(() => {
+    if (data.length === 0) {
+      return {
+        minY: -10,
+        maxY: 10,
+        yTicks: [-10, -5, 0, 5, 10],
+        points: [],
+        toX: () => padLeft,
+        toY: () => padTop + plotH / 2,
+      };
+    }
+
+    const allValues: number[] = [0];
+    for (const pt of data) {
+      if (visibleSeries.lpRealizedPnl) allValues.push(pt.lpRealizedPnl);
+      if (visibleSeries.hlUnrealizedPnl) allValues.push(pt.hlUnrealizedPnl);
+      if (visibleSeries.netPnl) allValues.push(pt.netPnl);
+    }
+
+    let min = Math.min(...allValues);
+    let max = Math.max(...allValues);
+    const span = max - min;
+    const margin = span > 0 ? span * 0.12 : 2;
+    min -= margin;
+    max += margin;
+
+    const toX = (i: number) => {
+      return data.length <= 1 ? padLeft + plotW / 2 : padLeft + (i / (data.length - 1)) * plotW;
+    };
+
+    const toY = (val: number) => {
+      return max === min ? padTop + plotH / 2 : padTop + ((max - val) / (max - min)) * plotH;
+    };
+
+    const midPositive = (max + 0) / 2;
+    const midNegative = (min + 0) / 2;
+    const yTicks = [max, midPositive, 0, midNegative, min];
+
+    const points = data.map((d, i) => ({
+      x: toX(i),
+      lpY: toY(d.lpRealizedPnl),
+      hlY: toY(d.hlUnrealizedPnl),
+      netY: toY(d.netPnl),
+      item: d,
+    }));
+
+    return { minY: min, maxY: max, yTicks, points, toX, toY };
+  }, [data, visibleSeries, plotW, plotH, padLeft, padTop]);
+
+  const activeIdx =
+    hoveredIdx !== null && hoveredIdx >= 0 && hoveredIdx < data.length
+      ? hoveredIdx
+      : data.length > 0
+        ? data.length - 1
+        : null;
+  const activePt = activeIdx !== null && chartState.points[activeIdx] ? chartState.points[activeIdx] : null;
+
+  const buildPath = (key: 'lpY' | 'hlY' | 'netY') => {
+    return chartState.points
+      .map((p, idx) => `${idx === 0 ? 'M' : 'L'} ${p.x.toFixed(1)} ${p[key].toFixed(1)}`)
+      .join(' ');
   };
 
   return (
@@ -173,70 +202,189 @@ export function PnlAttributionChart({
           </p>
         </div>
       ) : (
-        <div className="rounded-lg border border-slate-800 bg-slate-950 p-4">
-          <div className="h-64 w-full min-w-0" data-testid="pnl-attribution-chart">
-            <ResponsiveContainer width="100%" height="100%">
-              <LineChart data={data} margin={{ top: 14, right: 28, left: 2, bottom: 6 }}>
-                <CartesianGrid stroke="#1e293b" strokeDasharray="3 3" vertical={false} />
-                <XAxis
-                  dataKey="timeLabel"
-                  stroke="#64748b"
-                  padding={{ left: 12, right: 16 }}
-                  minTickGap={42}
-                  tick={{ fill: '#94a3b8', fontSize: 11, fontFamily: 'JetBrains Mono, monospace' }}
-                  axisLine={{ stroke: '#1e293b' }}
-                  tickLine={false}
+        <div className="rounded-lg border border-slate-800 bg-slate-950 p-4 relative">
+          <div
+            className="w-full relative"
+            data-testid="pnl-attribution-chart"
+            onMouseLeave={() => setHoveredIdx(null)}
+          >
+            <svg
+              viewBox={`0 0 ${width} ${height}`}
+              className="w-full h-auto aspect-[800/240] select-none"
+              role="img"
+              aria-label="盈亏归因三曲线折线图"
+            >
+              {/* Y 轴网格线与刻度 */}
+              {chartState.yTicks.map((tick, i) => {
+                const y = chartState.toY(tick);
+                const isZero = Math.abs(tick) < 0.05;
+                return (
+                  <g key={i}>
+                    <line
+                      x1={padLeft}
+                      x2={padLeft + plotW}
+                      y1={y}
+                      y2={y}
+                      stroke={isZero ? '#475569' : '#1e293b'}
+                      strokeWidth={isZero ? '1.2' : '1'}
+                      strokeDasharray={isZero ? '4 4' : 'none'}
+                    />
+                    <text
+                      x={padLeft - 8}
+                      y={y + 4}
+                      textAnchor="end"
+                      fill={isZero ? '#cbd5e1' : '#64748b'}
+                      fontSize="10"
+                      fontFamily="JetBrains Mono, monospace"
+                    >
+                      {Math.abs(tick) < 0.05 ? '$0' : `${tick > 0 ? '+' : '-'}$${Math.abs(tick).toFixed(0)}`}
+                    </text>
+                  </g>
+                );
+              })}
+
+              {/* 三条平滑折线 */}
+              {visibleSeries.lpRealizedPnl && chartState.points.length > 0 && (
+                <path
+                  className="recharts-line-curve"
+                  d={buildPath('lpY')}
+                  fill="none"
+                  stroke="#38bdf8"
+                  strokeWidth="1.8"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
                 />
-                <YAxis
-                  stroke="#64748b"
-                  width={52}
-                  tickFormatter={(v: number) =>
-                    Math.abs(v) < 0.005 ? '$0' : `${v > 0 ? '+' : '-'}$${Math.abs(v).toFixed(0)}`
-                  }
-                  tick={{ fill: '#94a3b8', fontSize: 11, fontFamily: 'JetBrains Mono, monospace' }}
-                  axisLine={false}
-                  tickLine={false}
+              )}
+
+              {visibleSeries.hlUnrealizedPnl && chartState.points.length > 0 && (
+                <path
+                  className="recharts-line-curve"
+                  d={buildPath('hlY')}
+                  fill="none"
+                  stroke="#fbbf24"
+                  strokeWidth="1.8"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
                 />
-                <Tooltip content={<PnlAttributionTooltip />} />
-                <ReferenceLine y={0} stroke="#475569" strokeDasharray="4 4" />
-                {visibleSeries.lpRealizedPnl && (
-                  <Line
-                    type="monotone"
-                    dataKey="lpRealizedPnl"
-                    name="LP 实现盈亏"
-                    stroke="#38bdf8"
-                    strokeWidth={1.8}
-                    dot={data.length <= 2 ? { r: 3.5 } : false}
-                    activeDot={{ r: 4 }}
-                    isAnimationActive={false}
+              )}
+
+              {visibleSeries.netPnl && chartState.points.length > 0 && (
+                <path
+                  className="recharts-line-curve"
+                  d={buildPath('netY')}
+                  fill="none"
+                  stroke="#10b981"
+                  strokeWidth="2.4"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              )}
+
+              {/* 十字准星与锚点 */}
+              {activePt && (
+                <g>
+                  <line
+                    x1={activePt.x}
+                    x2={activePt.x}
+                    y1={padTop}
+                    y2={padTop + plotH}
+                    stroke="#64748b"
+                    strokeWidth="1"
+                    strokeDasharray="3 3"
                   />
+                  {visibleSeries.lpRealizedPnl && (
+                    <circle cx={activePt.x} cy={activePt.lpY} r="3.5" fill="#38bdf8" stroke="#020617" strokeWidth="1.5" />
+                  )}
+                  {visibleSeries.hlUnrealizedPnl && (
+                    <circle cx={activePt.x} cy={activePt.hlY} r="3.5" fill="#fbbf24" stroke="#020617" strokeWidth="1.5" />
+                  )}
+                  {visibleSeries.netPnl && (
+                    <circle cx={activePt.x} cy={activePt.netY} r="4.5" fill="#10b981" stroke="#020617" strokeWidth="1.5" />
+                  )}
+                </g>
+              )}
+
+              {/* X 轴时间刻度标签（首/中/尾） */}
+              {[0, Math.floor((data.length - 1) / 2), data.length - 1]
+                .filter((idx, i, arr) => idx >= 0 && arr.indexOf(idx) === i)
+                .map((idx) => {
+                  const pt = chartState.points[idx];
+                  if (!pt) return null;
+                  return (
+                    <text
+                      key={idx}
+                      x={pt.x}
+                      y={padTop + plotH + 18}
+                      textAnchor={idx === 0 ? 'start' : idx === data.length - 1 ? 'end' : 'middle'}
+                      fill="#64748b"
+                      fontSize="11"
+                      fontFamily="JetBrains Mono, monospace"
+                    >
+                      {pt.item.timeLabel}
+                    </text>
+                  );
+                })}
+
+              {/* 鼠标悬停切片热区 */}
+              {chartState.points.map((pt, idx) => {
+                const sliceW = data.length > 1 ? plotW / (data.length - 1) : plotW;
+                return (
+                  <rect
+                    key={idx}
+                    x={Math.max(padLeft, pt.x - sliceW / 2)}
+                    y={padTop}
+                    width={sliceW}
+                    height={plotH}
+                    fill="transparent"
+                    onMouseEnter={() => setHoveredIdx(idx)}
+                    onClick={() => setHoveredIdx(idx)}
+                  />
+                );
+              })}
+            </svg>
+
+            {/* 悬停 Tooltip 浮层 */}
+            {activePt && (
+              <div
+                className="absolute z-20 pointer-events-none rounded-lg border border-slate-700 bg-slate-950/95 px-3 py-2.5 text-xs shadow-xl space-y-1.5 font-mono tabular-nums"
+                style={{
+                  left: `${Math.min(78, Math.max(16, (activePt.x / width) * 100))}%`,
+                  top: '12px',
+                  transform: 'translateX(-50%)',
+                }}
+              >
+                <div className="font-semibold text-slate-200">{activePt.item.timeLabel}</div>
+                {visibleSeries.lpRealizedPnl && (
+                  <div className="flex items-center justify-between gap-4">
+                    <span className="text-sky-300">LP 实现盈亏</span>
+                    <span className="text-slate-100">{formatSignedUsd(activePt.item.lpRealizedPnl)}</span>
+                  </div>
                 )}
                 {visibleSeries.hlUnrealizedPnl && (
-                  <Line
-                    type="monotone"
-                    dataKey="hlUnrealizedPnl"
-                    name="Hyperliquid 空单浮盈"
-                    stroke="#fbbf24"
-                    strokeWidth={1.8}
-                    dot={data.length <= 2 ? { r: 3.5 } : false}
-                    activeDot={{ r: 4 }}
-                    isAnimationActive={false}
-                  />
+                  <div className="flex items-center justify-between gap-4">
+                    <span className="text-amber-300">Hyperliquid 空单浮盈</span>
+                    <span className="text-slate-100">{formatSignedUsd(activePt.item.hlUnrealizedPnl)}</span>
+                  </div>
                 )}
                 {visibleSeries.netPnl && (
-                  <Line
-                    type="monotone"
-                    dataKey="netPnl"
-                    name="总组合净盈亏"
-                    stroke="#10b981"
-                    strokeWidth={2.5}
-                    dot={data.length <= 2 ? { r: 4 } : false}
-                    activeDot={{ r: 5 }}
-                    isAnimationActive={false}
-                  />
+                  <div className="flex items-center justify-between gap-4 pt-1 border-t border-slate-800">
+                    <span className="text-emerald-400 font-semibold">总组合净盈亏</span>
+                    <span
+                      className={`font-semibold ${
+                        activePt.item.netPnl >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                      }`}
+                    >
+                      {formatSignedUsd(activePt.item.netPnl)}
+                    </span>
+                  </div>
                 )}
-              </LineChart>
-            </ResponsiveContainer>
+                {activePt.item.unclaimedFees !== null && (
+                  <div className="text-[11px] text-slate-400">
+                    待领手续费 {formatSignedUsd(activePt.item.unclaimedFees)} · 总净值 ${activePt.item.totalPortfolio.toFixed(2)}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         </div>
       )}
