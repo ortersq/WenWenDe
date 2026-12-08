@@ -207,8 +207,10 @@ def compute_adaptive_rebalance_threshold(
     total_portfolio_usd: float,
     lp_val_usd: float,
     config_value: Optional[str] = "auto",
+    lp_range_width_pct: Optional[float] = None,
+    trades_24h: int = 0,
 ) -> Tuple[float, str]:
-    """根据当前总资产与 ETH LP 规模自动计算最合理的对冲触发阈值（满足 HL $10.5 最小下单门槛）"""
+    """根据当前总资产、ETH LP 规模、区间宽窄 (Gamma 灵敏度) 与近 24h 调仓频率自适应计算防磨损对冲阈值"""
     safe_total = max(0.0, float(total_portfolio_usd or 0.0))
     safe_lp = max(0.0, float(lp_val_usd or 0.0))
     raw = (config_value or "auto").strip().lower()
@@ -223,35 +225,70 @@ def compute_adaptive_rebalance_threshold(
         except ValueError:
             pass
 
-    # 自适应公式（防锯齿磨损校准）：
-    # - 100U (LP ~$40) -> $11.00 (HL 最小可下单门槛)
-    # - 282U (LP ~$115) -> $14.73 (~12.8% LP，紧跟小资金对冲)
-    # - 500U (LP ~$300) -> $19.50 (~6.5% LP)
-    # - 1500U (LP ~$945) -> $61.43 (~6.5% LP，约对应 ±1.4% 价格波动再纠偏，过滤高频低吸高抛磨损)
-    # - 2000U+ (LP ~$1270+) -> $82.55+ (~6.5% LP)
-    base_auto = max(10.5 + safe_total * 0.015, safe_lp * 0.065)
+    # 基础规模项 + LP 比例项：
+    # - 标准 ±11% 宽区间时：~6.5% LP（如 1500U/$945 LP -> ~$61.43；282U/$115 LP -> ~$14.73）
+    # - 若行情平稳自动缩窄到 ±4.5%~±7%：LP Gamma 变陡，按区间宽度反比平滑上调目标比例 (5%~11.5%)，防窄区间高频锯齿
+    # - 若近 24h 震荡调仓偏多 (>=8 次)：施加温和防磨损阻尼（封顶 14% LP）
+    lp_pct_ratio = 0.065
+    if lp_range_width_pct is not None and lp_range_width_pct > 0:
+        clamped_w = max(0.035, min(0.25, float(lp_range_width_pct)))
+        lp_pct_ratio = max(0.050, min(0.115, 0.065 * (0.11 / clamped_w)))
+
+    damping = 1.0
+    if trades_24h >= 8:
+        damping = 1.0 + min(0.35, (trades_24h - 6) * 0.04)
+
+    base_auto = max(10.5 + safe_total * 0.015, safe_lp * lp_pct_ratio * damping)
     if safe_lp > 0:
         lp_cap = max(11.0, safe_lp * 0.14)
         effective = round(max(11.0, min(base_auto, lp_cap)), 2)
     else:
         effective = round(max(11.0, base_auto), 2)
 
-    return effective, f"按总资金自适应 ${effective:.2f} (总资产=${safe_total:.0f}, ETH池=${safe_lp:.0f})"
+    width_tag = f", 区间±{lp_range_width_pct * 100:.1f}%" if lp_range_width_pct and lp_range_width_pct > 0 else ""
+    damp_tag = f", 震荡阻尼×{damping:.2f}" if damping > 1.0 else ""
+    return effective, f"按总资金/区间自适应 ${effective:.2f} (总资产=${safe_total:.0f}, ETH池=${safe_lp:.0f}{width_tag}{damp_tag})"
 
 
 DEFAULT_ALLOC_PCTS = (10.0, 60.0, 30.0)
 
 
 def resolve_hl_cross_leverage(raw_value: Optional[str]) -> int:
-    """解析 Hyperliquid 全仓杠杆倍数设置（默认 3x，范围 2~5；决定初始保证金占用分母，不改变全仓强平价）"""
-    raw = (raw_value or "").strip()
-    if not raw:
+    """解析 Hyperliquid 全仓杠杆倍数设置（默认/auto 起始 3x，固定模式范围 2~5）"""
+    raw = (raw_value or "").strip().lower()
+    if not raw or raw == "auto":
         return 3
     try:
         val = int(round(float(raw)))
         return max(2, min(5, val))
     except ValueError:
         return 3
+
+
+def compute_adaptive_hl_cross_leverage(
+    config_value: Optional[str] = "auto",
+    *,
+    hedged_pct: float = 60.0,
+    margin_pct: float = 30.0,
+    notional_leverage: float = 0.0,
+) -> Tuple[int, str]:
+    """根据当前分配比例（ETH LP/HL 保证金占比）与真实杠杆自适应选择 HL 全仓上限（不改变强平价，仅防占保率误报）"""
+    raw = (config_value or "auto").strip().lower()
+    if raw and raw != "auto":
+        try:
+            val = max(2, min(5, int(round(float(raw)))))
+            return val, f"固定 {val}x 全仓"
+        except ValueError:
+            pass
+
+    worst_case_lev = float(hedged_pct) / max(1.0, float(margin_pct))
+    peak_lev = max(float(notional_leverage or 0.0), worst_case_lev * 0.72)
+
+    if peak_lev >= 2.05 or float(notional_leverage or 0.0) >= 1.95:
+        return 5, f"比例/杠杆自适应 5x 全仓 (预期峰值杠杆 {peak_lev:.2f}x，释放占保避免误报警)"
+    if peak_lev >= 1.60 or float(notional_leverage or 0.0) >= 1.65:
+        return 4, f"比例/杠杆自适应 4x 全仓 (预期峰值杠杆 {peak_lev:.2f}x)"
+    return 3, f"标准稳健 3x 全仓 (预期峰值杠杆 {peak_lev:.2f}x)"
 
 
 def resolve_alloc_pcts_config(
@@ -277,6 +314,125 @@ def resolve_alloc_pcts_config(
         return DEFAULT_ALLOC_PCTS[0], DEFAULT_ALLOC_PCTS[1], DEFAULT_ALLOC_PCTS[2], True
 
     return st, lp, hl, False
+
+
+def validate_and_balance_alloc_pcts(
+    stable_pct: float,
+    hedged_pct: float,
+    margin_pct: float,
+) -> Tuple[float, float, float, Optional[str]]:
+    """校验用户修改后的三策略比例：归一化到 100%，并确保 HL 保证金足以承受极端单边下行而不触发爆仓保护"""
+    st = max(0.0, float(stable_pct or 0.0))
+    lp = max(0.0, float(hedged_pct or 0.0))
+    hl = max(0.0, float(margin_pct or 0.0))
+    total = st + lp + hl
+    if total <= 0:
+        return 10.0, 60.0, 30.0, "分配比例无效（总和为 0），已自动恢复安全默认 10/60/30"
+
+    notes: List[str] = []
+    if abs(total - 100.0) > 0.1:
+        st = round(st / total * 100.0, 1)
+        lp = round(lp / total * 100.0, 1)
+        hl = round(100.0 - st - lp, 1)
+        notes.append(f"原比例总和≠100%，已等比归一化为 {st:g}/{lp:g}/{hl:g}")
+
+    if lp > 0:
+        # 防止最坏情况下 LP 100% 转成 ETH 时 HL 真实杠杆突破 2.3x 接近黑天鹅强平保护线 (2.6x)
+        min_safe_hl = round(max(18.0, min(45.0, lp * 0.44)), 1)
+        if hl < min_safe_hl:
+            need_extra = min_safe_hl - hl
+            take_lp = min(max(0.0, lp - 20.0), need_extra)
+            lp = round(lp - take_lp, 1)
+            rem = need_extra - take_lp
+            if rem > 0 and st > 0:
+                take_st = min(st, rem)
+                st = round(st - take_st, 1)
+                rem -= take_st
+            hl = round(100.0 - st - lp, 1)
+            notes.append(
+                f"检测到 HL 保证金占比过低（易在急跌时触发高杠杆撤离），已自动校准安全配比为 {st:g}/{lp:g}/{hl:g}"
+            )
+
+    return st, lp, hl, ("；".join(notes) if notes else None)
+
+
+def resolve_idle_reserve_config(raw_value: Optional[str]) -> Tuple[str, bool]:
+    """标准化 IDLE_USDC_RESERVE_USD：空值或历史固定值 40/40.0 自动升级为 auto（按本金缩放 $25~$250）"""
+    raw = (raw_value or "").strip()
+    if not raw or raw.lower() == "auto":
+        return "auto", False
+    try:
+        val = float(raw)
+        if val <= 0:
+            return "auto", False
+        if abs(val - 40.0) < 1e-6:
+            return "auto", True
+        return raw, False
+    except ValueError:
+        return "auto", False
+
+
+def compute_adaptive_idle_reserve_usd(
+    total_portfolio_usd: float,
+    config_value: Optional[str] = "auto",
+) -> Tuple[float, str]:
+    """根据当前总资产自适应计算追保备用金：$180 以下 $0，280U ~$25，1575U ~$39.4，5000U $125，封顶 $250"""
+    safe_total = max(0.0, float(total_portfolio_usd or 0.0))
+    raw = (config_value or "auto").strip().lower()
+    if raw and raw != "auto":
+        try:
+            manual_val = max(0.0, float(raw))
+            return round(manual_val, 2), f"固定备用金 ${manual_val:.2f}"
+        except ValueError:
+            pass
+
+    if safe_total >= 400.0:
+        res_usd = round(max(25.0, min(250.0, safe_total * 0.025)), 2)
+    elif safe_total >= 180.0:
+        res_usd = round(min(25.0, (safe_total - 140.0) * 0.25), 2)
+    else:
+        res_usd = 0.0
+    return res_usd, f"按总资金自适应 ${res_usd:.2f} (总资产=${safe_total:.0f})"
+
+
+def compute_waterfill_topup_allocation(
+    *,
+    cur_stable_usd: float,
+    cur_eth_lp_usd: float,
+    cur_hl_usd: float,
+    deployable_usd: float,
+    stable_pct: float,
+    hedged_pct: float,
+    margin_pct: float,
+) -> Dict[str, float]:
+    """缺口优先（Waterfill）追加分配：优先把新投入资金补给占比落后的策略腿，无需拆旧 LP 即可自动拉齐比例"""
+    safe_deploy = max(0.0, float(deployable_usd or 0.0))
+    if safe_deploy <= 0:
+        return {"add_stable_usd": 0.0, "add_eth_usd": 0.0, "add_hl_usd": 0.0}
+
+    cur_st = max(0.0, float(cur_stable_usd or 0.0))
+    cur_lp = max(0.0, float(cur_eth_lp_usd or 0.0))
+    cur_hl = max(0.0, float(cur_hl_usd or 0.0))
+    target_total = cur_st + cur_lp + cur_hl + safe_deploy
+
+    def_st = max(0.0, target_total * (stable_pct / 100.0) - cur_st)
+    def_lp = max(0.0, target_total * (hedged_pct / 100.0) - cur_lp)
+    def_hl = max(0.0, target_total * (margin_pct / 100.0) - cur_hl)
+    def_sum = def_st + def_lp + def_hl
+
+    if def_sum <= 1e-6:
+        w_st, w_lp, w_hl = stable_pct / 100.0, hedged_pct / 100.0, margin_pct / 100.0
+    else:
+        w_st, w_lp, w_hl = def_st / def_sum, def_lp / def_sum, def_hl / def_sum
+
+    add_hl = round(safe_deploy * w_hl, 2)
+    add_st = round(safe_deploy * w_st, 2)
+    add_lp = round(max(0.0, safe_deploy - add_hl - add_st), 2)
+    return {
+        "add_stable_usd": add_st,
+        "add_eth_usd": add_lp,
+        "add_hl_usd": add_hl,
+    }
 
 
 def compute_capital_reserves(

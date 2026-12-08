@@ -63,8 +63,8 @@ const ACTION_META: Record<
 > = {
   deploy: {
     title: '一键执行 · 建仓 / 追加投入',
-    subtitle: '只需转入 USDC 即可全自动完成：自动换入并维持 $5~$10 Arbitrum ETH Gas、锁定预留 ~$40 闲置 USDC 备急涨追保，其余资金按比例自动建仓/追投双池、开空并启动 24h 守护。',
-    confirmText: '确认执行一键建仓 / 追加资金（自动维护 $5~$10 ETH Gas + 预留 ~$40 追保 USDC）并启动 24 小时守护机器人？',
+    subtitle: '只需转入 USDC 即可全自动完成：自动维护 $5~$10 ETH Gas、按总资金自适应预留追保 USDC（$25~$250），其余资金按目标比例缺口优先建仓/补投、自适应对冲并启动 24h 守护。',
+    confirmText: '确认执行一键建仓 / 追加资金（自动维护 ETH Gas + 自适应追保 USDC）并启动 24 小时守护机器人？',
     buttonLabel: '一键执行',
   },
   emergency: {
@@ -267,9 +267,10 @@ export function MonitorView({
             const oorSec = botState?.automation?.out_of_range_seconds ?? 0;
             const oorInfo = oorSec > 0 ? ` · 已出圈 ${oorSec}s/${confirmMins * 60}s` : '';
             const compInfo = (cfg.autoCompound ?? true) ? ` · 满$${cfg.autoCompoundMinUsd ?? 3}复投` : '';
-            const sweepInfo = (cfg.autoSweepIdle ?? true) ? ' · 溢出自动归集' : '';
+            const sweepInfo = (cfg.autoSweepIdle ?? true) ? ' · 零钱归集' : '';
+            const adaptInfo = (cfg.autoCapitalAdapt ?? true) ? ' · 本金/比例热适应' : '';
             const shockInfo = botState?.automation?.shock_hold ? ' · 剧烈冲击已冻结重开(保本模式)' : '';
-            return `${rangeMode}${compInfo}${sweepInfo} · 出圈${confirmMins}分重开 · 追保${rescuePct}%/撤离${exitPct}%${oorInfo}${shockInfo}`;
+            return `${rangeMode}${compInfo}${sweepInfo}${adaptInfo} · 出圈${confirmMins}分重开 · 追保${rescuePct}%/撤离${exitPct}%${oorInfo}${shockInfo}`;
           })(),
         },
       ]
@@ -702,12 +703,27 @@ export function MonitorView({
 
           <div className="pt-4 mt-4 border-t border-slate-800 text-xs text-slate-400 font-mono tabular-nums space-y-1">
             <div>
-              分配比例：{cfg?.allocPcts.stable ?? 10}% 稳健池(±{((cfg?.stableRangePct ?? 0.0004) * 100).toFixed(2)}%) / {cfg?.allocPcts.hedgedLp ?? 60}% ETH LP / {cfg?.allocPcts.hlMargin ?? 30}% HL 保证金 · 自动预留 ${cfg?.idleUsdcReserveUsd ?? 40} 追保金 & ${cfg?.gasMinUsd ?? 5}~${(cfg?.gasTargetUsd ?? 8) + 2} Gas
+              分配比例：{cfg?.allocPcts.stable ?? 10}% 稳健池(±{((cfg?.stableRangePct ?? 0.0004) * 100).toFixed(2)}%) / {cfg?.allocPcts.hedgedLp ?? 60}% ETH LP / {cfg?.allocPcts.hlMargin ?? 30}% HL 保证金 ·{' '}
+              {(cfg?.idleUsdcReserveCfg || 'auto').toLowerCase() === 'auto'
+                ? `追保金自适应 (${
+                    typeof botState?.automation?.adaptive_reserve_usd === 'number'
+                      ? `$${botState.automation.adaptive_reserve_usd.toFixed(0)}`
+                      : '$25~$250'
+                  })`
+                : `固定追保金 $${cfg?.idleUsdcReserveUsd ?? 40}`}
+              {' '}· HL 全仓{' '}
+              {(cfg?.hlCrossLeverageCfg || 'auto').toLowerCase() === 'auto'
+                ? `自适应 (${
+                    botState?.hyperliquid?.cross_leverage_cap !== undefined
+                      ? `${botState.hyperliquid.cross_leverage_cap}x`
+                      : '3x~5x'
+                  })`
+                : `${cfg?.hlCrossLeverageCfg}x`}
             </div>
             <div>
               自动风控：调仓阈值{' '}
               {(botState?.automation?.rebalance_threshold_cfg || cfg?.rebalanceThresholdCfg || 'auto').toLowerCase() === 'auto'
-                ? `按总资金自适应${botState?.effective_threshold_usd !== undefined ? ` (当前 $${botState.effective_threshold_usd.toFixed(2)})` : ''}`
+                ? `按资金/区间自适应${botState?.effective_threshold_usd !== undefined ? ` (当前 $${botState.effective_threshold_usd.toFixed(2)})` : ''}`
                 : `固定 $${cfg?.rebalanceThresholdUsd ?? botState?.effective_threshold_usd ?? '--'}`}
               {' '}· 常规上限 {cfg?.maxDailyTrades ?? 36} 次(平空无上限) · 本日重开 {botState?.automation?.recenters_24h ?? 0} 次 · 黑天鹅自动避险 {(cfg?.autoBlackSwanExit ?? true) ? '已启用' : '已关闭'}
             </div>

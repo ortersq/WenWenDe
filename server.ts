@@ -395,6 +395,17 @@ async function createServer() {
         usdcUsdtNftId: (env.USDC_USDT_NFT_ID || '').trim(),
         initialCapitalUsd: Number(env.INITIAL_CAPITAL_USD) || 0,
         allocPcts: (() => {
+          const autoObj = (botState?.automation as Record<string, unknown> | undefined)?.alloc_pcts as
+            | Record<string, unknown>
+            | undefined;
+          if (
+            autoObj &&
+            typeof autoObj.stable === 'number' &&
+            typeof autoObj.hedged_lp === 'number' &&
+            typeof autoObj.hl_margin === 'number'
+          ) {
+            return { stable: autoObj.stable, hedgedLp: autoObj.hedged_lp, hlMargin: autoObj.hl_margin };
+          }
           const st = Number(env.ALLOC_STABLE_PCT) || 10;
           const lp = Number(env.ALLOC_HEDGED_LP_PCT) || 60;
           const hl = Number(env.ALLOC_HL_MARGIN_PCT) || 30;
@@ -423,6 +434,7 @@ async function createServer() {
         autoCompound: (env.AUTO_COMPOUND || 'true').toLowerCase() === 'true',
         autoCompoundMinUsd: Number(env.AUTO_COMPOUND_MIN_USD) || 3.0,
         autoSweepIdle: (env.AUTO_SWEEP_IDLE || 'true').toLowerCase() === 'true',
+        autoCapitalAdapt: (env.AUTO_CAPITAL_ADAPT || 'true').toLowerCase() === 'true',
         autoRecenter: (env.AUTO_RECENTER || 'true').toLowerCase() === 'true',
         outOfRangeConfirmSeconds: Number(env.OUT_OF_RANGE_CONFIRM_SECONDS) || 600,
         autoBlackSwanExit: (env.AUTO_BLACK_SWAN_EXIT || 'true').toLowerCase() === 'true',
@@ -432,7 +444,19 @@ async function createServer() {
         autoGasTopup: (env.AUTO_GAS_TOPUP || 'true').toLowerCase() === 'true',
         gasMinUsd: Number(env.GAS_MIN_USD) || 5.0,
         gasTargetUsd: Number(env.GAS_TARGET_USD) || 8.0,
-        idleUsdcReserveUsd: Number(env.IDLE_USDC_RESERVE_USD) || 40.0,
+        hlCrossLeverageCfg: (env.HL_CROSS_LEVERAGE || 'auto').trim() || 'auto',
+        idleUsdcReserveCfg: (() => {
+          const raw = (env.IDLE_USDC_RESERVE_USD || 'auto').trim();
+          if (!raw || raw.toLowerCase() === 'auto' || Number(raw) === 40) return 'auto';
+          return raw;
+        })(),
+        idleUsdcReserveUsd: (() => {
+          const botRes = (botState?.automation as Record<string, unknown> | undefined)?.adaptive_reserve_usd;
+          if (typeof botRes === 'number' && Number.isFinite(botRes)) return botRes;
+          const raw = (env.IDLE_USDC_RESERVE_USD || 'auto').trim();
+          const parsed = Number(raw);
+          return Number.isFinite(parsed) && parsed > 0 ? parsed : 40.0;
+        })(),
       },
       botState,
       botStateUpdatedAt,

@@ -451,6 +451,71 @@ class TestRiskEngine(unittest.TestCase):
         )
         self.assertIsNone(d_bottom_3x["emergency_reason"])
 
+    def test_full_capital_and_ratio_self_adaptation(self):
+        from risk_engine import (
+            compute_adaptive_rebalance_threshold,
+            compute_adaptive_hl_cross_leverage,
+            validate_and_balance_alloc_pcts,
+            resolve_idle_reserve_config,
+            compute_adaptive_idle_reserve_usd,
+            compute_waterfill_topup_allocation,
+        )
+
+        # 1. 区间越窄 (Gamma 越陡) 或震荡次数增多时，自动拉宽目标阈值防止高频锯齿磨损
+        th_wide, _ = compute_adaptive_rebalance_threshold(
+            total_portfolio_usd=1575.0, lp_val_usd=982.0, config_value="auto", lp_range_width_pct=0.11, trades_24h=2
+        )
+        th_narrow, _ = compute_adaptive_rebalance_threshold(
+            total_portfolio_usd=1575.0, lp_val_usd=982.0, config_value="auto", lp_range_width_pct=0.045, trades_24h=2
+        )
+        th_chop, _ = compute_adaptive_rebalance_threshold(
+            total_portfolio_usd=1575.0, lp_val_usd=982.0, config_value="auto", lp_range_width_pct=0.11, trades_24h=14
+        )
+        self.assertAlmostEqual(th_wide, 63.83, places=1)
+        self.assertGreater(th_narrow, 100.0)
+        self.assertGreater(th_chop, th_wide)
+
+        # 2. 比例变化或真实杠杆升高时，HL 全仓杠杆自动适配 3x/4x/5x，避免误触发保证金报警
+        lev_std, _ = compute_adaptive_hl_cross_leverage("auto", hedged_pct=60.0, margin_pct=30.0, notional_leverage=1.45)
+        lev_tight, _ = compute_adaptive_hl_cross_leverage("auto", hedged_pct=68.0, margin_pct=24.0, notional_leverage=1.80)
+        lev_heavy, _ = compute_adaptive_hl_cross_leverage("auto", hedged_pct=65.0, margin_pct=20.0, notional_leverage=2.10)
+        self.assertEqual(lev_std, 3)
+        self.assertEqual(lev_tight, 4)
+        self.assertEqual(lev_heavy, 5)
+
+        # 3. 比例自动安全校验与纠偏：安全比例原样保留；极端高危比例 (如 10/75/15) 自动拉回安全边际
+        ok_st, ok_lp, ok_hl, ok_note = validate_and_balance_alloc_pcts(20.0, 50.0, 30.0)
+        self.assertEqual((ok_st, ok_lp, ok_hl), (20.0, 50.0, 30.0))
+        self.assertIsNone(ok_note)
+
+        fix_st, fix_lp, fix_hl, fix_note = validate_and_balance_alloc_pcts(10.0, 75.0, 15.0)
+        self.assertAlmostEqual(fix_st + fix_lp + fix_hl, 100.0, places=1)
+        self.assertGreaterEqual(fix_hl, 26.0)
+        self.assertIsNotNone(fix_note)
+
+        # 4. 追保应急备用金随总本金自适应 ($40 旧固定值自动升级为 auto)
+        self.assertEqual(resolve_idle_reserve_config("40.0"), ("auto", True))
+        self.assertEqual(resolve_idle_reserve_config("120"), ("120", False))
+        self.assertAlmostEqual(compute_adaptive_idle_reserve_usd(150.0, "auto")[0], 0.0)
+        self.assertAlmostEqual(compute_adaptive_idle_reserve_usd(282.0, "auto")[0], 25.0)
+        self.assertAlmostEqual(compute_adaptive_idle_reserve_usd(1575.0, "auto")[0], 39.38)
+        self.assertAlmostEqual(compute_adaptive_idle_reserve_usd(5000.0, "auto")[0], 125.0)
+        self.assertAlmostEqual(compute_adaptive_idle_reserve_usd(15000.0, "auto")[0], 250.0)
+
+        # 5. 缺口优先 (Waterfill) 分配：用户将比例从 10/60/30 调成 20/50/30 后追加 $300，优先补足落后的稳健池与 HL
+        wf = compute_waterfill_topup_allocation(
+            cur_stable_usd=150.0,
+            cur_eth_lp_usd=900.0,
+            cur_hl_usd=450.0,
+            deployable_usd=300.0,
+            stable_pct=20.0,
+            hedged_pct=50.0,
+            margin_pct=30.0,
+        )
+        self.assertAlmostEqual(wf["add_stable_usd"] + wf["add_eth_usd"] + wf["add_hl_usd"], 300.0, places=2)
+        self.assertGreater(wf["add_stable_usd"], wf["add_eth_usd"])
+        self.assertGreater(wf["add_hl_usd"], wf["add_eth_usd"])
+
 
 if __name__ == "__main__":
     unittest.main()

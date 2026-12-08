@@ -36,7 +36,10 @@ export interface ServerConfigStatus {
   autoGasTopup?: boolean;
   gasMinUsd?: number;
   gasTargetUsd?: number;
+  idleUsdcReserveCfg?: string;
   idleUsdcReserveUsd?: number;
+  hlCrossLeverageCfg?: string;
+  autoCapitalAdapt?: boolean;
 }
 
 export interface BotStatePayload {
@@ -55,6 +58,17 @@ export interface BotStatePayload {
     eth_range_profile?: string;
     rebalance_threshold_cfg?: string;
     effective_threshold_reason?: string;
+    idle_reserve_cfg?: string;
+    adaptive_reserve_usd?: number;
+    idle_reserve_reason?: string;
+    hl_cross_leverage_cfg?: string;
+    hl_lev_reason?: string;
+    auto_capital_adapt?: boolean;
+    alloc_pcts?: {
+      stable?: number;
+      hedged_lp?: number;
+      hl_margin?: number;
+    };
     stable_range_pct?: number;
     auto_compound?: boolean;
     auto_sweep_idle?: boolean;
@@ -110,6 +124,7 @@ export interface BotStatePayload {
     account_val: number;
     margin_ratio_pct: number;
     notional_leverage?: number;
+    cross_leverage_cap?: number;
     liq_distance_pct?: number | null;
     eth_szi: number;
     entry_px?: number;

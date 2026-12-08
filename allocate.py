@@ -43,7 +43,15 @@ from univ3_helpers import (
     update_env_file,
     write_state_atomic,
 )
-from risk_engine import fetch_adaptive_eth_range_pct, compute_capital_reserves
+from risk_engine import (
+    fetch_adaptive_eth_range_pct,
+    compute_capital_reserves,
+    resolve_alloc_pcts_config,
+    validate_and_balance_alloc_pcts,
+    compute_adaptive_hl_cross_leverage,
+    resolve_idle_reserve_config,
+    compute_adaptive_idle_reserve_usd,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -151,7 +159,10 @@ def full_autonomous_allocate() -> None:
     auto_gas_topup = os.getenv("AUTO_GAS_TOPUP", "true").lower() == "true"
     gas_min_usd = float(os.getenv("GAS_MIN_USD", "5.0"))
     gas_target_usd = float(os.getenv("GAS_TARGET_USD", "8.0"))
-    idle_usdc_reserve_target = float(os.getenv("IDLE_USDC_RESERVE_USD", "40.0"))
+    idle_reserve_cfg, idle_reserve_migrated = resolve_idle_reserve_config(os.getenv("IDLE_USDC_RESERVE_USD", "auto"))
+    if idle_reserve_migrated and not dry_run and os.path.exists(".env"):
+        update_env_file({"IDLE_USDC_RESERVE_USD": "auto"})
+        os.environ["IDLE_USDC_RESERVE_USD"] = "auto"
     arb_gas_usd = arb_eth_bal * hl_mark_px
 
     logger.info(f"运行模式: {'模拟 (DRY_RUN=true)' if dry_run else '实盘真实资金 (DRY_RUN=false)'}")
@@ -204,6 +215,7 @@ def full_autonomous_allocate() -> None:
         logger.error(f"❌ 总资金 (${total_capital:.2f}) 过低。受 Hyperliquid 最小 $10 下单限制，建议至少使用 50~100 USDC。")
         sys.exit(1)
 
+    idle_usdc_reserve_target, idle_reserve_reason = compute_adaptive_idle_reserve_usd(total_capital, idle_reserve_cfg)
     reserves = compute_capital_reserves(
         total_capital_est_usd=total_capital,
         available_usdc_usd=total_capital,
@@ -218,28 +230,39 @@ def full_autonomous_allocate() -> None:
     reserve_usdc_usd = reserves["reserve_usdc_usd"]
     deployable_capital = reserves["deployable_usd"]
 
-    # 读取比例配置（稳健高利用率默认：10% 稳定池 + 60% ETH 对冲 LP + 30% 合约保证金缓冲）
-    from risk_engine import resolve_alloc_pcts_config, resolve_hl_cross_leverage
-    stable_pct, hedged_pct, margin_pct, _ = resolve_alloc_pcts_config(
+    # 读取并自动校准比例与全仓杠杆（稳健高利用率默认：10/60/30 + auto 3x~5x）
+    raw_st, raw_lp, raw_hl, alloc_migrated = resolve_alloc_pcts_config(
         os.getenv("ALLOC_STABLE_PCT"),
         os.getenv("ALLOC_HEDGED_LP_PCT"),
         os.getenv("ALLOC_HL_MARGIN_PCT"),
     )
-    hl_cross_lev = resolve_hl_cross_leverage(os.getenv("HL_CROSS_LEVERAGE", "3"))
-    if abs((stable_pct + hedged_pct + margin_pct) - 100.0) > 0.1:
-        logger.error("❌ 分配比例之和必须等于 100%！")
-        sys.exit(1)
+    stable_pct, hedged_pct, margin_pct, alloc_safety_note = validate_and_balance_alloc_pcts(raw_st, raw_lp, raw_hl)
+    if alloc_safety_note:
+        logger.warning(f"🛡️ [比例安全自适应] {alloc_safety_note}")
+    if (alloc_migrated or alloc_safety_note) and not dry_run and os.path.exists(".env"):
+        update_env_file(
+            {
+                "ALLOC_STABLE_PCT": f"{stable_pct:g}",
+                "ALLOC_HEDGED_LP_PCT": f"{hedged_pct:g}",
+                "ALLOC_HL_MARGIN_PCT": f"{margin_pct:g}",
+            }
+        )
+
+    hl_cross_lev_cfg = os.getenv("HL_CROSS_LEVERAGE", "auto").strip() or "auto"
+    hl_cross_lev, hl_lev_reason = compute_adaptive_hl_cross_leverage(
+        hl_cross_lev_cfg, hedged_pct=hedged_pct, margin_pct=margin_pct
+    )
 
     target_stable_usd = deployable_capital * (stable_pct / 100.0)
     target_hedged_lp_usd = deployable_capital * (hedged_pct / 100.0)
     target_hl_margin_usd = deployable_capital * (margin_pct / 100.0)
 
     logger.info(
-        f"📊 全自动资金分配计划 (账户总 USDC ≈ ${total_capital:.2f}):\n"
-        f"   0. 自动护盘预留: Gas 补齐 ${gas_topup_plan_usd:.2f} (目标 ~${gas_target_usd:.0f} ETH) + 钱包追保备用金 ${reserve_usdc_usd:.2f} USDC\n"
-        f"   1. USDC/USDT 极窄区间 LP ({stable_pct:.0f}%): ${target_stable_usd:.2f}\n"
-        f"   2. WETH/USDC 自适应宽区间对冲 LP ({hedged_pct:.0f}%): ${target_hedged_lp_usd:.2f}\n"
-        f"   3. Hyperliquid 空单保证金 ({margin_pct:.0f}%): ${target_hl_margin_usd:.2f}"
+        f"📊 全自动资金分配计划 (账户总 USDC ≈ ${total_capital:.2f} | {hl_lev_reason}):\n"
+        f"   0. 自动护盘预留 ({idle_reserve_reason}): Gas 补齐 ${gas_topup_plan_usd:.2f} + 钱包追保备用金 ${reserve_usdc_usd:.2f} USDC\n"
+        f"   1. USDC/USDT 极窄区间 LP ({stable_pct:g}%): ${target_stable_usd:.2f}\n"
+        f"   2. WETH/USDC 自适应宽区间对冲 LP ({hedged_pct:g}%): ${target_hedged_lp_usd:.2f}\n"
+        f"   3. Hyperliquid 空单保证金 ({margin_pct:g}%): ${target_hl_margin_usd:.2f}"
     )
 
     if target_hedged_lp_usd / 2.0 < 11.0:

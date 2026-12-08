@@ -50,6 +50,12 @@ from risk_engine import (
     compute_capital_reserves,
     resolve_rebalance_threshold_config,
     compute_adaptive_rebalance_threshold,
+    resolve_alloc_pcts_config,
+    validate_and_balance_alloc_pcts,
+    compute_adaptive_hl_cross_leverage,
+    resolve_idle_reserve_config,
+    compute_adaptive_idle_reserve_usd,
+    compute_waterfill_topup_allocation,
 )
 
 logging.basicConfig(
@@ -375,7 +381,7 @@ def unwind_all_to_usdc(emergency: bool = False) -> Dict[str, Any]:
 
 
 def _topup_existing_positions(ctx: Dict[str, Any], stable_id: int, eth_id: int) -> None:
-    """当双池已在运行且钱包/账户新增投入 USDC 时，自动补充 Gas 至 $5~$10、预留 $40 追保备用金，再按比例原地追加"""
+    """当双池已在运行且钱包/账户新增投入 USDC 或调整分配比例时，自动维护 Gas 与自适应备用金，再按缺口优先比例原地追加"""
     dry_run = ctx["dry_run"]
     w3: Web3 = ctx["w3"]
     arb_account = ctx["arb_account"]
@@ -388,17 +394,32 @@ def _topup_existing_positions(ctx: Dict[str, Any], stable_id: int, eth_id: int) 
     auto_gas_topup = os.getenv("AUTO_GAS_TOPUP", "true").lower() == "true"
     gas_min_usd = float(os.getenv("GAS_MIN_USD", "5.0"))
     gas_target_usd = float(os.getenv("GAS_TARGET_USD", "8.0"))
-    idle_usdc_reserve_target = float(os.getenv("IDLE_USDC_RESERVE_USD", "40.0"))
+    idle_reserve_cfg, idle_reserve_migrated = resolve_idle_reserve_config(os.getenv("IDLE_USDC_RESERVE_USD", "auto"))
+    if idle_reserve_migrated and not dry_run and os.path.exists(".env"):
+        update_env_file({"IDLE_USDC_RESERVE_USD": "auto"})
+        os.environ["IDLE_USDC_RESERVE_USD"] = "auto"
 
-    from risk_engine import resolve_alloc_pcts_config, resolve_hl_cross_leverage
-    stable_pct, hedged_pct, margin_pct, _ = resolve_alloc_pcts_config(
+    raw_st, raw_lp, raw_hl, alloc_migrated = resolve_alloc_pcts_config(
         os.getenv("ALLOC_STABLE_PCT"),
         os.getenv("ALLOC_HEDGED_LP_PCT"),
         os.getenv("ALLOC_HL_MARGIN_PCT"),
     )
-    hl_cross_lev = resolve_hl_cross_leverage(os.getenv("HL_CROSS_LEVERAGE", "3"))
-    if abs((stable_pct + hedged_pct + margin_pct) - 100.0) > 0.1:
-        raise RuntimeError("ALLOC_* 比例之和必须等于 100")
+    stable_pct, hedged_pct, margin_pct, alloc_safety_note = validate_and_balance_alloc_pcts(raw_st, raw_lp, raw_hl)
+    if alloc_safety_note:
+        logger.warning(f"🛡️ [比例安全自适应] {alloc_safety_note}")
+    if (alloc_migrated or alloc_safety_note) and not dry_run and os.path.exists(".env"):
+        update_env_file(
+            {
+                "ALLOC_STABLE_PCT": f"{stable_pct:g}",
+                "ALLOC_HEDGED_LP_PCT": f"{hedged_pct:g}",
+                "ALLOC_HL_MARGIN_PCT": f"{margin_pct:g}",
+            }
+        )
+
+    hl_cross_lev_cfg = os.getenv("HL_CROSS_LEVERAGE", "auto").strip() or "auto"
+    hl_cross_lev, hl_lev_reason = compute_adaptive_hl_cross_leverage(
+        hl_cross_lev_cfg, hedged_pct=hedged_pct, margin_pct=margin_pct
+    )
 
     stable_det = get_uniswap_position_details(w3, stable_id)
     eth_det = get_uniswap_position_details(w3, eth_id)
@@ -422,7 +443,7 @@ def _topup_existing_positions(ctx: Dict[str, Any], stable_id: int, eth_id: int) 
     arb_usdc = usdc_raw / (10 ** usdc_dec)
     arb_gas_usd = (w3.eth.get_balance(arb_account.address) / 1e18) * mark_px
 
-    # 读取上一次记录的闲置 USDC 与初始本金基准（防止把原本预留的 $40 当成新充值重复累加或花光）
+    # 读取上一次记录的闲置 USDC 与初始本金基准（防止把原本预留的备用金当成新充值重复累加或花光）
     prev_idle_usdc = 0.0
     try:
         import json
@@ -435,14 +456,11 @@ def _topup_existing_positions(ctx: Dict[str, Any], stable_id: int, eth_id: int) 
 
     old_init = float(os.getenv("INITIAL_CAPITAL_USD", "0") or "0")
     total_portfolio_est = deployed_stable_val + deployed_eth_val + hl_val + arb_usdc
+    idle_usdc_reserve_target, idle_reserve_reason = compute_adaptive_idle_reserve_usd(total_portfolio_est, idle_reserve_cfg)
 
-    # 若用户把新增资金直接充进了 Hyperliquid 账户（总资产高于旧基准 >= $35 且 HL 可提现盈余充足），自动提回多余部分用于双池建仓与预留
+    # 若 HL 账户净值明显高于当前目标配比（新充钱进 HL 或用户调低了 ALLOC_HL_MARGIN_PCT），自动提回多余部分用于双池均衡
     hl_bridged_in = 0.0
-    if (
-        old_init > 0
-        and (total_portfolio_est - old_init) >= 35.0
-        and arb_account.address.lower() == hl_main_addr.lower()
-    ):
+    if arb_account.address.lower() == hl_main_addr.lower():
         target_hl_margin_now = max(
             (total_portfolio_est - idle_usdc_reserve_target) * (margin_pct / 100.0),
             abs(cur_szi) * mark_px * 0.70,
@@ -452,11 +470,12 @@ def _topup_existing_positions(ctx: Dict[str, Any], stable_id: int, eth_id: int) 
             withdraw_amt = round(min(excess_hl, hl_withdrawable - 1.5), 2)
             if withdraw_amt >= 20.0:
                 if dry_run:
-                    logger.info(f"[DRY_RUN] 检测到 Hyperliquid 账户新充入盈余，将自动提现 ${withdraw_amt:.2f} USDC 到 Arbitrum 参与 {stable_pct:.0f}/{hedged_pct:.0f}/{margin_pct:.0f} 分配...")
+                    logger.info(f"[DRY_RUN] 检测到 Hyperliquid 账户多余保证金，将自动提现 ${withdraw_amt:.2f} USDC 到 Arbitrum 参与 {stable_pct:g}/{hedged_pct:g}/{margin_pct:g} 均衡分配...")
                     arb_usdc += withdraw_amt
+                    hl_val = max(0.0, hl_val - withdraw_amt)
                     hl_bridged_in = withdraw_amt
                 else:
-                    logger.info(f"💸 检测到 Hyperliquid 账户充入新资金，正在自动提现 ${withdraw_amt:.2f} USDC 回 Arbitrum 统一分配...")
+                    logger.info(f"💸 检测到 Hyperliquid 账户存在可释放/新充资金，正在自动提现 ${withdraw_amt:.2f} USDC 回 Arbitrum 统一分配...")
                     main_ex = Exchange(arb_account, constants.MAINNET_API_URL)
                     wres = main_ex.withdraw_from_bridge(withdraw_amt, arb_account.address)
                     if isinstance(wres, dict) and wres.get("status") == "ok":
@@ -467,6 +486,7 @@ def _topup_existing_positions(ctx: Dict[str, Any], stable_id: int, eth_id: int) 
                             arb_usdc = cur_r / (10 ** usdc_dec)
                             if arb_usdc >= target_arb:
                                 break
+                        hl_val = float(info.user_state(hl_main_addr)["marginSummary"]["accountValue"])
                         hl_bridged_in = withdraw_amt
                     else:
                         logger.warning(f"⚠️ 从 Hyperliquid 提现盈余提示: {wres}")
@@ -506,25 +526,44 @@ def _topup_existing_positions(ctx: Dict[str, Any], stable_id: int, eth_id: int) 
     deployable_usdc = round(max(0.0, arb_usdc - reserves["reserve_usdc_usd"]), 2)
     if deployable_usdc < 10.0:
         logger.info(
-            f"ℹ️ 钱包当前闲置 {arb_usdc:.2f} USDC（已自动预留 ${reserves['reserve_usdc_usd']:.0f} 追保应急金），"
+            f"ℹ️ 钱包当前闲置 {arb_usdc:.2f} USDC（{idle_reserve_reason}），"
             f"超出部分 ${deployable_usdc:.2f} (< $10)，不挪用应急金，直接核对空单并恢复 24h 守护。"
         )
         return
 
     logger.info(
-        f"💰 检测到可追加资金 ${deployable_usdc:.2f} USDC（钱包已锁定保留 ${reserves['reserve_usdc_usd']:.0f} USDC + ~${max(arb_gas_usd, gas_target_usd if actual_gas_spent > 0 else arb_gas_usd):.1f} Gas），开始按比例原地追加投入..."
+        f"💰 检测到可追加资金 ${deployable_usdc:.2f} USDC（预留 ${reserves['reserve_usdc_usd']:.2f} 备用金 | {hl_lev_reason}），"
+        f"开始按 {stable_pct:g}/{hedged_pct:g}/{margin_pct:g} 缺口优先自适应分配..."
     )
 
     if hl_bridged_in > 0 and (stable_pct + hedged_pct) > 0:
         lp_sum = stable_pct + hedged_pct
+        wf_pools = compute_waterfill_topup_allocation(
+            cur_stable_usd=deployed_stable_val,
+            cur_eth_lp_usd=deployed_eth_val,
+            cur_hl_usd=0.0,
+            deployable_usd=deployable_usdc,
+            stable_pct=(stable_pct / lp_sum) * 100.0,
+            hedged_pct=(hedged_pct / lp_sum) * 100.0,
+            margin_pct=0.0,
+        )
         add_hl_usd = 0.0
-        add_stable_usd = deployable_usdc * (stable_pct / lp_sum)
-        add_eth_usd = deployable_usdc * (hedged_pct / lp_sum)
+        add_stable_usd = wf_pools["add_stable_usd"]
+        add_eth_usd = wf_pools["add_eth_usd"]
         kept_in_hl_usd = deployable_usdc * (margin_pct / lp_sum)
     else:
-        add_hl_usd = round(deployable_usdc * (margin_pct / 100.0), 2)
-        add_stable_usd = deployable_usdc * (stable_pct / 100.0)
-        add_eth_usd = deployable_usdc * (hedged_pct / 100.0)
+        wf = compute_waterfill_topup_allocation(
+            cur_stable_usd=deployed_stable_val,
+            cur_eth_lp_usd=deployed_eth_val,
+            cur_hl_usd=hl_val,
+            deployable_usd=deployable_usdc,
+            stable_pct=stable_pct,
+            hedged_pct=hedged_pct,
+            margin_pct=margin_pct,
+        )
+        add_hl_usd = wf["add_hl_usd"]
+        add_stable_usd = wf["add_stable_usd"]
+        add_eth_usd = wf["add_eth_usd"]
         kept_in_hl_usd = 0.0
 
     # 1. 追加 Hyperliquid 保证金（仅当单份 >= $5.5 时跨链；否则保留并检测总保证金）
@@ -618,12 +657,13 @@ def _topup_existing_positions(ctx: Dict[str, Any], stable_id: int, eth_id: int) 
             if not dry_run:
                 update_env_file({"ETH_USDC_NFT_ID": str(active_eth_id)})
 
-    # 4. 精确累加 INITIAL_CAPITAL_USD 基准（扣除转成 Gas ETH 的开销、避免把原有 $40 预留金重复累加）
+    # 4. 精确累加 INITIAL_CAPITAL_USD 基准（扣除转成 Gas ETH 的开销、避免把原有备用金重复累加）
     if not dry_run:
         newly_deposited_idle = max(0.0, min(arb_usdc, reserves["reserve_usdc_usd"]) - prev_idle_usdc)
         net_added = round(max(0.0, deployable_usdc + newly_deposited_idle + kept_in_hl_usd), 2)
-        new_init = round(old_init + net_added, 2)
+        new_init = round(old_init + net_added, 2) if old_init > 0 else round(total_portfolio_est - actual_gas_spent, 2)
         update_env_file({"INITIAL_CAPITAL_USD": f"{new_init:.2f}"})
+        os.environ["INITIAL_CAPITAL_USD"] = f"{new_init:.2f}"
         logger.info(f"💾 已更新初始本金基准 INITIAL_CAPITAL_USD: ${old_init:.2f} -> ${new_init:.2f}")
 
     # 5. 对齐 Hyperliquid ETH 空单

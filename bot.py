@@ -58,7 +58,11 @@ from risk_engine import (
     resolve_rebalance_threshold_config,
     compute_adaptive_rebalance_threshold,
     resolve_hl_cross_leverage,
+    compute_adaptive_hl_cross_leverage,
     resolve_alloc_pcts_config,
+    validate_and_balance_alloc_pcts,
+    resolve_idle_reserve_config,
+    compute_adaptive_idle_reserve_usd,
 )
 
 logging.basicConfig(
@@ -105,94 +109,8 @@ def format_hl_px(px: float, sz_decimals: int) -> float:
 
 class AutonomousHedgedLPBot:
     def __init__(self) -> None:
-        load_dotenv(override=True)
-        self.dry_run = os.getenv("DRY_RUN", "true").lower() == "true"
-        self.poll_interval = int(os.getenv("POLL_INTERVAL_SECONDS", "30"))
-        self.eth_usdc_nft_id = int(os.getenv("ETH_USDC_NFT_ID", "0") or "0")
-        self.stable_nft_id = int(os.getenv("USDC_USDT_NFT_ID", "0") or "0")
-
-        init_cap_raw = os.getenv("INITIAL_CAPITAL_USD", "").strip()
-        self.initial_capital_usd = float(init_cap_raw) if init_cap_raw else 0.0
-
-        raw_th_cfg = os.getenv("REBALANCE_THRESHOLD_USD", "auto").strip() or "auto"
-        self.rebalance_threshold_cfg, th_migrated = resolve_rebalance_threshold_config(raw_th_cfg)
-        if th_migrated:
-            logger.info(
-                f"ℹ️ 检测到旧版固定阈值 REBALANCE_THRESHOLD_USD={raw_th_cfg}，已自动升级为 auto（按当前总资产与 LP 规模实时自适应）"
-            )
-            if os.path.exists(".env") and not self.dry_run:
-                update_env_file({"REBALANCE_THRESHOLD_USD": "auto"})
-                os.environ["REBALANCE_THRESHOLD_USD"] = "auto"
-        self.max_slippage = float(os.getenv("MAX_SLIPPAGE", "0.005"))
-        self.max_price_divergence = float(os.getenv("MAX_PRICE_DIVERGENCE", "0.02"))
-        self.cooldown_seconds = int(os.getenv("COOLDOWN_SECONDS", "300"))
-        self.max_daily_trades = int(os.getenv("MAX_DAILY_TRADES", "36"))
-        self.margin_usage_alert = float(os.getenv("MARGIN_USAGE_ALERT", "0.65"))
-        self.hl_cross_leverage = resolve_hl_cross_leverage(os.getenv("HL_CROSS_LEVERAGE", "3"))
-
-        st_pct, lp_pct, hl_pct, alloc_migrated = resolve_alloc_pcts_config(
-            os.getenv("ALLOC_STABLE_PCT"),
-            os.getenv("ALLOC_HEDGED_LP_PCT"),
-            os.getenv("ALLOC_HL_MARGIN_PCT"),
-        )
-        if alloc_migrated:
-            logger.info(
-                "ℹ️ 检测到旧版紧绷分配比例 10/65/25，已自动升级 .env 为 10/60/30（不重开当前存量 LP，仅用于后续加仓/重开降低保证金压力）"
-            )
-            if os.path.exists(".env") and not self.dry_run:
-                update_env_file(
-                    {
-                        "ALLOC_STABLE_PCT": f"{int(st_pct)}",
-                        "ALLOC_HEDGED_LP_PCT": f"{int(lp_pct)}",
-                        "ALLOC_HL_MARGIN_PCT": f"{int(hl_pct)}",
-                    }
-                )
-                os.environ["ALLOC_STABLE_PCT"] = f"{int(st_pct)}"
-                os.environ["ALLOC_HEDGED_LP_PCT"] = f"{int(lp_pct)}"
-                os.environ["ALLOC_HL_MARGIN_PCT"] = f"{int(hl_pct)}"
-        self.hl_cross_leverage = resolve_hl_cross_leverage(os.getenv("HL_CROSS_LEVERAGE", "3"))
-
-        st_pct, lp_pct, hl_pct, alloc_migrated = resolve_alloc_pcts_config(
-            os.getenv("ALLOC_STABLE_PCT"),
-            os.getenv("ALLOC_HEDGED_LP_PCT"),
-            os.getenv("ALLOC_HL_MARGIN_PCT"),
-        )
-        if alloc_migrated:
-            logger.info(
-                "ℹ️ 检测到旧版紧绷分配比例 10/65/25，已自动升级 .env 为 10/60/30（不重开当前存量 LP，仅用于后续加仓/重开降低保证金压力）"
-            )
-            if os.path.exists(".env") and not self.dry_run:
-                update_env_file(
-                    {
-                        "ALLOC_STABLE_PCT": f"{int(st_pct)}",
-                        "ALLOC_HEDGED_LP_PCT": f"{int(lp_pct)}",
-                        "ALLOC_HL_MARGIN_PCT": f"{int(hl_pct)}",
-                    }
-                )
-                os.environ["ALLOC_STABLE_PCT"] = f"{int(st_pct)}"
-                os.environ["ALLOC_HEDGED_LP_PCT"] = f"{int(lp_pct)}"
-                os.environ["ALLOC_HL_MARGIN_PCT"] = f"{int(hl_pct)}"
-
-        # 无人值守全自动策略与极速生息提效参数（保留黑天鹅/冲击刹车保本底线）
-        self.eth_range_cfg = os.getenv("ETH_RANGE_PCT", "auto").strip() or "auto"
-        self.eth_range_profile = (os.getenv("ETH_RANGE_PROFILE", "turbo").strip() or "turbo").lower()
-        self.stable_range_pct = max(0.0002, min(0.005, float(os.getenv("STABLE_RANGE_PCT", "0.0004"))))
-        self.auto_recenter = os.getenv("AUTO_RECENTER", "true").lower() == "true"
-        self.out_of_range_confirm_sec = int(os.getenv("OUT_OF_RANGE_CONFIRM_SECONDS", "600"))
-        self.stable_oor_confirm_sec = int(os.getenv("STABLE_OOR_CONFIRM_SECONDS", "600"))
-        self.recenter_cooldown_sec = int(os.getenv("RECENTER_COOLDOWN_SECONDS", "3600"))
-        self.max_daily_recenters = int(os.getenv("MAX_DAILY_RECENTERS", "5"))
-        self.auto_compound = os.getenv("AUTO_COMPOUND", "true").lower() == "true"
-        self.auto_compound_min_usd = float(os.getenv("AUTO_COMPOUND_MIN_USD", "3.0"))
-        self.compound_cooldown_sec = int(os.getenv("COMPOUND_COOLDOWN_SECONDS", "10800"))
-        self.auto_sweep_idle = os.getenv("AUTO_SWEEP_IDLE", "true").lower() == "true"
-        self.auto_black_swan_exit = os.getenv("AUTO_BLACK_SWAN_EXIT", "true").lower() == "true"
-        self.auto_margin_rescue_ratio = float(os.getenv("AUTO_MARGIN_RESCUE_RATIO", "0.68"))
-        self.auto_margin_emergency_ratio = float(os.getenv("AUTO_MARGIN_EMERGENCY_RATIO", "0.78"))
-        self.auto_gas_topup = os.getenv("AUTO_GAS_TOPUP", "true").lower() == "true"
-        self.gas_min_usd = float(os.getenv("GAS_MIN_USD", "5.0"))
-        self.gas_target_usd = float(os.getenv("GAS_TARGET_USD", "8.0"))
-        self.idle_usdc_reserve_usd = float(os.getenv("IDLE_USDC_RESERVE_USD", "40.0"))
+        self._env_mtime: float = 0.0
+        self.reload_config_from_env(force=True)
 
         rpc_url = os.getenv("ARBITRUM_RPC_URL", "https://arb1.arbitrum.io/rpc").strip()
         if "eth-mainnet" in rpc_url:
@@ -257,11 +175,126 @@ class AutonomousHedgedLPBot:
         self.last_eth_compound_ts: float = 0.0
         self.last_stable_compound_ts: float = 0.0
         self.last_sweep_ts: float = 0.0
+        self.last_auto_topup_ts: float = 0.0
         self.emergency_halted: bool = False
         self._hl_lev_synced: bool = False
         self._hl_lev_sync_ts: float = 0.0
-        self._hl_lev_synced: bool = False
-        self._hl_lev_sync_ts: float = 0.0
+
+    def reload_config_from_env(self, force: bool = False) -> bool:
+        """热加载 .env：用户在运行中途修改本金基准、策略比例或风控模式后无需手动重启，下轮巡检即自动生效"""
+        env_exists = os.path.exists(".env")
+        cur_mtime = os.path.getmtime(".env") if env_exists else 0.0
+        if not force and cur_mtime <= self._env_mtime:
+            return False
+
+        load_dotenv(override=True)
+        prev_alloc = (
+            getattr(self, "alloc_stable_pct", None),
+            getattr(self, "alloc_hedged_pct", None),
+            getattr(self, "alloc_hl_margin_pct", None),
+        )
+        prev_init = getattr(self, "initial_capital_usd", None)
+
+        self.dry_run = os.getenv("DRY_RUN", "true").lower() == "true"
+        self.poll_interval = int(os.getenv("POLL_INTERVAL_SECONDS", "30"))
+        self.eth_usdc_nft_id = int(os.getenv("ETH_USDC_NFT_ID", "0") or "0")
+        self.stable_nft_id = int(os.getenv("USDC_USDT_NFT_ID", "0") or "0")
+
+        init_cap_raw = os.getenv("INITIAL_CAPITAL_USD", "").strip()
+        self.initial_capital_usd = float(init_cap_raw) if init_cap_raw else 0.0
+
+        env_updates: Dict[str, str] = {}
+
+        raw_th_cfg = os.getenv("REBALANCE_THRESHOLD_USD", "auto").strip() or "auto"
+        self.rebalance_threshold_cfg, th_migrated = resolve_rebalance_threshold_config(raw_th_cfg)
+        if th_migrated:
+            logger.info(
+                f"ℹ️ 检测到旧版固定阈值 REBALANCE_THRESHOLD_USD={raw_th_cfg}，已自动升级为 auto（按当前总资产与 LP 区间自适应）"
+            )
+            env_updates["REBALANCE_THRESHOLD_USD"] = "auto"
+
+        raw_res_cfg = os.getenv("IDLE_USDC_RESERVE_USD", "auto").strip() or "auto"
+        self.idle_reserve_cfg, res_migrated = resolve_idle_reserve_config(raw_res_cfg)
+        if res_migrated:
+            logger.info("ℹ️ 检测到旧版固定追保金 40.0，已自动升级为 auto（随总本金自适应缩放 $25~$250）")
+            env_updates["IDLE_USDC_RESERVE_USD"] = "auto"
+
+        raw_st, raw_lp, raw_hl, alloc_migrated = resolve_alloc_pcts_config(
+            os.getenv("ALLOC_STABLE_PCT"),
+            os.getenv("ALLOC_HEDGED_LP_PCT"),
+            os.getenv("ALLOC_HL_MARGIN_PCT"),
+        )
+        st_pct, lp_pct, hl_pct, alloc_safety_note = validate_and_balance_alloc_pcts(raw_st, raw_lp, raw_hl)
+        if alloc_migrated:
+            logger.info("ℹ️ 检测到旧版紧绷分配比例 10/65/25，已自动升级 .env 为 10/60/30")
+        if alloc_safety_note:
+            logger.warning(f"🛡️ [比例安全自适应] {alloc_safety_note}")
+        if alloc_migrated or alloc_safety_note:
+            env_updates.update(
+                {
+                    "ALLOC_STABLE_PCT": f"{st_pct:g}",
+                    "ALLOC_HEDGED_LP_PCT": f"{lp_pct:g}",
+                    "ALLOC_HL_MARGIN_PCT": f"{hl_pct:g}",
+                }
+            )
+
+        self.alloc_stable_pct = st_pct
+        self.alloc_hedged_pct = lp_pct
+        self.alloc_hl_margin_pct = hl_pct
+
+        self.hl_cross_leverage_cfg = os.getenv("HL_CROSS_LEVERAGE", "auto").strip() or "auto"
+        new_lev, _ = compute_adaptive_hl_cross_leverage(
+            self.hl_cross_leverage_cfg, hedged_pct=lp_pct, margin_pct=hl_pct
+        )
+        if getattr(self, "hl_cross_leverage", None) != new_lev:
+            self._hl_lev_synced = False
+        self.hl_cross_leverage = new_lev
+
+        if env_updates and env_exists and not self.dry_run:
+            update_env_file(env_updates)
+            for k, v in env_updates.items():
+                os.environ[k] = v
+            cur_mtime = os.path.getmtime(".env")
+
+        self.max_slippage = float(os.getenv("MAX_SLIPPAGE", "0.005"))
+        self.max_price_divergence = float(os.getenv("MAX_PRICE_DIVERGENCE", "0.02"))
+        self.cooldown_seconds = int(os.getenv("COOLDOWN_SECONDS", "300"))
+        self.max_daily_trades = int(os.getenv("MAX_DAILY_TRADES", "36"))
+        self.margin_usage_alert = float(os.getenv("MARGIN_USAGE_ALERT", "0.65"))
+
+        self.eth_range_cfg = os.getenv("ETH_RANGE_PCT", "auto").strip() or "auto"
+        self.eth_range_profile = (os.getenv("ETH_RANGE_PROFILE", "turbo").strip() or "turbo").lower()
+        self.stable_range_pct = max(0.0002, min(0.005, float(os.getenv("STABLE_RANGE_PCT", "0.0004"))))
+        self.auto_recenter = os.getenv("AUTO_RECENTER", "true").lower() == "true"
+        self.out_of_range_confirm_sec = int(os.getenv("OUT_OF_RANGE_CONFIRM_SECONDS", "600"))
+        self.stable_oor_confirm_sec = int(os.getenv("STABLE_OOR_CONFIRM_SECONDS", "600"))
+        self.recenter_cooldown_sec = int(os.getenv("RECENTER_COOLDOWN_SECONDS", "3600"))
+        self.max_daily_recenters = int(os.getenv("MAX_DAILY_RECENTERS", "5"))
+        self.auto_compound = os.getenv("AUTO_COMPOUND", "true").lower() == "true"
+        self.auto_compound_min_usd = float(os.getenv("AUTO_COMPOUND_MIN_USD", "3.0"))
+        self.compound_cooldown_sec = int(os.getenv("COMPOUND_COOLDOWN_SECONDS", "10800"))
+        self.auto_sweep_idle = os.getenv("AUTO_SWEEP_IDLE", "true").lower() == "true"
+        self.auto_capital_adapt = os.getenv("AUTO_CAPITAL_ADAPT", "true").lower() == "true"
+        self.auto_black_swan_exit = os.getenv("AUTO_BLACK_SWAN_EXIT", "true").lower() == "true"
+        self.auto_margin_rescue_ratio = float(os.getenv("AUTO_MARGIN_RESCUE_RATIO", "0.68"))
+        self.auto_margin_emergency_ratio = float(os.getenv("AUTO_MARGIN_EMERGENCY_RATIO", "0.78"))
+        self.auto_gas_topup = os.getenv("AUTO_GAS_TOPUP", "true").lower() == "true"
+        self.gas_min_usd = float(os.getenv("GAS_MIN_USD", "5.0"))
+        self.gas_target_usd = float(os.getenv("GAS_TARGET_USD", "8.0"))
+        fallback_res = float(self.idle_reserve_cfg) if self.idle_reserve_cfg != "auto" else 40.0
+        self.idle_usdc_reserve_usd = fallback_res
+
+        self._env_mtime = cur_mtime
+        if not force:
+            if prev_alloc != (st_pct, lp_pct, hl_pct) or prev_init != self.initial_capital_usd:
+                logger.info(
+                    f"♻️ 检测到 .env 配置更新，已免重启热加载自适应参数: "
+                    f"比例={st_pct:g}/{lp_pct:g}/{hl_pct:g}, 基准本金=${self.initial_capital_usd:.2f}, "
+                    f"HL杠杆={self.hl_cross_leverage_cfg}, 阈值={self.rebalance_threshold_cfg}, 备用金={self.idle_reserve_cfg}"
+                )
+            else:
+                logger.info("♻️ 检测到 .env 变动，已热加载最新运行参数。")
+        return True
 
     def rate_limited_alert(self, key: str, msg: str, interval: int = 1800) -> None:
         now = time.time()
@@ -328,6 +361,7 @@ class AutonomousHedgedLPBot:
 
         return {
             "account_val": account_val,
+            "withdrawable": float(user_state.get("withdrawable", 0.0) or 0.0),
             "margin_used": margin_used,
             "margin_ratio": margin_ratio,
             "notional_leverage": notional_leverage,
@@ -701,6 +735,8 @@ class AutonomousHedgedLPBot:
             subprocess.run(["pm2", "stop", "hedged-lp-bot"], capture_output=True, text=True, check=False)
 
     def run_once(self, _reentered: bool = False) -> None:
+        if not _reentered:
+            self.reload_config_from_env(force=False)
         if self.emergency_halted:
             return
         if self.eth_usdc_nft_id <= 0:
@@ -747,8 +783,15 @@ class AutonomousHedgedLPBot:
             raise RuntimeError("指定的 NFT Token ID 不是 ETH 交易对！")
 
         hl = self.get_hl_eth_state()
-        if self.ensure_hl_cross_leverage(hl):
-            hl = self.get_hl_eth_state()
+        target_cross_lev, hl_lev_reason = compute_adaptive_hl_cross_leverage(
+            self.hl_cross_leverage_cfg,
+            hedged_pct=self.alloc_hedged_pct,
+            margin_pct=self.alloc_hl_margin_pct,
+            notional_leverage=float(hl["notional_leverage"]),
+        )
+        if target_cross_lev != self.hl_cross_leverage:
+            self.hl_cross_leverage = target_cross_lev
+            self._hl_lev_synced = False
         if self.ensure_hl_cross_leverage(hl):
             hl = self.get_hl_eth_state()
         target_szi = -lp_eth_amt
@@ -816,10 +859,22 @@ class AutonomousHedgedLPBot:
         net_pnl_usd = total_portfolio_usd - baseline_cap
         net_pnl_pct = (net_pnl_usd / baseline_cap * 100.0) if baseline_cap > 0 else 0.0
 
+        adaptive_reserve_usd, idle_reserve_reason = compute_adaptive_idle_reserve_usd(
+            total_portfolio_usd, self.idle_reserve_cfg
+        )
+        self.idle_usdc_reserve_usd = adaptive_reserve_usd
+
+        lp_range_width_pct = (
+            ((price_upper - price_lower) / (price_upper + price_lower))
+            if (price_upper > price_lower > 0)
+            else None
+        )
         effective_threshold, threshold_reason = compute_adaptive_rebalance_threshold(
             total_portfolio_usd=total_portfolio_usd,
             lp_val_usd=lp_val,
             config_value=self.rebalance_threshold_cfg,
+            lp_range_width_pct=lp_range_width_pct,
+            trades_24h=len(self.trade_timestamps_24h),
         )
 
         logger.info(
@@ -1010,7 +1065,56 @@ class AutonomousHedgedLPBot:
             except Exception as comp_err:
                 logger.warning(f"⚠️ 手续费自动复投提示: {comp_err}")
 
-        # 7. 钱包闲置溢出零钱自动归集生息（保持 $40 USDC 追保金不动，其余溢出 >= $10 的 USDC/WETH 自动归集进 ETH LP 生息）
+        # 7. 大额新增本金 / 比例失衡全自动按比例补投 vs 真正小额零钱归集生息
+        #    注意：严禁把用户新转入的本金 (>= $35) 当成零钱全塞进 ETH LP；应按目标 ALLOC_* 缺口优先分投并更新 INITIAL_CAPITAL_USD！
+        deployable_arb_surplus = max(0.0, arb_idle_usdc - adaptive_reserve_usd)
+        target_hl_margin_now = max(
+            (total_portfolio_usd - adaptive_reserve_usd) * (self.alloc_hl_margin_pct / 100.0),
+            abs(current_szi) * hl["mark_px"] * 0.70,
+        )
+        hl_excess_usd = hl["account_val"] - target_hl_margin_now
+        hl_can_bridge = (
+            self.arb_account is not None
+            and self.arb_account.address.lower() == self.hl_main_addr.lower()
+            and hl_excess_usd >= 45.0
+            and float(hl.get("withdrawable", 0.0) or 0.0) >= 45.0
+        )
+
+        if (
+            self.auto_capital_adapt
+            and not _reentered
+            and not self.dry_run
+            and self.arb_account
+            and self.stable_nft_id > 0
+            and guard_status == "OK"
+            and not decision["shock_hold"]
+            and not decision["recenter_eth"]
+            and not decision["recenter_stable"]
+            and (now_ts - self.last_auto_topup_ts) >= 900
+            and arb_gas_eth >= 0.0003
+            and (deployable_arb_surplus >= 35.0 or hl_can_bridge)
+        ):
+            try:
+                from ops import _build_clients, _topup_existing_positions
+                logger.info(
+                    f"💰 [全自动本金/比例自适应] 检测到可分配新资金/HL盈余 (Arb可配=${deployable_arb_surplus:.2f}, HL可调=${max(0.0, hl_excess_usd):.2f})，"
+                    f"自动按 {self.alloc_stable_pct:g}/{self.alloc_hedged_pct:g}/{self.alloc_hl_margin_pct:g} 缺口补投并更新本金基准..."
+                )
+                ctx = _build_clients()
+                _topup_existing_positions(ctx, self.stable_nft_id, self.eth_usdc_nft_id)
+                self.last_auto_topup_ts = now_ts
+                self.reload_config_from_env(force=True)
+                send_tg(
+                    f"💰 <b>检测到本金/比例变化并已完成全自动自适应补投</b>\n"
+                    f"目标比例: {self.alloc_stable_pct:g}% 稳健 / {self.alloc_hedged_pct:g}% ETH LP / {self.alloc_hl_margin_pct:g}% HL\n"
+                    f"最新本金基准: <code>${self.initial_capital_usd:.2f}</code>"
+                )
+                self.run_once(_reentered=True)
+                return
+            except Exception as adapt_err:
+                logger.warning(f"⚠️ 自动按比例补投提示（将在下轮重试）: {adapt_err}")
+
+        # 8. 钱包真正小额零钱溢出 ($10 ~ <$35) 自动归集进活跃 LP 生息（严格保护自适应追保备用金）
         if (
             self.auto_sweep_idle
             and not _reentered
@@ -1028,29 +1132,29 @@ class AutonomousHedgedLPBot:
                     arb_idle_usdt=arb_idle_usdt,
                     arb_idle_weth=arb_idle_weth,
                     eth_mark_px=hl["mark_px"],
-                    idle_usdc_reserve_target=self.idle_usdc_reserve_usd,
+                    idle_usdc_reserve_target=adaptive_reserve_usd,
                     min_sweep_usd=10.0,
                 )
-                if lp["in_range"] and sweep_plan["eth_lp_sweep_usd"] >= 10.0:
+                if lp["in_range"] and 10.0 <= sweep_plan["eth_lp_sweep_usd"] < 35.0:
                     swept_eth_usd = sweep_idle_surplus_to_lp(
                         self.w3,
                         self.arb_account,
                         self.eth_usdc_nft_id,
                         eth_price_usd=hl["mark_px"],
-                        reserve_usdc_usd=self.idle_usdc_reserve_usd,
+                        reserve_usdc_usd=adaptive_reserve_usd,
                         min_sweep_usd=10.0,
                         dry_run=self.dry_run,
                     )
                     if swept_eth_usd > 0:
                         self.last_sweep_ts = now_ts
-                        send_tg(f"🧲 <b>闲置溢出余额已自动归集生息</b>\n已将超出 ${self.idle_usdc_reserve_usd:.0f} 追保金的 <code>${swept_eth_usd:.2f}</code> 自动投入 ETH/USDC LP。")
+                        send_tg(f"🧲 <b>闲置零钱已自动归集生息</b>\n已将超出 ${adaptive_reserve_usd:.0f} 追保金的 <code>${swept_eth_usd:.2f}</code> 自动投入 ETH/USDC LP。")
                 elif stable_state.get("nft_id") and stable_state.get("in_range") and sweep_plan["stable_lp_sweep_usd"] >= 5.0:
                     swept_st_usd = sweep_idle_surplus_to_lp(
                         self.w3,
                         self.arb_account,
                         int(stable_state["nft_id"]),
                         eth_price_usd=hl["mark_px"],
-                        reserve_usdc_usd=self.idle_usdc_reserve_usd,
+                        reserve_usdc_usd=adaptive_reserve_usd,
                         min_sweep_usd=5.0,
                         dry_run=self.dry_run,
                     )
@@ -1072,6 +1176,17 @@ class AutonomousHedgedLPBot:
                     "eth_range_profile": self.eth_range_profile,
                     "rebalance_threshold_cfg": self.rebalance_threshold_cfg,
                     "effective_threshold_reason": threshold_reason,
+                    "idle_reserve_cfg": self.idle_reserve_cfg,
+                    "adaptive_reserve_usd": round(adaptive_reserve_usd, 2),
+                    "idle_reserve_reason": idle_reserve_reason,
+                    "hl_cross_leverage_cfg": self.hl_cross_leverage_cfg,
+                    "hl_lev_reason": hl_lev_reason,
+                    "auto_capital_adapt": self.auto_capital_adapt,
+                    "alloc_pcts": {
+                        "stable": self.alloc_stable_pct,
+                        "hedged_lp": self.alloc_hedged_pct,
+                        "hl_margin": self.alloc_hl_margin_pct,
+                    },
                     "stable_range_pct": round(self.stable_range_pct * 100, 3),
                     "auto_compound": self.auto_compound,
                     "auto_sweep_idle": self.auto_sweep_idle,
