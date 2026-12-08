@@ -19,7 +19,8 @@ import {
   sanitizeEnvForDiagnostics,
   splitLogIntoSizedChunks,
 } from './src/utils/diagnostics';
-import type { MarketTrendResponse } from './src/types/terminal';
+import { buildTerminalAnalytics } from './src/utils/analytics';
+import type { BotStatePayload, MarketTrendResponse } from './src/types/terminal';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -372,8 +373,17 @@ async function createServer() {
 
     const logs = readTailLines(logPath, 200);
     const { lines: allLogLines, totalBytes } = readLogLinesForDiagnostics(logPath);
+    const historyPath = path.resolve(__dirname, 'bot_history.jsonl');
+    const { lines: historyJsonlLines } = readLogLinesForDiagnostics(historyPath, 2 * 1024 * 1024);
     const maxChunkBytes = 38000;
     const chunks = splitLogIntoSizedChunks(allLogLines, maxChunkBytes, true);
+    const isDryRun = (env.DRY_RUN || 'true').toLowerCase() === 'true';
+    const analytics = buildTerminalAnalytics({
+      rawLogLines: allLogLines,
+      historyJsonlLines,
+      botState: botState as BotStatePayload | null,
+      includeDryRun: isDryRun,
+    });
 
     res.json({
       serverTime: new Date().toISOString(),
@@ -461,6 +471,7 @@ async function createServer() {
       botState,
       botStateUpdatedAt,
       logs,
+      analytics,
       logMeta: {
         totalBytes,
         totalLines: allLogLines.length,

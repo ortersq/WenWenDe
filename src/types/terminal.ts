@@ -87,6 +87,7 @@ export interface BotStatePayload {
     total_portfolio_usd: number;
     net_pnl_usd: number;
     net_pnl_pct: number;
+    lp_realized_pnl_usd?: number;
     total_unclaimed_fees_usd: number;
     eth_lp_fees_usd: number;
     stable_pool_fees_usd: number;
@@ -146,6 +147,41 @@ export interface LogFileMeta {
   maxChunkBytes: number;
 }
 
+export type RebalanceZone = 'normal' | 'elevated' | 'frequent';
+
+export interface DailyRebalancePoint {
+  date: string;
+  label: string;
+  rebalanceCount: number;
+  recenterCount: number;
+  totalCount: number;
+  zone: RebalanceZone;
+}
+
+export interface PnlAttributionPoint {
+  ts: number;
+  timeLabel: string;
+  lpRealizedPnl: number;
+  hlUnrealizedPnl: number;
+  netPnl: number;
+  totalPortfolio: number;
+  unclaimedFees: number | null;
+}
+
+export interface TerminalAnalyticsPayload {
+  dailyRebalances: DailyRebalancePoint[];
+  rebalanceSummary: {
+    days: number;
+    totalRebalances7d: number;
+    totalRecenters7d: number;
+    avgDailyRebalances: number;
+    todayRebalances: number;
+    normalMaxDaily: number;
+    frequentMinDaily: number;
+  };
+  pnlHistory: PnlAttributionPoint[];
+}
+
 export interface ServerStatusResponse {
   serverTime: string;
   envExists: boolean;
@@ -154,6 +190,7 @@ export interface ServerStatusResponse {
   botStateUpdatedAt: string | null;
   logs: string[];
   logMeta?: LogFileMeta;
+  analytics?: TerminalAnalyticsPayload;
 }
 
 export interface LiveHlResponse {

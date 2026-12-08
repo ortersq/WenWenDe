@@ -24,6 +24,8 @@ import type {
   ServerStatusResponse,
 } from '../types/terminal';
 import { MarketTrendSection } from './MarketTrendSection';
+import { RebalanceFrequencyChart } from './RebalanceFrequencyChart';
+import { PnlAttributionChart } from './PnlAttributionChart';
 
 interface MonitorViewProps {
   status: ServerStatusResponse | null;
@@ -392,6 +394,12 @@ export function MonitorView({
         </div>
       </div>
 
+      {/* 过去 7 天每日调仓次数可视化与正常/频繁区间建议 */}
+      <RebalanceFrequencyChart
+        analytics={status?.analytics}
+        onJumpToLogs={() => document.getElementById('logs')?.scrollIntoView({ behavior: 'smooth' })}
+      />
+
       {/* 一键策略调度与极端行情控制面板 */}
       <section id="actions" className="scroll-mt-20 rounded-xl border border-slate-800 bg-slate-900 p-6 space-y-5">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b border-slate-800">
@@ -665,6 +673,16 @@ export function MonitorView({
             </tbody>
           </table>
         </div>
+
+        <PnlAttributionChart
+          data={status?.analytics?.pnlHistory ?? []}
+          liveLpPnl={
+            pnl?.lp_realized_pnl_usd ??
+            (netPnlUsd !== null && hlUnrealizedPnl !== null ? netPnlUsd - hlUnrealizedPnl : null)
+          }
+          liveHlPnl={hlUnrealizedPnl}
+          liveNetPnl={netPnlUsd}
+        />
       </section>
 
       {/* 环境就绪检查 + Hyperliquid 公开账户只读核验 */}

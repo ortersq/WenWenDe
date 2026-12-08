@@ -15,6 +15,7 @@
 
 import os
 import sys
+import json
 import time
 import shutil
 import subprocess
@@ -176,6 +177,7 @@ class AutonomousHedgedLPBot:
         self.last_stable_compound_ts: float = 0.0
         self.last_sweep_ts: float = 0.0
         self.last_auto_topup_ts: float = 0.0
+        self.last_history_append_ts: float = 0.0
         self.emergency_halted: bool = False
         self._hl_lev_synced: bool = False
         self._hl_lev_sync_ts: float = 0.0
@@ -1205,6 +1207,7 @@ class AutonomousHedgedLPBot:
                     "total_portfolio_usd": round(total_portfolio_usd, 2),
                     "net_pnl_usd": round(net_pnl_usd, 2),
                     "net_pnl_pct": round(net_pnl_pct, 2),
+                    "lp_realized_pnl_usd": round(net_pnl_usd - hl["unrealized_pnl"], 2),
                     "total_unclaimed_fees_usd": round(total_unclaimed_fees_usd, 4),
                     "eth_lp_fees_usd": round(eth_lp_fees_usd, 4),
                     "stable_pool_fees_usd": round(stable_fees_usd, 4),
@@ -1247,6 +1250,34 @@ class AutonomousHedgedLPBot:
                 },
             }
         )
+
+        # 持久化精简历史曲线样本，供前端盈亏归因折线图与 7 日调仓统计长期使用
+        if (now_ts - self.last_history_append_ts) >= 180 or max(self.last_trade_ts, self.last_recenter_ts) > self.last_history_append_ts:
+            self.last_history_append_ts = now_ts
+            try:
+                snap = {
+                    "ts": int(now_ts * 1000),
+                    "initial_capital_usd": round(baseline_cap, 2),
+                    "total_portfolio_usd": round(total_portfolio_usd, 2),
+                    "net_pnl_usd": round(net_pnl_usd, 2),
+                    "hl_unrealized_pnl_usd": round(hl["unrealized_pnl"], 2),
+                    "lp_realized_pnl_usd": round(net_pnl_usd - hl["unrealized_pnl"], 2),
+                    "unclaimed_fees_usd": round(total_unclaimed_fees_usd, 4),
+                    "eth_price": round(hl["mark_px"], 2),
+                    "trades_24h": len(self.trade_timestamps_24h),
+                    "recenters_24h": len(self.recenter_timestamps_24h),
+                }
+                with open("bot_history.jsonl", "a", encoding="utf-8") as hf:
+                    hf.write(json.dumps(snap, ensure_ascii=False) + "\n")
+                # 若行数超过 3500 行则裁剪保留最新 2500 行，避免无限膨胀
+                if os.path.getsize("bot_history.jsonl") > 900_000:
+                    with open("bot_history.jsonl", "r", encoding="utf-8") as rf:
+                        all_rows = rf.readlines()
+                    if len(all_rows) > 3500:
+                        with open("bot_history.jsonl", "w", encoding="utf-8") as wf:
+                            wf.writelines(all_rows[-2500:])
+            except Exception as hist_err:
+                logger.debug(f"写入 bot_history.jsonl 忽略非致命异常: {hist_err}")
 
     def loop(self) -> None:
         send_tg(
