@@ -223,13 +223,13 @@ def compute_adaptive_rebalance_threshold(
         except ValueError:
             pass
 
-    # 自适应公式：
+    # 自适应公式（防锯齿磨损校准）：
     # - 100U (LP ~$40) -> $11.00 (HL 最小可下单门槛)
-    # - 282U (LP ~$115) -> $13.88 (~12% LP，紧跟小资金对冲不迟钝)
-    # - 500U (LP ~$300) -> $16.50
-    # - 1500U (LP ~$945) -> $28.50 (~3% LP，过滤震荡磨损)
-    # - 2000U+ (LP ~$1270+) -> $38.10+ (~3% LP)
-    base_auto = max(10.5 + safe_total * 0.012, safe_lp * 0.03)
+    # - 282U (LP ~$115) -> $14.73 (~12.8% LP，紧跟小资金对冲)
+    # - 500U (LP ~$300) -> $19.50 (~6.5% LP)
+    # - 1500U (LP ~$945) -> $61.43 (~6.5% LP，约对应 ±1.4% 价格波动再纠偏，过滤高频低吸高抛磨损)
+    # - 2000U+ (LP ~$1270+) -> $82.55+ (~6.5% LP)
+    base_auto = max(10.5 + safe_total * 0.015, safe_lp * 0.065)
     if safe_lp > 0:
         lp_cap = max(11.0, safe_lp * 0.14)
         effective = round(max(11.0, min(base_auto, lp_cap)), 2)

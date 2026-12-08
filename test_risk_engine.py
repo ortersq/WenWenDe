@@ -359,19 +359,18 @@ class TestRiskEngine(unittest.TestCase):
         th_100, _ = compute_adaptive_rebalance_threshold(total_portfolio_usd=100.0, lp_val_usd=40.0, config_value="auto")
         self.assertAlmostEqual(th_100, 11.0)
 
-        # 282U 当前实盘资金 (LP $115.38) -> 自动收紧至 ~$13.88（告别 $28 过宽阈值）
+        # 282U 当前实盘资金 (LP $115.38) -> 自动收紧至 ~$14.73（告别 $28 过宽阈值）
         th_282, _ = compute_adaptive_rebalance_threshold(total_portfolio_usd=282.05, lp_val_usd=115.38, config_value="auto")
         self.assertGreaterEqual(th_282, 13.0)
-        self.assertLessEqual(th_282, 15.0)
+        self.assertLessEqual(th_282, 15.5)
 
-        # 1500U 拟加仓规模 (LP $945) -> 自动升至 ~$28.50
+        # 1500U 规模 (LP $945) -> 按 LP 6.5% 放宽至 ~$61.43（过滤 $10 级别反复锯齿磨损）
         th_1500, _ = compute_adaptive_rebalance_threshold(total_portfolio_usd=1500.0, lp_val_usd=945.0, config_value="auto")
-        self.assertGreaterEqual(th_1500, 27.5)
-        self.assertLessEqual(th_1500, 30.0)
+        self.assertAlmostEqual(th_1500, 61.43, places=1)
 
-        # 2000U 规模 (LP $1270) -> 按 LP 3% 自动扩至 ~$38.10
+        # 2000U 规模 (LP $1270) -> 按 LP 6.5% 自动扩至 ~$82.55
         th_2000, _ = compute_adaptive_rebalance_threshold(total_portfolio_usd=2000.0, lp_val_usd=1270.0, config_value="auto")
-        self.assertAlmostEqual(th_2000, 38.1, places=1)
+        self.assertAlmostEqual(th_2000, 82.55, places=1)
 
         # 清仓未建池状态 (LP=0) 不崩溃
         th_unwound, _ = compute_adaptive_rebalance_threshold(total_portfolio_usd=282.0, lp_val_usd=0.0, config_value="auto")
