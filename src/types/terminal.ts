@@ -94,6 +94,7 @@ export interface BotStatePayload {
     last_trade_side?: string;
     shock_hold?: boolean;
     price_move_30m_pct?: number;
+    price_move_2h_pct?: number;
     out_of_range_seconds?: number;
     out_of_range_confirm_sec?: number;
     recenters_24h?: number;

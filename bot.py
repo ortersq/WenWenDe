@@ -1425,14 +1425,21 @@ class AutonomousHedgedLPBot:
 
         self.recenter_timestamps_24h = [t for t in self.recenter_timestamps_24h if now_ts - t < 86400]
         self.hl_order_exec_24h = [(ts, m, sv) for (ts, m, sv) in self.hl_order_exec_24h if (now_ts - ts) < 86400]
-        self.price_history = [(ts, px) for (ts, px) in self.price_history if now_ts - ts <= 1800]
+        self.price_history = [(ts, px) for (ts, px) in self.price_history if now_ts - ts <= 7200]
         self.price_history.append((now_ts, float(hl["mark_px"])))
-        if len(self.price_history) >= 2:
-            min_30m = min(px for _, px in self.price_history)
-            max_30m = max(px for _, px in self.price_history)
+        recent_30m = [px for (ts, px) in self.price_history if now_ts - ts <= 1800]
+        if len(recent_30m) >= 2:
+            min_30m = min(recent_30m)
+            max_30m = max(recent_30m)
             price_move_30m_pct = ((max_30m - min_30m) / min_30m) if min_30m > 0 else 0.0
         else:
             price_move_30m_pct = 0.0
+        if len(self.price_history) >= 2:
+            min_2h = min(px for _, px in self.price_history)
+            max_2h = max(px for _, px in self.price_history)
+            price_move_2h_pct = ((max_2h - min_2h) / min_2h) if min_2h > 0 else 0.0
+        else:
+            price_move_2h_pct = 0.0
 
         price_divergence = abs(uni_eth_px - hl["mark_px"]) / hl["mark_px"]
         proposed_trade_side = "BUY" if delta_eth > 0 else "SELL"
@@ -1468,6 +1475,7 @@ class AutonomousHedgedLPBot:
             notional_leverage=float(hl["notional_leverage"]),
             liq_distance_pct=hl["liq_distance_pct"],
             price_move_30m_pct=price_move_30m_pct,
+            price_move_2h_pct=price_move_2h_pct,
             is_reducing_short=is_reducing_short,
             proposed_trade_side=proposed_trade_side,
             last_trade_side=self.last_trade_side,
@@ -1506,7 +1514,7 @@ class AutonomousHedgedLPBot:
 
         if decision["shock_hold"] and not lp["in_range"]:
             logger.info(
-                f"🛡️ [剧烈行情冲击刹车] 近 30 分钟 ETH 振幅 {price_move_30m_pct*100:.1f}% >= 8%，暂停重开 LP，锁死 1:1 零无常损失对冲态。"
+                f"🛡️ [剧烈行情冲击刹车] 近 30m 振幅 {price_move_30m_pct*100:.1f}% (>= 8%) 或 2h 振幅 {price_move_2h_pct*100:.1f}% (>= 12%)，暂停重开 LP，锁死 1:1 零无常损失对冲态。"
             )
         if decision.get("oor_hysteresis_hold") and not lp["in_range"]:
             logger.info(
@@ -1588,7 +1596,7 @@ class AutonomousHedgedLPBot:
             reduce_only = (current_szi < 0) if is_buy else False
             trade_sz = min(delta_eth, abs(current_szi)) if (is_buy and reduce_only) else abs(delta_eth)
             urgent_slip = max(self.max_slippage, 0.012) if (is_emergency or is_reducing_short) else None
-            use_maker_now = self.hl_maker_first and not is_emergency and not is_reducing_short
+            use_maker_now = self.hl_maker_first and not is_emergency and not (is_reducing_short and hl["margin_ratio"] >= 0.65)
             self.execute_hl_order(
                 is_buy,
                 trade_sz,
@@ -1823,6 +1831,7 @@ class AutonomousHedgedLPBot:
                     "last_trade_side": self.last_trade_side or "",
                     "shock_hold": bool(decision["shock_hold"]),
                     "price_move_30m_pct": round(price_move_30m_pct * 100, 2),
+                    "price_move_2h_pct": round(price_move_2h_pct * 100, 2),
                     "out_of_range_seconds": int(now_ts - self.out_of_range_since) if self.out_of_range_since else 0,
                     "out_of_range_confirm_sec": self.out_of_range_confirm_sec,
                     "recenters_24h": len(self.recenter_timestamps_24h),

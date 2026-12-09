@@ -468,9 +468,12 @@ class TestRiskEngine(unittest.TestCase):
             compute_waterfill_topup_allocation,
         )
 
-        # 1. 区间越窄 (Gamma 越陡) 或震荡次数增多时，自动拉宽目标阈值防止高频锯齿磨损
+        # 1. 区间越窄 (Gamma 越陡) 调仓门槛必须同步收紧防止扛单放大 LVR；震荡次数增多时才施加阻尼防高频锯齿
         th_wide, _ = compute_adaptive_rebalance_threshold(
             total_portfolio_usd=1575.0, lp_val_usd=1050.0, config_value="auto", lp_range_width_pct=0.11, trades_24h=2
+        )
+        th_7pct, _ = compute_adaptive_rebalance_threshold(
+            total_portfolio_usd=1575.0, lp_val_usd=1050.0, config_value="auto", lp_range_width_pct=0.07, trades_24h=2
         )
         th_narrow, _ = compute_adaptive_rebalance_threshold(
             total_portfolio_usd=1575.0, lp_val_usd=1050.0, config_value="auto", lp_range_width_pct=0.06, trades_24h=2
@@ -478,9 +481,11 @@ class TestRiskEngine(unittest.TestCase):
         th_chop, _ = compute_adaptive_rebalance_threshold(
             total_portfolio_usd=1575.0, lp_val_usd=1050.0, config_value="auto", lp_range_width_pct=0.07, trades_24h=10
         )
-        self.assertAlmostEqual(th_wide, 89.25, places=1)
-        self.assertGreater(th_narrow, 150.0)
-        self.assertGreater(th_chop, th_narrow)
+        self.assertAlmostEqual(th_narrow, 50.92, places=1)
+        self.assertAlmostEqual(th_wide, 69.3, places=1)
+        self.assertLess(th_narrow, th_7pct)
+        self.assertLess(th_7pct, th_wide)
+        self.assertGreater(th_chop, th_7pct)
 
         # 2. 比例变化或真实杠杆升高时，HL 全仓杠杆自动适配 3x/4x/5x，避免误触发保证金报警
         lev_std, _ = compute_adaptive_hl_cross_leverage("auto", hedged_pct=68.0, margin_pct=32.0, notional_leverage=1.45)
@@ -850,6 +855,102 @@ class TestRiskEngine(unittest.TestCase):
         finally:
             if injected_stub:
                 sys.modules.pop("web3", None)
+
+    def test_extreme_storm_shield_2h_shock_freeze_and_oor_delta_cap(self):
+        from unittest.mock import patch
+        from risk_engine import fetch_adaptive_eth_range_bounds
+
+        # 1. 极端高波动风暴 (>= 105% 年化波动率)：turbo 自动触发 ±10% 风暴护盾
+        storm_closes = [1500.0 * (1.035 if i % 2 == 0 else 0.965) for i in range(42)]
+        pct_storm, reason_storm = compute_adaptive_eth_range_from_candles(_make_candles(storm_closes, 0.025), "auto", profile="turbo")
+        self.assertEqual(pct_storm, 0.10)
+        self.assertIn("风暴护盾", reason_storm)
+
+        # 2. 高波动 (>=90%) 叠加负资金费率 (-12% <= -10%)：自动切 yield 宽带降低倒贴+重开双杀
+        with patch("risk_engine._fetch_eth_candles_with_fallback", return_value=(_make_candles(storm_closes, 0.012), "Test")):
+            guarded_hi_vol = fetch_adaptive_eth_range_bounds(
+                "auto", profile="turbo", annual_funding_pct=-12.0, funding_guard_enabled=True
+            )
+            self.assertEqual(guarded_hi_vol["sym_pct"], 0.14)
+            self.assertIn("高波+负费率双防", guarded_hi_vol["reason"])
+
+        # 3. 2 小时缓步暴涨/暴跌 (>= 12%) 即使 30m < 8% 也触发剧烈冲击刹车
+        d_2h_shock = evaluate_autonomous_risk(
+            now_ts=2000.0,
+            lp_in_range=False,
+            lp_val_usd=1000.0,
+            delta_usd=0.0,
+            effective_threshold_usd=55.0,
+            stable_present=False,
+            stable_in_range=True,
+            stable_price=1.0,
+            price_divergence=0.002,
+            margin_ratio=0.40,
+            arb_idle_usdc=40.0,
+            out_of_range_since=1000.0,
+            stable_oor_since=None,
+            severe_depeg_streak=0,
+            severe_div_since=None,
+            last_recenter_ts=0.0,
+            recenter_count_24h=0,
+            last_trade_ts=0.0,
+            trades_24h_count=0,
+            price_move_30m_pct=0.03,
+            price_move_2h_pct=0.13,
+        )
+        self.assertTrue(d_2h_shock["shock_hold"])
+        self.assertFalse(d_2h_shock["recenter_eth"])
+
+        # 4. 出圈等待重开期间：小偏差 (< 8.5% LP) 暂缓防抵消，但大偏差 (>= max(1.45*th, 8.5% LP)) 绝不扛单
+        d_oor_small = evaluate_autonomous_risk(
+            now_ts=1300.0,
+            lp_in_range=False,
+            lp_val_usd=1000.0,
+            delta_usd=65.0,
+            effective_threshold_usd=55.0,
+            stable_present=False,
+            stable_in_range=True,
+            stable_price=1.0,
+            price_divergence=0.002,
+            margin_ratio=0.45,
+            arb_idle_usdc=40.0,
+            out_of_range_since=1000.0,
+            stable_oor_since=None,
+            severe_depeg_streak=0,
+            severe_div_since=None,
+            last_recenter_ts=0.0,
+            recenter_count_24h=0,
+            last_trade_ts=0.0,
+            trades_24h_count=0,
+            oor_edge_distance_pct=0.008,
+        )
+        self.assertTrue(d_oor_small["pre_recenter_hold"])
+        self.assertEqual(d_oor_small["hedge_action"], "NONE")
+
+        d_oor_large = evaluate_autonomous_risk(
+            now_ts=1300.0,
+            lp_in_range=False,
+            lp_val_usd=1000.0,
+            delta_usd=105.0,
+            effective_threshold_usd=55.0,
+            stable_present=False,
+            stable_in_range=True,
+            stable_price=1.0,
+            price_divergence=0.002,
+            margin_ratio=0.45,
+            arb_idle_usdc=40.0,
+            out_of_range_since=1000.0,
+            stable_oor_since=None,
+            severe_depeg_streak=0,
+            severe_div_since=None,
+            last_recenter_ts=0.0,
+            recenter_count_24h=0,
+            last_trade_ts=0.0,
+            trades_24h_count=0,
+            oor_edge_distance_pct=0.008,
+        )
+        self.assertFalse(d_oor_large["pre_recenter_hold"])
+        self.assertEqual(d_oor_large["hedge_action"], "NORMAL")
 
 
 if __name__ == "__main__":

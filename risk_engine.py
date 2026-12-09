@@ -45,11 +45,11 @@ def compute_adaptive_eth_range_from_candles(
 
     prof = (profile or "turbo").strip().lower()
     if prof == "conservative":
-        calm_w, normal_w, wide_w, prof_tag = 0.12, 0.15, 0.20, "保守"
+        calm_w, normal_w, wide_w, storm_w, prof_tag = 0.12, 0.15, 0.20, 0.20, "保守"
     elif prof == "yield":
-        calm_w, normal_w, wide_w, prof_tag = 0.06, 0.09, 0.14, "均衡增效"
+        calm_w, normal_w, wide_w, storm_w, prof_tag = 0.06, 0.09, 0.14, 0.14, "均衡增效"
     else:
-        calm_w, normal_w, wide_w, prof_tag = 0.05, 0.06, 0.07, "极速集中"
+        calm_w, normal_w, wide_w, storm_w, prof_tag = 0.05, 0.06, 0.07, 0.10, "极速集中"
 
     if not candles or len(candles) < 6:
         return normal_w, f"默认{prof_tag} ±{round(normal_w * 100, 1):g}%（K 线样本不足）"
@@ -88,6 +88,8 @@ def compute_adaptive_eth_range_from_candles(
         # 默认以 4h K 线折算年化波动率 (365 * 6 = 2190 根/年)
         annual_vol_pct = math.sqrt(var) * math.sqrt(365.0 * 6.0) * 100.0
 
+    if storm_w > wide_w and (annual_vol_pct >= 105.0 or (amplitude_pct >= 30.0 and annual_vol_pct >= 65.0)):
+        return storm_w, f"极端风暴护盾({prof_tag})临时放宽至 ±{round(storm_w * 100, 1):g}% 降LVR与重开损耗 (7d振幅 {amplitude_pct:.1f}% / 年化波动 {annual_vol_pct:.0f}%)"
     if amplitude_pct >= 16.0 or annual_vol_pct >= 75.0:
         return wide_w, f"高波动({prof_tag})放宽至 ±{round(wide_w * 100, 1):g}% (7d振幅 {amplitude_pct:.1f}% / 年化波动 {annual_vol_pct:.0f}%)"
     if amplitude_pct <= 9.0 and annual_vol_pct < 55.0:
@@ -305,6 +307,17 @@ def fetch_adaptive_eth_range_bounds(
     candles, src_tag = _fetch_eth_candles_with_fallback()
     if len(candles) >= 6:
         res = compute_asymmetric_eth_range_from_candles(candles, "auto", profile=prof)
+        if (
+            funding_guard_enabled
+            and prof == "turbo"
+            and annual_funding_pct is not None
+            and float(annual_funding_pct) <= -10.0
+            and float(res.get("annual_vol_pct", 0.0)) >= 90.0
+        ):
+            res = compute_asymmetric_eth_range_from_candles(candles, "auto", profile="yield")
+            funding_guard_note = (
+                f" [高波+负费率双防({float(annual_funding_pct):.1f}% / Vol {res['annual_vol_pct']:.0f}%): 自动切均衡宽带保利润]"
+            )
         suffix = f" [{src_tag}]" if src_tag else ""
         res["reason"] = f"{res['reason']}{suffix}{funding_guard_note}"
         return res
@@ -379,10 +392,15 @@ def compute_adaptive_rebalance_threshold(
         except ValueError:
             pass
 
-    lp_pct_ratio = 0.085
     if lp_range_width_pct is not None and lp_range_width_pct > 0:
         clamped_w = max(0.035, min(0.25, float(lp_range_width_pct)))
-        lp_pct_ratio = max(0.065, min(0.155, 0.085 * (0.11 / clamped_w)))
+        # 区间越窄 Gamma 越陡，调仓门槛必须同步收紧 (~4.5%~6.6% LP) 防止单边行情滞后扛单放大 LVR；
+        # 区间越宽 Gamma 越平缓，适度放宽至 ~7.0%~8.5% LP 节省换手费率（震荡去噪交给防锯齿滞后与 Maker 挂单）
+        lp_pct_ratio = max(0.045, min(0.085, 0.045 + (clamped_w - 0.05) * 0.35))
+        has_width = True
+    else:
+        lp_pct_ratio = 0.085
+        has_width = False
 
     damping = 1.0
     if trades_24h >= 6:
@@ -394,7 +412,10 @@ def compute_adaptive_rebalance_threshold(
 
     base_auto = max(10.5 + safe_total * 0.015, safe_lp * lp_pct_ratio * damping * funding_damping)
     if safe_lp > 0:
-        max_cap_ratio = 0.19 if funding_damping > 1.0 else 0.17
+        if has_width:
+            max_cap_ratio = 0.12 if funding_damping > 1.0 else 0.10
+        else:
+            max_cap_ratio = 0.19 if funding_damping > 1.0 else 0.17
         lp_cap = max(11.0, safe_lp * max_cap_ratio)
         effective = round(max(11.0, min(base_auto, lp_cap)), 2)
     else:
@@ -771,6 +792,8 @@ def evaluate_autonomous_risk(
     margin_rescue_ratio: float = 0.68,
     margin_emergency_ratio: float = 0.78,
     shock_freeze_move_pct: float = 0.08,
+    price_move_2h_pct: float = 0.0,
+    shock_freeze_2h_move_pct: float = 0.12,
     oor_edge_distance_pct: Optional[float] = None,
     oor_hysteresis_pct: float = 0.003,
 ) -> Dict[str, Any]:
@@ -856,8 +879,11 @@ def evaluate_autonomous_risk(
         if rescue_deposit_usdc < 10.0:
             rescue_deposit_usdc = 0.0
 
-    # 6. 暴涨暴跌剧烈冲击刹车：30分钟内剧烈波动 >= 8% 时暂停重开 LP，锁死零无常损失对冲态
-    shock_hold = price_move_30m_pct >= shock_freeze_move_pct
+    # 6. 暴涨暴跌剧烈冲击刹车：30分钟振幅 >= 8% 或 2小时振幅 >= 12% 时暂停重开 LP，锁死零无常损失对冲态
+    shock_hold = (
+        price_move_30m_pct >= shock_freeze_move_pct
+        or price_move_2h_pct >= shock_freeze_2h_move_pct
+    )
 
     # 7. 自动重开判断（ETH 池 & 稳定币池）
     recenter_cooldown_ok = last_recenter_ts <= 0.0 or (now_ts - last_recenter_ts) >= recenter_cooldown_sec
@@ -930,13 +956,14 @@ def evaluate_autonomous_risk(
         and (liq_distance_pct is None or liq_distance_pct > 0.32)
     )
 
+    oor_defer_cap_usd = max(effective_threshold_usd * 1.45, lp_val_usd * 0.085)
     if not recenter_eth and price_divergence <= effective_div_limit:
         if delta_usd >= required_threshold_usd or is_urgent:
-            if recenter_imminent and not is_urgent:
+            if recenter_imminent and not is_urgent and delta_usd < oor_defer_cap_usd:
                 pre_recenter_hold = True
                 anti_whipsaw_hold = True
                 anti_whipsaw_reason = (
-                    f"即将自动重开新区间（剩 {int(oor_remaining_sec)}s），暂缓常规对冲避免重开时反向平仓双重磨损"
+                    f"即将自动重开新区间（剩 {int(oor_remaining_sec)}s），暂缓小额对冲避免重开时反向平仓双重磨损"
                 )
             else:
                 next_pending_hedge_since = pending_hedge_since if pending_hedge_since is not None else now_ts

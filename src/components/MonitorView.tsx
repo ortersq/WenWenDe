@@ -274,7 +274,7 @@ export function MonitorView({
                 ? '自适应 ±12%~±20%(保守)'
                 : prof === 'yield'
                   ? '自适应 ±6%~±14%(均衡)'
-                  : '自适应 ±5%~±7%(极速集中)'
+                  : '自适应 ±5%~±7%(极速·风暴±10%护盾)'
               : `固定 ±${Number(((Number(cfg.ethRangePct) || 0.06) * 100).toFixed(1))}%`;
             const confirmMins = Math.max(1, Math.round((cfg.outOfRangeConfirmSeconds ?? 600) / 60));
             const rescuePct = Math.round((cfg.autoMarginRescueRatio ?? 0.68) * 100);
