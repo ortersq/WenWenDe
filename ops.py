@@ -56,6 +56,7 @@ from risk_engine import (
     resolve_idle_reserve_config,
     compute_adaptive_idle_reserve_usd,
     compute_waterfill_topup_allocation,
+    compute_topup_capital_adjustment,
 )
 
 logging.basicConfig(
@@ -380,7 +381,9 @@ def unwind_all_to_usdc(emergency: bool = False) -> Dict[str, Any]:
     }
 
 
-def _topup_existing_positions(ctx: Dict[str, Any], stable_id: int, eth_id: int) -> None:
+def _topup_existing_positions(
+    ctx: Dict[str, Any], stable_id: int, eth_id: int, internal_redeploy_usd: float = 0.0
+) -> None:
     """当双池已在运行且钱包/账户新增投入 USDC 或调整分配比例时，自动维护 Gas 与自适应备用金，再按缺口优先比例原地追加"""
     dry_run = ctx["dry_run"]
     w3: Web3 = ctx["w3"]
@@ -433,6 +436,37 @@ def _topup_existing_positions(ctx: Dict[str, Any], stable_id: int, eth_id: int) 
         except Exception:
             stable_det = None
 
+    eth_det = get_uniswap_position_details(w3, eth_id)
+    deployed_eth_val = (
+        (eth_det["amount0"] if eth_det["token0"] == ARB_WETH else eth_det["amount1"]) * mark_px
+        + (eth_det["amount1"] if eth_det["token0"] == ARB_WETH else eth_det["amount0"])
+    )
+
+    user_state = info.user_state(hl_main_addr)
+    hl_val = float(user_state["marginSummary"]["accountValue"])
+    hl_withdrawable = float(user_state.get("withdrawable", 0.0))
+    cur_szi = 0.0
+    for p in user_state.get("assetPositions", []):
+        pos = p.get("position", {})
+        if pos.get("coin") == "ETH":
+            cur_szi = float(pos.get("szi", 0.0))
+            break
+
+    usdc_raw, usdc_dec = get_erc20_balance(w3, ARB_USDC, arb_account.address)
+    arb_usdc = usdc_raw / (10 ** usdc_dec)
+    usdt_pre_raw, usdt_pre_dec = get_erc20_balance(w3, ARB_USDT, arb_account.address)
+    weth_pre_raw, weth_pre_dec = get_erc20_balance(w3, ARB_WETH, arb_account.address)
+    pre_arb_usdc = arb_usdc
+    pre_stable_val = deployed_stable_val
+    pre_total_portfolio_est = (
+        deployed_stable_val
+        + deployed_eth_val
+        + hl_val
+        + arb_usdc
+        + (usdt_pre_raw / (10 ** usdt_pre_dec))
+        + ((weth_pre_raw / (10 ** weth_pre_dec)) * mark_px)
+    )
+
     # 若配比已去掉稳健池 (0%) 且链上仍有旧稳健池，先自动撤出并换回 USDC 集中投入主策略
     if stable_pct <= 0 and stable_id > 0 and stable_det is not None and not dry_run:
         logger.info(f"🧹 检测到稳健池配比已设为 0%，自动撤出旧稳健池 #{stable_id} 并合并资金进 ETH 主池...")
@@ -455,37 +489,30 @@ def _topup_existing_positions(ctx: Dict[str, Any], stable_id: int, eth_id: int) 
         stable_id = 0
         stable_det = None
         deployed_stable_val = 0.0
+        usdc_raw, usdc_dec = get_erc20_balance(w3, ARB_USDC, arb_account.address)
+        arb_usdc = usdc_raw / (10 ** usdc_dec)
 
-    eth_det = get_uniswap_position_details(w3, eth_id)
-    deployed_eth_val = (
-        (eth_det["amount0"] if eth_det["token0"] == ARB_WETH else eth_det["amount1"]) * mark_px
-        + (eth_det["amount1"] if eth_det["token0"] == ARB_WETH else eth_det["amount0"])
-    )
-
-    user_state = info.user_state(hl_main_addr)
-    hl_val = float(user_state["marginSummary"]["accountValue"])
-    hl_withdrawable = float(user_state.get("withdrawable", 0.0))
-    cur_szi = 0.0
-    for p in user_state.get("assetPositions", []):
-        pos = p.get("position", {})
-        if pos.get("coin") == "ETH":
-            cur_szi = float(pos.get("szi", 0.0))
-            break
-
-    usdc_raw, usdc_dec = get_erc20_balance(w3, ARB_USDC, arb_account.address)
-    arb_usdc = usdc_raw / (10 ** usdc_dec)
     arb_gas_usd = (w3.eth.get_balance(arb_account.address) / 1e18) * mark_px
 
-    # 读取上一次记录的闲置 USDC 与初始本金基准（防止把原本预留的备用金当成新充值重复累加或花光）
+    # 读取上一次记录的闲置 USDC、稳健池与总资产基准（精准剥离内部撤池与 HL 跨链调仓，绝不误加本金）
     prev_idle_usdc = 0.0
+    prev_total_portfolio = 0.0
+    prev_stable_val_state = 0.0
+    had_prev_state = False
     try:
         import json
         if os.path.exists("bot_state.json"):
             with open("bot_state.json", "r", encoding="utf-8") as bf:
                 prev_state = json.load(bf)
+                had_prev_state = isinstance(prev_state, dict) and isinstance(prev_state.get("pnl"), dict)
                 prev_idle_usdc = float(prev_state.get("pnl", {}).get("arb_idle_usdc", 0.0) or 0.0)
+                prev_total_portfolio = float(prev_state.get("pnl", {}).get("total_portfolio_usd", 0.0) or 0.0)
+                prev_stable_val_state = float((prev_state.get("stable_pool") or {}).get("value_usd", 0.0) or 0.0)
     except Exception:
         prev_idle_usdc = 0.0
+        prev_total_portfolio = 0.0
+        prev_stable_val_state = 0.0
+        had_prev_state = False
 
     old_init = float(os.getenv("INITIAL_CAPITAL_USD", "0") or "0")
     total_portfolio_est = deployed_stable_val + deployed_eth_val + hl_val + arb_usdc
@@ -699,14 +726,33 @@ def _topup_existing_positions(ctx: Dict[str, Any], stable_id: int, eth_id: int) 
             if not dry_run:
                 update_env_file({"ETH_USDC_NFT_ID": str(active_eth_id)})
 
-    # 4. 精确累加 INITIAL_CAPITAL_USD 基准（扣除转成 Gas ETH 的开销、避免把原有备用金重复累加）
+    # 4. 精准更新 INITIAL_CAPITAL_USD 基准（剥离撤池/HL调仓等内部资金流转，仅对外部真实入金累加）
     if not dry_run:
-        newly_deposited_idle = max(0.0, min(arb_usdc, reserves["reserve_usdc_usd"]) - prev_idle_usdc)
-        net_added = round(max(0.0, deployable_usdc + newly_deposited_idle + kept_in_hl_usd), 2)
-        new_init = round(old_init + net_added, 2) if old_init > 0 else round(total_portfolio_est - actual_gas_spent, 2)
-        update_env_file({"INITIAL_CAPITAL_USD": f"{new_init:.2f}"})
-        os.environ["INITIAL_CAPITAL_USD"] = f"{new_init:.2f}"
-        logger.info(f"💾 已更新初始本金基准 INITIAL_CAPITAL_USD: ${old_init:.2f} -> ${new_init:.2f}")
+        cap_adj = compute_topup_capital_adjustment(
+            old_init_usd=old_init,
+            pre_total_portfolio_usd=pre_total_portfolio_est,
+            prev_total_portfolio_usd=prev_total_portfolio,
+            pre_arb_usdc=pre_arb_usdc,
+            prev_arb_idle_usdc=prev_idle_usdc,
+            internal_redeploy_usd=internal_redeploy_usd,
+            reserve_usdc_usd=reserves["reserve_usdc_usd"],
+            actual_gas_spent_usd=actual_gas_spent,
+            had_prev_state=had_prev_state,
+            prev_stable_val_usd=prev_stable_val_state,
+            pre_stable_val_usd=pre_stable_val,
+        )
+        new_init = cap_adj["new_init_usd"]
+        if abs(new_init - old_init) >= 0.01 or old_init <= 0.0:
+            update_env_file({"INITIAL_CAPITAL_USD": f"{new_init:.2f}"})
+            os.environ["INITIAL_CAPITAL_USD"] = f"{new_init:.2f}"
+            logger.info(
+                f"💾 已更新初始本金基准 INITIAL_CAPITAL_USD: ${old_init:.2f} -> ${new_init:.2f} "
+                f"(外部净增 ${cap_adj['gross_external_added_usd']:.2f} - 补充Gas ${actual_gas_spent:.2f})"
+            )
+        else:
+            logger.info(
+                f"ℹ️ 本次补投/合并为内部存量资金重分配，维持初始本金基准 INITIAL_CAPITAL_USD=${old_init:.2f} 不变"
+            )
 
     # 5. 对齐 Hyperliquid ETH 空单
     lp_now = get_uniswap_position_details(w3, active_eth_id)

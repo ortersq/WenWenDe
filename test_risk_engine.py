@@ -600,6 +600,68 @@ class TestRiskEngine(unittest.TestCase):
         )
         self.assertEqual(d_oor_close["hedge_action"], "NORMAL")
 
+    def test_topup_capital_adjustment_excludes_internal_reallocations(self):
+        from risk_engine import compute_topup_capital_adjustment
+
+        # 1. 自动撤出旧稳健池 ($153.62) 触发按比例重分配 -> 本金基准必须保持 $1576.94 不变
+        r_unwind = compute_topup_capital_adjustment(
+            old_init_usd=1576.94,
+            pre_total_portfolio_usd=1575.00,
+            prev_total_portfolio_usd=1575.22,
+            pre_arb_usdc=194.00,
+            prev_arb_idle_usdc=40.32,
+            internal_redeploy_usd=153.62,
+            reserve_usdc_usd=39.38,
+            actual_gas_spent_usd=0.0,
+            had_prev_state=True,
+            prev_stable_val_usd=153.62,
+            pre_stable_val_usd=0.0,
+        )
+        self.assertEqual(r_unwind["net_added_usd"], 0.0)
+        self.assertAlmostEqual(r_unwind["new_init_usd"], 1576.94)
+
+        # 2. 即使重启或状态滞后导致 internal_redeploy_usd 未传，只要总资产未真正跳增且稳健池从有到无，也不误加本金
+        r_unwind_inferred = compute_topup_capital_adjustment(
+            old_init_usd=1576.94,
+            pre_total_portfolio_usd=1574.90,
+            prev_total_portfolio_usd=1575.22,
+            pre_arb_usdc=194.00,
+            prev_arb_idle_usdc=40.32,
+            internal_redeploy_usd=0.0,
+            had_prev_state=True,
+            prev_stable_val_usd=153.62,
+            pre_stable_val_usd=0.0,
+        )
+        self.assertEqual(r_unwind_inferred["net_added_usd"], 0.0)
+        self.assertAlmostEqual(r_unwind_inferred["new_init_usd"], 1576.94)
+
+        # 3. 真实向 Arbitrum 钱包转入 $500 USDC（其中 $4 自动补 Gas）-> 净累加 $496
+        r_arb_deposit = compute_topup_capital_adjustment(
+            old_init_usd=1576.94,
+            pre_total_portfolio_usd=2075.22,
+            prev_total_portfolio_usd=1575.22,
+            pre_arb_usdc=540.32,
+            prev_arb_idle_usdc=40.32,
+            actual_gas_spent_usd=4.0,
+            had_prev_state=True,
+        )
+        self.assertAlmostEqual(r_arb_deposit["net_added_usd"], 496.0)
+        self.assertAlmostEqual(r_arb_deposit["new_init_usd"], 2072.94)
+
+        # 4. 真实直接向 Hyperliquid 充入 $300 USDC -> 识别跨链总净值跳增，净累加 $300
+        r_hl_deposit = compute_topup_capital_adjustment(
+            old_init_usd=1576.94,
+            pre_total_portfolio_usd=1875.22,
+            prev_total_portfolio_usd=1575.22,
+            pre_arb_usdc=40.32,
+            prev_arb_idle_usdc=40.32,
+            actual_gas_spent_usd=0.0,
+            had_prev_state=True,
+        )
+        self.assertAlmostEqual(r_hl_deposit["net_added_usd"], 300.0)
+        self.assertAlmostEqual(r_hl_deposit["new_init_usd"], 1876.94)
+
 
 if __name__ == "__main__":
     unittest.main()
+

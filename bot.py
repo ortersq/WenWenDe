@@ -195,6 +195,7 @@ class AutonomousHedgedLPBot:
         self.last_stable_compound_ts: float = 0.0
         self.last_sweep_ts: float = 0.0
         self.last_auto_topup_ts: float = 0.0
+        self.pending_internal_redeploy_usd: float = 0.0
         self.last_history_append_ts: float = 0.0
         self.emergency_halted: bool = False
         self._hl_lev_synced: bool = False
@@ -760,6 +761,7 @@ class AutonomousHedgedLPBot:
             return False
         old_id = self.stable_nft_id
         logger.info(f"🧹 [策略升级合并] 稳健池配比已设为 0%，正在自动撤出旧稳健池 #{old_id} 以便集中投入 ETH 主池与 HL 保证金...")
+        usdc_before_raw, usdc_dec = get_erc20_balance(self.w3, ARB_USDC, self.arb_account.address)
         close_and_collect_position(self.w3, self.arb_account, old_id, dry_run=False)
 
         usdt_raw, usdt_dec = get_erc20_balance(self.w3, ARB_USDT, self.arb_account.address)
@@ -780,12 +782,16 @@ class AutonomousHedgedLPBot:
                 except Exception as sw_err:
                     logger.warning(f"⚠️ 合并稳健池时 USDT0 -> USDC 换币提示: {sw_err}")
 
+        usdc_after_raw, _ = get_erc20_balance(self.w3, ARB_USDC, self.arb_account.address)
+        recovered_usdc = max(0.0, (usdc_after_raw - usdc_before_raw) / (10 ** usdc_dec))
+        self.pending_internal_redeploy_usd += recovered_usdc
+
         update_env_file({"USDC_USDT_NFT_ID": ""})
         os.environ["USDC_USDT_NFT_ID"] = ""
         self.stable_nft_id = 0
         self.stable_oor_since = None
         send_tg(
-            f"🧹 <b>已自动撤出旧稳健池 #{old_id} 并合并资金</b>\n"
+            f"🧹 <b>已自动撤出旧稳健池 #{old_id} 并合并资金 (${recovered_usdc:.2f})</b>\n"
             f"当前配比为 {self.alloc_stable_pct:g}/{self.alloc_hedged_pct:g}/{self.alloc_hl_margin_pct:g}，资金将自动集中至 ETH 主池与 HL 保证金。"
         )
         return True
@@ -1314,7 +1320,13 @@ class AutonomousHedgedLPBot:
                     f"自动按 {self.alloc_stable_pct:g}/{self.alloc_hedged_pct:g}/{self.alloc_hl_margin_pct:g} 缺口补投并更新本金基准..."
                 )
                 ctx = _build_clients()
-                _topup_existing_positions(ctx, self.stable_nft_id, self.eth_usdc_nft_id)
+                _topup_existing_positions(
+                    ctx,
+                    self.stable_nft_id,
+                    self.eth_usdc_nft_id,
+                    internal_redeploy_usd=self.pending_internal_redeploy_usd,
+                )
+                self.pending_internal_redeploy_usd = 0.0
                 self.last_auto_topup_ts = now_ts
                 self.reload_config_from_env(force=True)
                 send_tg(

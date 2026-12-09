@@ -739,3 +739,71 @@ def evaluate_autonomous_risk(
         "severe_depeg_streak": next_depeg_streak,
         "severe_div_since": next_severe_div_since,
     }
+
+
+def compute_topup_capital_adjustment(
+    *,
+    old_init_usd: float,
+    pre_total_portfolio_usd: float,
+    prev_total_portfolio_usd: float = 0.0,
+    pre_arb_usdc: float = 0.0,
+    prev_arb_idle_usdc: float = 0.0,
+    internal_redeploy_usd: float = 0.0,
+    reserve_usdc_usd: float = 40.0,
+    actual_gas_spent_usd: float = 0.0,
+    had_prev_state: bool = False,
+    prev_stable_val_usd: float = 0.0,
+    pre_stable_val_usd: float = 0.0,
+) -> Dict[str, float]:
+    """区分外部真实新入金与内部资金重分配（如撤出旧稳健池 / HL 跨链回流），精准更新 INITIAL_CAPITAL_USD"""
+    safe_old_init = max(0.0, float(old_init_usd or 0.0))
+    safe_pre_total = max(0.0, float(pre_total_portfolio_usd or 0.0))
+    safe_prev_total = max(0.0, float(prev_total_portfolio_usd or 0.0))
+    safe_pre_usdc = max(0.0, float(pre_arb_usdc or 0.0))
+    safe_prev_usdc = max(0.0, float(prev_arb_idle_usdc or 0.0))
+    safe_internal = max(0.0, float(internal_redeploy_usd or 0.0))
+    safe_reserve = max(0.0, float(reserve_usdc_usd or 0.0))
+    safe_gas = max(0.0, float(actual_gas_spent_usd or 0.0))
+    safe_prev_stable = max(0.0, float(prev_stable_val_usd or 0.0))
+    safe_pre_stable = max(0.0, float(pre_stable_val_usd or 0.0))
+
+    if safe_old_init <= 0.0:
+        new_init = round(max(10.0, safe_pre_total - safe_gas), 2)
+        return {
+            "gross_external_added_usd": round(safe_pre_total, 2),
+            "net_added_usd": new_init,
+            "new_init_usd": new_init,
+        }
+
+    # 若旧稳健池刚刚在同周期或重启间隙被撤回钱包且尚未写入新状态，剔除该笔内部回收款
+    inferred_unwound_stable = safe_prev_stable if (safe_prev_stable > 0.0 and safe_pre_stable <= 1.0) else 0.0
+    unwound_credit = max(safe_internal, inferred_unwound_stable)
+
+    if had_prev_state:
+        wallet_inflow = max(0.0, (safe_pre_usdc - safe_prev_usdc) - unwound_credit)
+        portfolio_inflow = max(0.0, safe_pre_total - safe_prev_total) if safe_prev_total > 0.0 else wallet_inflow
+
+        if wallet_inflow >= 10.0:
+            # 若总资产净增明显小于钱包增加额，说明资金来自内部旧池撤出或 HL 提回而非外部新入金
+            if safe_prev_total > 0.0 and portfolio_inflow < max(10.0, wallet_inflow * 0.35):
+                gross_added = 0.0
+            else:
+                gross_added = wallet_inflow
+        elif portfolio_inflow >= 20.0:
+            # 钱包无新增但总资产跳增（例如用户直接向 Hyperliquid 充值 USDC）
+            gross_added = portfolio_inflow
+        else:
+            gross_added = 0.0
+    else:
+        gross_added = max(0.0, (safe_pre_usdc - safe_reserve) - unwound_credit)
+        if gross_added < 10.0:
+            gross_added = 0.0
+
+    net_added = round(gross_added - safe_gas, 2)
+    new_init = round(max(10.0, safe_old_init + net_added), 2)
+    return {
+        "gross_external_added_usd": round(gross_added, 2),
+        "net_added_usd": net_added,
+        "new_init_usd": new_init,
+    }
+
