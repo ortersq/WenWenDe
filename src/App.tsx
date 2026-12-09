@@ -7,6 +7,7 @@ import type {
   ActionTaskState,
   AuthStateResponse,
   LiveHlResponse,
+  LogDiagnosticsReport,
   MarketCoin,
   MarketRange,
   MarketTrendResponse,
@@ -34,8 +35,15 @@ export default function App() {
   const [trendLoading, setTrendLoading] = useState<boolean>(false);
   const [trendError, setTrendError] = useState<string | null>(null);
 
+  const [diagDays, setDiagDays] = useState<3 | 7 | 14>(7);
+  const [customDiagnostics, setCustomDiagnostics] = useState<LogDiagnosticsReport | null>(null);
+  const [diagLoading, setDiagLoading] = useState<boolean>(false);
+  const [diagError, setDiagError] = useState<string | null>(null);
+
   const customHlAddressRef = useRef<string>('');
   customHlAddressRef.current = customHlAddress;
+  const diagDaysRef = useRef<3 | 7 | 14>(7);
+  diagDaysRef.current = diagDays;
   const hasLoadedStatusRef = useRef<boolean>(false);
   const statusFailureStreakRef = useRef<number>(0);
 
@@ -64,6 +72,8 @@ export default function App() {
     setLiveHl(null);
     setActionTask(null);
     setMarketTrend(null);
+    setCustomDiagnostics(null);
+    setDiagError(null);
     hasLoadedStatusRef.current = false;
     statusFailureStreakRef.current = 0;
     refreshAuthState();
@@ -101,6 +111,10 @@ export default function App() {
         if (statusSettled.status === 'fulfilled' && statusSettled.value.ok) {
           const statusData = (await statusSettled.value.json()) as ServerStatusResponse;
           setStatus(statusData);
+          if (diagDaysRef.current === 7) {
+            setCustomDiagnostics(null);
+            setDiagError(null);
+          }
           hasLoadedStatusRef.current = true;
           statusFailureStreakRef.current = 0;
           setError(null);
@@ -182,6 +196,49 @@ export default function App() {
       }
     },
     [authToken, handleLogout],
+  );
+
+  const fetchLogDiagnostics = useCallback(
+    async (days: 3 | 7 | 14) => {
+      if (!authToken) return;
+      setDiagLoading(true);
+      setDiagError(null);
+      try {
+        const res = await fetchWithNetworkRetry(
+          `/api/diagnostics/logs?days=${encodeURIComponent(String(days))}`,
+          {
+            headers: { Authorization: `Bearer ${authToken}` },
+            timeoutMs: 12000,
+            retries: 1,
+          },
+        );
+        if (res.status === 401) {
+          handleLogout();
+          return;
+        }
+        const payload = (await res.json().catch(() => null)) as
+          | (LogDiagnosticsReport & { error?: string })
+          | null;
+        if (!res.ok || !payload || !payload.summary) {
+          setDiagError(payload?.error || `日志诊断接口返回 ${res.status}`);
+          return;
+        }
+        setCustomDiagnostics(payload);
+      } catch (err) {
+        setDiagError(formatNetworkErrorMessage(err, '无法读取后端日志诊断报告'));
+      } finally {
+        setDiagLoading(false);
+      }
+    },
+    [authToken, handleLogout],
+  );
+
+  const handleSelectDiagDays = useCallback(
+    (days: 3 | 7 | 14) => {
+      setDiagDays(days);
+      fetchLogDiagnostics(days);
+    },
+    [fetchLogDiagnostics],
   );
 
   useEffect(() => {
@@ -406,6 +463,17 @@ export default function App() {
           onRefreshTrend={() => fetchMarketTrend(trendCoin, trendRange)}
           onDownloadDiagnostics={handleDownloadDiagnostics}
           onDownloadLogPart={handleDownloadLogPart}
+          logDiagnostics={
+            customDiagnostics && customDiagnostics.summary.days === diagDays
+              ? customDiagnostics
+              : diagDays === 7
+                ? status?.logDiagnostics ?? null
+                : customDiagnostics ?? status?.logDiagnostics ?? null
+          }
+          diagDays={diagDays}
+          diagLoading={diagLoading}
+          diagError={diagError}
+          onSelectDiagDays={handleSelectDiagDays}
         />
       </main>
 

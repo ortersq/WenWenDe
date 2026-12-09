@@ -30,7 +30,7 @@ test('analyzeMarketTrend detects uptrend and widens range on big rally', () => {
   const analysis = analyzeMarketTrend(makeCandles(prices, 0.01), 'ETH', '7d', 10.95);
   assert.equal(analysis.hasData, true);
   assert.equal(analysis.regime, '上升趋势');
-  assert.equal(analysis.recommendedRangePct, 0.11);
+  assert.equal(analysis.recommendedRangePct, 0.07);
   assert.ok(analysis.changePct > 20);
   assert.ok(analysis.emaFastLatest > analysis.emaSlowLatest);
 });
@@ -41,14 +41,14 @@ test('analyzeMarketTrend detects downtrend and tracks max drawdown', () => {
   assert.equal(analysis.regime, '下跌趋势');
   assert.ok(analysis.changePct < -15);
   assert.ok(analysis.maxDrawdownPct > 15);
-  assert.equal(analysis.recommendedRangePct, 0.11);
+  assert.equal(analysis.recommendedRangePct, 0.07);
 });
 
-test('analyzeMarketTrend detects calm range-bound market and recommends tighter ±4.5% fee band', () => {
+test('analyzeMarketTrend detects calm range-bound market and recommends tighter ±5% fee band', () => {
   const prices = Array.from({ length: 30 }, (_, i) => 1400 + Math.sin(i / 2) * 20);
   const analysis = analyzeMarketTrend(makeCandles(prices, 0.003), 'ETH', '7d', 10.95);
   assert.equal(analysis.regime, '区间震荡');
-  assert.equal(analysis.recommendedRangePct, 0.045);
+  assert.equal(analysis.recommendedRangePct, 0.05);
   assert.ok(analysis.amplitudePct < 9);
   assert.ok(analysis.strategyNotes.some((n) => n.includes('正收益')));
 });

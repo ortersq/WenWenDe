@@ -180,11 +180,29 @@ def full_autonomous_allocate() -> None:
             logger.error("❌ Arbitrum 钱包 ETH Gas 不足 0.0005 ETH（约 $1.2）。请先转入至少 $3~$5 ETH 作为链上交易手续费！")
             sys.exit(1)
 
+    # 读取并自动校准比例与全仓杠杆（默认集中高收益：0/68/32 + auto 3x~5x）
+    raw_st, raw_lp, raw_hl, alloc_migrated = resolve_alloc_pcts_config(
+        os.getenv("ALLOC_STABLE_PCT"),
+        os.getenv("ALLOC_HEDGED_LP_PCT"),
+        os.getenv("ALLOC_HL_MARGIN_PCT"),
+    )
+    stable_pct, hedged_pct, margin_pct, alloc_safety_note = validate_and_balance_alloc_pcts(raw_st, raw_lp, raw_hl)
+    if alloc_safety_note:
+        logger.warning(f"🛡️ [比例安全自适应] {alloc_safety_note}")
+    if (alloc_migrated or alloc_safety_note) and not dry_run and os.path.exists(".env"):
+        update_env_file(
+            {
+                "ALLOC_STABLE_PCT": f"{stable_pct:g}",
+                "ALLOC_HEDGED_LP_PCT": f"{hedged_pct:g}",
+                "ALLOC_HL_MARGIN_PCT": f"{margin_pct:g}",
+            }
+        )
+
     # 检查现有 NFT 是否已存在，并将已部署资产计入总资金（防止半途中断续跑时低估总资产）
     existing_stable_id = int(os.getenv("USDC_USDT_NFT_ID", "0") or "0")
     existing_eth_id = int(os.getenv("ETH_USDC_NFT_ID", "0") or "0")
 
-    need_stable_mint = True
+    need_stable_mint = stable_pct > 0.0
     deployed_stable_usd = 0.0
     if existing_stable_id > 0:
         try:
@@ -230,24 +248,6 @@ def full_autonomous_allocate() -> None:
     reserve_usdc_usd = reserves["reserve_usdc_usd"]
     deployable_capital = reserves["deployable_usd"]
 
-    # 读取并自动校准比例与全仓杠杆（稳健高利用率默认：10/60/30 + auto 3x~5x）
-    raw_st, raw_lp, raw_hl, alloc_migrated = resolve_alloc_pcts_config(
-        os.getenv("ALLOC_STABLE_PCT"),
-        os.getenv("ALLOC_HEDGED_LP_PCT"),
-        os.getenv("ALLOC_HL_MARGIN_PCT"),
-    )
-    stable_pct, hedged_pct, margin_pct, alloc_safety_note = validate_and_balance_alloc_pcts(raw_st, raw_lp, raw_hl)
-    if alloc_safety_note:
-        logger.warning(f"🛡️ [比例安全自适应] {alloc_safety_note}")
-    if (alloc_migrated or alloc_safety_note) and not dry_run and os.path.exists(".env"):
-        update_env_file(
-            {
-                "ALLOC_STABLE_PCT": f"{stable_pct:g}",
-                "ALLOC_HEDGED_LP_PCT": f"{hedged_pct:g}",
-                "ALLOC_HL_MARGIN_PCT": f"{margin_pct:g}",
-            }
-        )
-
     hl_cross_lev_cfg = os.getenv("HL_CROSS_LEVERAGE", "auto").strip() or "auto"
     hl_cross_lev, hl_lev_reason = compute_adaptive_hl_cross_leverage(
         hl_cross_lev_cfg, hedged_pct=hedged_pct, margin_pct=margin_pct
@@ -257,11 +257,16 @@ def full_autonomous_allocate() -> None:
     target_hedged_lp_usd = deployable_capital * (hedged_pct / 100.0)
     target_hl_margin_usd = deployable_capital * (margin_pct / 100.0)
 
+    stable_plan_line = (
+        f"   1. USDC/USDT 极窄区间 LP ({stable_pct:g}%): ${target_stable_usd:.2f}"
+        if stable_pct > 0
+        else "   1. USDC/USDT 稳健池 (0%): 已关闭，资金集中投入 ETH 主池与 HL 保证金"
+    )
     logger.info(
         f"📊 全自动资金分配计划 (账户总 USDC ≈ ${total_capital:.2f} | {hl_lev_reason}):\n"
         f"   0. 自动护盘预留 ({idle_reserve_reason}): Gas 补齐 ${gas_topup_plan_usd:.2f} + 钱包追保备用金 ${reserve_usdc_usd:.2f} USDC\n"
-        f"   1. USDC/USDT 极窄区间 LP ({stable_pct:g}%): ${target_stable_usd:.2f}\n"
-        f"   2. WETH/USDC 自适应宽区间对冲 LP ({hedged_pct:g}%): ${target_hedged_lp_usd:.2f}\n"
+        f"{stable_plan_line}\n"
+        f"   2. WETH/USDC 自适应集中对冲 LP ({hedged_pct:g}%): ${target_hedged_lp_usd:.2f}\n"
         f"   3. Hyperliquid 空单保证金 ({margin_pct:g}%): ${target_hl_margin_usd:.2f}"
     )
 
@@ -371,9 +376,9 @@ def full_autonomous_allocate() -> None:
         except Exception as gas_err:
             logger.warning(f"⚠️ 自动补齐 Arbitrum ETH Gas 提示（跳过并将继续部署）: {gas_err}")
 
-    # ================= 策略一：USDC/USDT 极窄区间 LP =================
+    # ================= 策略一：USDC/USDT 极窄区间 LP（若 ALLOC_STABLE_PCT=0 则跳过） =================
     stable_nft_id = existing_stable_id
-    if need_stable_mint:
+    if need_stable_mint and target_stable_usd >= 5.0:
         stable_range_pct = max(0.0002, min(0.005, float(os.getenv("STABLE_RANGE_PCT", "0.0004"))))
         logger.info("----------------------------------------------------------")
         logger.info(f"🛡️ [策略一] 开始部署 USDC/USDT 高密极窄区间 LP (${target_stable_usd:.2f}, ±{stable_range_pct*100:.2f}%)")
@@ -406,6 +411,9 @@ def full_autonomous_allocate() -> None:
         if not dry_run:
             update_env_file({"USDC_USDT_NFT_ID": str(stable_nft_id)})
             logger.info(f"💾 已自动保存 USDC_USDT_NFT_ID={stable_nft_id} 到 .env")
+    elif stable_pct <= 0 and not dry_run and existing_stable_id <= 0:
+        update_env_file({"USDC_USDT_NFT_ID": ""})
+        stable_nft_id = 0
 
     # ================= 策略二：WETH/USDC 自适应宽区间带对冲做市 LP =================
     eth_nft_id = existing_eth_id

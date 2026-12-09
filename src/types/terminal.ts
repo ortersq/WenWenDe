@@ -71,9 +71,14 @@ export interface BotStatePayload {
     };
     stable_range_pct?: number;
     auto_compound?: boolean;
+    auto_compound_min_usd?: number;
     auto_sweep_idle?: boolean;
     auto_recenter?: boolean;
     auto_black_swan_exit?: boolean;
+    anti_whipsaw_hold?: boolean;
+    anti_whipsaw_reason?: string;
+    required_threshold_usd?: number;
+    last_trade_side?: string;
     shock_hold?: boolean;
     price_move_30m_pct?: number;
     out_of_range_seconds?: number;
@@ -182,6 +187,79 @@ export interface TerminalAnalyticsPayload {
   pnlHistory: PnlAttributionPoint[];
 }
 
+export interface RecenterDiagnosticEvent {
+  ts: number;
+  timeLabel: string;
+  date: string;
+  kind: 'eth_recenter' | 'stable_recenter';
+  triggerReason: string;
+  oldNftId: number | null;
+  newNftId: number | null;
+  swapNotionalUsd: number;
+  hlAlignNotionalUsd: number;
+  collectedFeesUsd: number;
+  gasUsd: number;
+  gasEth: number;
+  slippageUsd: number;
+  totalWearUsd: number;
+  isEstimated: boolean;
+}
+
+export interface DailyNetReturnPoint {
+  date: string;
+  label: string;
+  dailyNetPnlUsd: number;
+  cumulativeNetPnlUsd: number;
+  activeEpochNetPnlUsd: number | null;
+  endingPortfolioUsd: number | null;
+  feeIncomeUsd: number;
+  recenterCount: number;
+  rebalanceCount: number;
+  recenterGasUsd: number;
+  recenterSlippageUsd: number;
+  recenterWearUsd: number;
+  hasData: boolean;
+}
+
+export interface LogDiagnosticsSummary {
+  days: number;
+  startDate: string;
+  endDate: string;
+  totalLogLines: number;
+  totalRecenters: number;
+  ethRecenters: number;
+  stableRecenters: number;
+  manualRestarts: number;
+  avgDailyRecenters: number;
+  avgRecenterIntervalHours: number | null;
+  recenterFrequencyLevel: 'low' | 'optimal' | 'high';
+  totalFeeIncomeUsd: number;
+  claimedCompoundFeesUsd: number;
+  recenterCollectedFeesUsd: number;
+  activeUnclaimedFeesUsd: number;
+  compoundCount: number;
+  totalRecenterGasUsd: number;
+  totalRecenterGasEth: number;
+  totalRecenterSlippageUsd: number;
+  totalRecenterWearUsd: number;
+  measuredRecenterCount: number;
+  estimatedRecenterCount: number;
+  totalHedgeTrades: number;
+  estimatedHedgeCostUsd: number;
+  periodNetPnlUsd: number;
+  activeEpochNetPnlUsd: number | null;
+  feeMinusRecenterWearUsd: number;
+  feeToWearRatio: number | null;
+}
+
+export interface LogDiagnosticsReport {
+  generatedAt: string;
+  summary: LogDiagnosticsSummary;
+  dailySeries: DailyNetReturnPoint[];
+  recenterEvents: RecenterDiagnosticEvent[];
+  insights: string[];
+}
+
 export interface ServerStatusResponse {
   serverTime: string;
   envExists: boolean;
@@ -191,6 +269,7 @@ export interface ServerStatusResponse {
   logs: string[];
   logMeta?: LogFileMeta;
   analytics?: TerminalAnalyticsPayload;
+  logDiagnostics?: LogDiagnosticsReport;
 }
 
 export interface LiveHlResponse {

@@ -18,6 +18,7 @@ import type {
   ActionName,
   ActionTaskState,
   LiveHlResponse,
+  LogDiagnosticsReport,
   MarketCoin,
   MarketRange,
   MarketTrendResponse,
@@ -26,6 +27,7 @@ import type {
 import { MarketTrendSection } from './MarketTrendSection';
 import { RebalanceFrequencyChart } from './RebalanceFrequencyChart';
 import { PnlAttributionChart } from './PnlAttributionChart';
+import { DailyNetReturnChart } from './DailyNetReturnChart';
 
 interface MonitorViewProps {
   status: ServerStatusResponse | null;
@@ -52,6 +54,11 @@ interface MonitorViewProps {
   onRefreshTrend: () => void;
   onDownloadDiagnostics: () => Promise<{ filename: string; sizeBytes: number }>;
   onDownloadLogPart: (part: number) => Promise<{ filename: string; sizeBytes: number }>;
+  logDiagnostics?: LogDiagnosticsReport | null;
+  diagDays: 3 | 7 | 14;
+  diagLoading: boolean;
+  diagError: string | null;
+  onSelectDiagDays: (days: 3 | 7 | 14) => void;
 }
 
 const ACTION_META: Record<
@@ -108,6 +115,11 @@ export function MonitorView({
   onRefreshTrend,
   onDownloadDiagnostics,
   onDownloadLogPart,
+  logDiagnostics,
+  diagDays,
+  diagLoading,
+  diagError,
+  onSelectDiagDays,
 }: MonitorViewProps) {
   const [addressError, setAddressError] = useState<string | null>(null);
   const [logFilter, setLogFilter] = useState<'all' | 'alerts'>('all');
@@ -261,18 +273,20 @@ export function MonitorView({
                 ? '自适应 ±12%~±20%(保守)'
                 : prof === 'yield'
                   ? '自适应 ±6%~±14%(均衡)'
-                  : '自适应 ±4.5%~±11%(极速)'
-              : `固定 ±${Number(((Number(cfg.ethRangePct) || 0.07) * 100).toFixed(1))}%`;
+                  : '自适应 ±5%~±7%(极速集中)'
+              : `固定 ±${Number(((Number(cfg.ethRangePct) || 0.06) * 100).toFixed(1))}%`;
             const confirmMins = Math.max(1, Math.round((cfg.outOfRangeConfirmSeconds ?? 600) / 60));
             const rescuePct = Math.round((cfg.autoMarginRescueRatio ?? 0.68) * 100);
             const exitPct = Math.round((cfg.autoMarginEmergencyRatio ?? 0.78) * 100);
             const oorSec = botState?.automation?.out_of_range_seconds ?? 0;
             const oorInfo = oorSec > 0 ? ` · 已出圈 ${oorSec}s/${confirmMins * 60}s` : '';
-            const compInfo = (cfg.autoCompound ?? true) ? ` · 满$${cfg.autoCompoundMinUsd ?? 3}复投` : '';
+            const compMin = botState?.automation?.auto_compound_min_usd ?? cfg.autoCompoundMinUsd ?? 8;
+            const compInfo = (cfg.autoCompound ?? true) ? ` · 满$${compMin}复投` : '';
             const sweepInfo = (cfg.autoSweepIdle ?? true) ? ' · 零钱归集' : '';
             const adaptInfo = (cfg.autoCapitalAdapt ?? true) ? ' · 本金/比例热适应' : '';
+            const whipsawInfo = ' · 震荡防锯齿缓冲';
             const shockInfo = botState?.automation?.shock_hold ? ' · 剧烈冲击已冻结重开(保本模式)' : '';
-            return `${rangeMode}${compInfo}${sweepInfo}${adaptInfo} · 出圈${confirmMins}分重开 · 追保${rescuePct}%/撤离${exitPct}%${oorInfo}${shockInfo}`;
+            return `${rangeMode}${whipsawInfo}${compInfo}${sweepInfo}${adaptInfo} · 出圈${confirmMins}分重开 · 追保${rescuePct}%/撤离${exitPct}%${oorInfo}${shockInfo}`;
           })(),
         },
       ]
@@ -368,7 +382,11 @@ export function MonitorView({
         </div>
 
         <div className="rounded-xl border border-slate-800 bg-slate-900 p-5">
-          <div className="text-xs text-slate-400">Uniswap V3 持仓 (ETH/USDC + 稳健池)</div>
+          <div className="text-xs text-slate-400">
+            {(cfg?.allocPcts.stable ?? 0) <= 0 && !stablePool?.nft_id
+              ? 'Uniswap V3 持仓 (ETH/USDC 主池)'
+              : 'Uniswap V3 持仓 (ETH/USDC + 稳健池)'}
+          </div>
           <div className="text-2xl font-bold text-slate-50 font-mono tabular-nums mt-2">
             {lpValUsd !== null || stableValUsd !== null
               ? `$${((lpValUsd ?? 0) + (stableValUsd ?? 0)).toFixed(2)}`
@@ -398,6 +416,15 @@ export function MonitorView({
       <RebalanceFrequencyChart
         analytics={status?.analytics}
         onJumpToLogs={() => document.getElementById('logs')?.scrollIntoView({ behavior: 'smooth' })}
+      />
+
+      {/* 后端日志诊断 · 自动重开频率、Gas/滑点磨损与每日净收益曲线 */}
+      <DailyNetReturnChart
+        report={logDiagnostics}
+        selectedDays={diagDays}
+        loading={diagLoading}
+        error={diagError}
+        onSelectDays={onSelectDiagDays}
       />
 
       {/* 一键策略调度与极端行情控制面板 */}
@@ -593,22 +620,24 @@ export function MonitorView({
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-800/80 font-mono tabular-nums text-xs sm:text-sm">
-              <tr>
-                <td className="py-3 pr-4 font-sans text-slate-200">
-                  策略一 · USDC/USDT 稳健池 {stablePool?.nft_id ? `(#${stablePool.nft_id})` : ''}
-                </td>
-                <td className="py-3 pr-4 text-slate-300">
-                  {stablePool?.nft_id
-                    ? `${stablePool.amount0 ?? 0} ${stablePool.sym0 ?? 'USDC'} + ${stablePool.amount1 ?? 0} ${stablePool.sym1 ?? 'USDT'} · ${stablePool.in_range ? '正常' : '偏离'}`
-                    : '暂无持仓数据'}
-                </td>
-                <td className="py-3 pr-4 text-right text-slate-100">
-                  {stableValUsd !== null ? `$${stableValUsd.toFixed(2)}` : '--'}
-                </td>
-                <td className="py-3 text-right text-emerald-400">
-                  {pnl?.stable_pool_fees_usd !== undefined ? `+$${pnl.stable_pool_fees_usd.toFixed(4)} 费` : '--'}
-                </td>
-              </tr>
+              {(Boolean(stablePool?.nft_id) || (cfg?.allocPcts.stable ?? 0) > 0) && (
+                <tr>
+                  <td className="py-3 pr-4 font-sans text-slate-200">
+                    策略一 · USDC/USDT 稳健池 {stablePool?.nft_id ? `(#${stablePool.nft_id})` : ''}
+                  </td>
+                  <td className="py-3 pr-4 text-slate-300">
+                    {stablePool?.nft_id
+                      ? `${stablePool.amount0 ?? 0} ${stablePool.sym0 ?? 'USDC'} + ${stablePool.amount1 ?? 0} ${stablePool.sym1 ?? 'USDT'} · ${stablePool.in_range ? '正常' : '偏离'}`
+                      : '暂无持仓数据'}
+                  </td>
+                  <td className="py-3 pr-4 text-right text-slate-100">
+                    {stableValUsd !== null ? `$${stableValUsd.toFixed(2)}` : '--'}
+                  </td>
+                  <td className="py-3 text-right text-emerald-400">
+                    {pnl?.stable_pool_fees_usd !== undefined ? `+$${pnl.stable_pool_fees_usd.toFixed(4)} 费` : '--'}
+                  </td>
+                </tr>
+              )}
 
               <tr>
                 <td className="py-3 pr-4 font-sans text-slate-200">
@@ -721,7 +750,10 @@ export function MonitorView({
 
           <div className="pt-4 mt-4 border-t border-slate-800 text-xs text-slate-400 font-mono tabular-nums space-y-1">
             <div>
-              分配比例：{cfg?.allocPcts.stable ?? 10}% 稳健池(±{((cfg?.stableRangePct ?? 0.0004) * 100).toFixed(2)}%) / {cfg?.allocPcts.hedgedLp ?? 60}% ETH LP / {cfg?.allocPcts.hlMargin ?? 30}% HL 保证金 ·{' '}
+              分配比例：{(cfg?.allocPcts.stable ?? 0) > 0
+                ? `${cfg?.allocPcts.stable}% 稳健池(±${((cfg?.stableRangePct ?? 0.0004) * 100).toFixed(2)}%) / `
+                : '0% 稳健池(已关闭集中主池) / '}
+              {cfg?.allocPcts.hedgedLp ?? 68}% ETH LP / {cfg?.allocPcts.hlMargin ?? 32}% HL 保证金 ·{' '}
               {(cfg?.idleUsdcReserveCfg || 'auto').toLowerCase() === 'auto'
                 ? `追保金自适应 (${
                     typeof botState?.automation?.adaptive_reserve_usd === 'number'
@@ -741,8 +773,9 @@ export function MonitorView({
             <div>
               自动风控：调仓阈值{' '}
               {(botState?.automation?.rebalance_threshold_cfg || cfg?.rebalanceThresholdCfg || 'auto').toLowerCase() === 'auto'
-                ? `按资金/区间自适应${botState?.effective_threshold_usd !== undefined ? ` (当前 $${botState.effective_threshold_usd.toFixed(2)})` : ''}`
+                ? `防锯齿自适应${botState?.effective_threshold_usd !== undefined ? ` (顺向 $${botState.effective_threshold_usd.toFixed(2)}${botState?.automation?.required_threshold_usd && botState.automation.required_threshold_usd > botState.effective_threshold_usd ? ` / 反向 $${botState.automation.required_threshold_usd.toFixed(2)}` : ''})` : ''}`
                 : `固定 $${cfg?.rebalanceThresholdUsd ?? botState?.effective_threshold_usd ?? '--'}`}
+              {botState?.automation?.anti_whipsaw_hold ? ` · 🛡️ ${botState.automation.anti_whipsaw_reason || '防锯齿缓冲中'}` : ''}
               {' '}· 常规上限 {cfg?.maxDailyTrades ?? 36} 次(平空无上限) · 本日重开 {botState?.automation?.recenters_24h ?? 0} 次 · 黑天鹅自动避险 {(cfg?.autoBlackSwanExit ?? true) ? '已启用' : '已关闭'}
             </div>
           </div>

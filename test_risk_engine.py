@@ -26,7 +26,7 @@ class TestRiskEngine(unittest.TestCase):
     def test_adaptive_range_high_volatility_selects_turbo_yield_and_conservative_bands(self):
         closes = [1700 - i * 10 for i in range(42)]
         pct_turbo, _ = compute_adaptive_eth_range_from_candles(_make_candles(closes, 0.01), "auto")
-        self.assertEqual(pct_turbo, 0.11)
+        self.assertEqual(pct_turbo, 0.07)
 
         pct_yield, _ = compute_adaptive_eth_range_from_candles(_make_candles(closes, 0.01), "auto", profile="yield")
         self.assertEqual(pct_yield, 0.14)
@@ -37,7 +37,7 @@ class TestRiskEngine(unittest.TestCase):
     def test_adaptive_range_calm_market_selects_tighter_turbo_yield_and_conservative_bands(self):
         closes = [1400 + ((i % 4) - 1.5) * 6 for i in range(42)]
         pct_turbo, _ = compute_adaptive_eth_range_from_candles(_make_candles(closes, 0.002), "auto")
-        self.assertEqual(pct_turbo, 0.045)
+        self.assertEqual(pct_turbo, 0.05)
 
         pct_yield, _ = compute_adaptive_eth_range_from_candles(_make_candles(closes, 0.002), "auto", profile="yield")
         self.assertEqual(pct_yield, 0.06)
@@ -364,20 +364,20 @@ class TestRiskEngine(unittest.TestCase):
         self.assertGreaterEqual(th_282, 13.0)
         self.assertLessEqual(th_282, 15.5)
 
-        # 1500U 规模 (LP $945) -> 按 LP 6.5% 放宽至 ~$61.43（过滤 $10 级别反复锯齿磨损）
+        # 1500U 规模 (LP $945) -> 防锯齿基础 8.5% LP (~$80.33)
         th_1500, _ = compute_adaptive_rebalance_threshold(total_portfolio_usd=1500.0, lp_val_usd=945.0, config_value="auto")
-        self.assertAlmostEqual(th_1500, 61.43, places=1)
+        self.assertAlmostEqual(th_1500, 80.33, places=1)
 
-        # 2000U 规模 (LP $1270) -> 按 LP 6.5% 自动扩至 ~$82.55
+        # 2000U 规模 (LP $1270) -> 按 LP 8.5% 自动扩至 ~$107.95
         th_2000, _ = compute_adaptive_rebalance_threshold(total_portfolio_usd=2000.0, lp_val_usd=1270.0, config_value="auto")
-        self.assertAlmostEqual(th_2000, 82.55, places=1)
+        self.assertAlmostEqual(th_2000, 107.95, places=1)
 
         # 清仓未建池状态 (LP=0) 不崩溃
         th_unwound, _ = compute_adaptive_rebalance_threshold(total_portfolio_usd=282.0, lp_val_usd=0.0, config_value="auto")
         self.assertGreaterEqual(th_unwound, 13.0)
 
     def test_hl_cross_leverage_calibration_and_alloc_migration(self):
-        from risk_engine import resolve_alloc_pcts_config, resolve_hl_cross_leverage
+        from risk_engine import resolve_alloc_pcts_config, resolve_hl_cross_leverage, resolve_auto_compound_min_config
 
         # 全仓杠杆默认 3x（不改变强平价，解决 2x 下 1.31x 真实杠杆虚高至 65.4% 误报问题）
         self.assertEqual(resolve_hl_cross_leverage(""), 3)
@@ -385,10 +385,17 @@ class TestRiskEngine(unittest.TestCase):
         self.assertEqual(resolve_hl_cross_leverage("1"), 2)
         self.assertEqual(resolve_hl_cross_leverage("10"), 5)
 
-        # 旧版紧绷默认 10/65/25 自动升级为 10/60/30；自定义比例（如 40/40/20）原样保留
-        self.assertEqual(resolve_alloc_pcts_config("10", "65", "25"), (10.0, 60.0, 30.0, True))
-        self.assertEqual(resolve_alloc_pcts_config("", "", ""), (10.0, 60.0, 30.0, False))
+        # 旧版含稳健池默认 10/65/25 与 10/60/30 自动升级为 0/68/32；自定义比例（如 40/40/20、0/65/35）原样保留
+        self.assertEqual(resolve_alloc_pcts_config("10", "65", "25"), (0.0, 68.0, 32.0, True))
+        self.assertEqual(resolve_alloc_pcts_config("10", "60", "30"), (0.0, 68.0, 32.0, True))
+        self.assertEqual(resolve_alloc_pcts_config("", "", ""), (0.0, 68.0, 32.0, False))
         self.assertEqual(resolve_alloc_pcts_config("40", "40", "20"), (40.0, 40.0, 20.0, False))
+        self.assertEqual(resolve_alloc_pcts_config("0", "65", "35"), (0.0, 65.0, 35.0, False))
+
+        # 复投门槛旧默认值 3.0 自动升级为 8.0，减少小额滑点磨损；自定义保留
+        self.assertEqual(resolve_auto_compound_min_config("3.0"), (8.0, True))
+        self.assertEqual(resolve_auto_compound_min_config(""), (8.0, True))
+        self.assertEqual(resolve_auto_compound_min_config("12"), (12.0, False))
 
         # 实盘 1576U 场景复现（HL净值=$386.76, 空单名义=$506.11, 真实杠杆=1.31x）:
         # 2x 下 margin_ratio = 65.4% 立即触发预警/接近 68% 追保；3x 下 margin_ratio = 43.6% 不误报
@@ -463,20 +470,20 @@ class TestRiskEngine(unittest.TestCase):
 
         # 1. 区间越窄 (Gamma 越陡) 或震荡次数增多时，自动拉宽目标阈值防止高频锯齿磨损
         th_wide, _ = compute_adaptive_rebalance_threshold(
-            total_portfolio_usd=1575.0, lp_val_usd=982.0, config_value="auto", lp_range_width_pct=0.11, trades_24h=2
+            total_portfolio_usd=1575.0, lp_val_usd=1050.0, config_value="auto", lp_range_width_pct=0.11, trades_24h=2
         )
         th_narrow, _ = compute_adaptive_rebalance_threshold(
-            total_portfolio_usd=1575.0, lp_val_usd=982.0, config_value="auto", lp_range_width_pct=0.045, trades_24h=2
+            total_portfolio_usd=1575.0, lp_val_usd=1050.0, config_value="auto", lp_range_width_pct=0.06, trades_24h=2
         )
         th_chop, _ = compute_adaptive_rebalance_threshold(
-            total_portfolio_usd=1575.0, lp_val_usd=982.0, config_value="auto", lp_range_width_pct=0.11, trades_24h=14
+            total_portfolio_usd=1575.0, lp_val_usd=1050.0, config_value="auto", lp_range_width_pct=0.07, trades_24h=10
         )
-        self.assertAlmostEqual(th_wide, 63.83, places=1)
-        self.assertGreater(th_narrow, 100.0)
-        self.assertGreater(th_chop, th_wide)
+        self.assertAlmostEqual(th_wide, 89.25, places=1)
+        self.assertGreater(th_narrow, 150.0)
+        self.assertGreater(th_chop, th_narrow)
 
         # 2. 比例变化或真实杠杆升高时，HL 全仓杠杆自动适配 3x/4x/5x，避免误触发保证金报警
-        lev_std, _ = compute_adaptive_hl_cross_leverage("auto", hedged_pct=60.0, margin_pct=30.0, notional_leverage=1.45)
+        lev_std, _ = compute_adaptive_hl_cross_leverage("auto", hedged_pct=68.0, margin_pct=32.0, notional_leverage=1.45)
         lev_tight, _ = compute_adaptive_hl_cross_leverage("auto", hedged_pct=68.0, margin_pct=24.0, notional_leverage=1.80)
         lev_heavy, _ = compute_adaptive_hl_cross_leverage("auto", hedged_pct=65.0, margin_pct=20.0, notional_leverage=2.10)
         self.assertEqual(lev_std, 3)
@@ -484,8 +491,8 @@ class TestRiskEngine(unittest.TestCase):
         self.assertEqual(lev_heavy, 5)
 
         # 3. 比例自动安全校验与纠偏：安全比例原样保留；极端高危比例 (如 10/75/15) 自动拉回安全边际
-        ok_st, ok_lp, ok_hl, ok_note = validate_and_balance_alloc_pcts(20.0, 50.0, 30.0)
-        self.assertEqual((ok_st, ok_lp, ok_hl), (20.0, 50.0, 30.0))
+        ok_st, ok_lp, ok_hl, ok_note = validate_and_balance_alloc_pcts(0.0, 68.0, 32.0)
+        self.assertEqual((ok_st, ok_lp, ok_hl), (0.0, 68.0, 32.0))
         self.assertIsNone(ok_note)
 
         fix_st, fix_lp, fix_hl, fix_note = validate_and_balance_alloc_pcts(10.0, 75.0, 15.0)
@@ -515,6 +522,83 @@ class TestRiskEngine(unittest.TestCase):
         self.assertAlmostEqual(wf["add_stable_usd"] + wf["add_eth_usd"] + wf["add_hl_usd"], 300.0, places=2)
         self.assertGreater(wf["add_stable_usd"], wf["add_eth_usd"])
         self.assertGreater(wf["add_hl_usd"], wf["add_eth_usd"])
+
+    def test_anti_whipsaw_reversal_hysteresis_and_persistence_filter(self):
+        base = dict(
+            lp_val_usd=1050.0,
+            effective_threshold_usd=130.0,
+            stable_present=False,
+            stable_in_range=True,
+            stable_price=1.0,
+            price_divergence=0.002,
+            margin_ratio=0.45,
+            arb_idle_usdc=40.0,
+            out_of_range_since=None,
+            stable_oor_since=None,
+            severe_depeg_streak=0,
+            severe_div_since=None,
+            last_recenter_ts=0.0,
+            recenter_count_24h=0,
+            trades_24h_count=2,
+        )
+
+        # A. 刚平空买入完 2 小时，出现反向小偏差 ($145，介于 1.0x~1.35x=$175.5 之间) -> 反向防锯齿抑制
+        d_rev = evaluate_autonomous_risk(
+            now_ts=10000.0,
+            lp_in_range=True,
+            delta_usd=145.0,
+            last_trade_ts=2800.0,
+            proposed_trade_side="SELL",
+            last_trade_side="BUY",
+            is_reducing_short=False,
+            **base,
+        )
+        self.assertEqual(d_rev["hedge_action"], "NONE")
+        self.assertTrue(d_rev["anti_whipsaw_hold"])
+        self.assertAlmostEqual(d_rev["required_threshold_usd"], 175.5, places=1)
+
+        # B. 顺向突破阈值 ($140)，首次触及 -> 进入 90s 插针去噪确认期，不立即抢单
+        d_first = evaluate_autonomous_risk(
+            now_ts=10000.0,
+            lp_in_range=True,
+            delta_usd=140.0,
+            last_trade_ts=2800.0,
+            proposed_trade_side="SELL",
+            last_trade_side="SELL",
+            pending_hedge_since=None,
+            **base,
+        )
+        self.assertEqual(d_first["hedge_action"], "NONE")
+        self.assertTrue(d_first["anti_whipsaw_hold"])
+        self.assertEqual(d_first["pending_hedge_since"], 10000.0)
+
+        # 持续 95 秒仍存在偏差 -> 确认有效偏离，放行执行 NORMAL 对冲
+        d_confirmed = evaluate_autonomous_risk(
+            now_ts=10095.0,
+            lp_in_range=True,
+            delta_usd=140.0,
+            last_trade_ts=2800.0,
+            proposed_trade_side="SELL",
+            last_trade_side="SELL",
+            pending_hedge_since=d_first["pending_hedge_since"],
+            **base,
+        )
+        self.assertEqual(d_confirmed["hedge_action"], "NORMAL")
+        self.assertFalse(d_confirmed["anti_whipsaw_hold"])
+
+        # C. 出圈后减仓平空（即使 20 分钟前刚刚做空过），直接放行，绝不被反向迟滞卡住
+        d_oor_close = evaluate_autonomous_risk(
+            now_ts=10000.0,
+            lp_in_range=False,
+            delta_usd=145.0,
+            last_trade_ts=8800.0,
+            proposed_trade_side="BUY",
+            last_trade_side="SELL",
+            is_reducing_short=True,
+            pending_hedge_since=None,
+            **base,
+        )
+        self.assertEqual(d_oor_close["hedge_action"], "NORMAL")
 
 
 if __name__ == "__main__":

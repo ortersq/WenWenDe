@@ -20,6 +20,7 @@ import {
   splitLogIntoSizedChunks,
 } from './src/utils/diagnostics';
 import { buildTerminalAnalytics } from './src/utils/analytics';
+import { analyzeBackendLogs } from './src/utils/logDiagnostics';
 import type { BotStatePayload, MarketTrendResponse } from './src/types/terminal';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -375,6 +376,8 @@ async function createServer() {
     const { lines: allLogLines, totalBytes } = readLogLinesForDiagnostics(logPath);
     const historyPath = path.resolve(__dirname, 'bot_history.jsonl');
     const { lines: historyJsonlLines } = readLogLinesForDiagnostics(historyPath, 2 * 1024 * 1024);
+    const eventsPath = path.resolve(__dirname, 'bot_events.jsonl');
+    const { lines: eventJsonlLines } = readLogLinesForDiagnostics(eventsPath, 2 * 1024 * 1024);
     const maxChunkBytes = 38000;
     const chunks = splitLogIntoSizedChunks(allLogLines, maxChunkBytes, true);
     const isDryRun = (env.DRY_RUN || 'true').toLowerCase() === 'true';
@@ -382,6 +385,14 @@ async function createServer() {
       rawLogLines: allLogLines,
       historyJsonlLines,
       botState: botState as BotStatePayload | null,
+      includeDryRun: isDryRun,
+    });
+    const logDiagnostics = analyzeBackendLogs({
+      rawLogLines: allLogLines,
+      historyJsonlLines,
+      eventJsonlLines,
+      botState: botState as BotStatePayload | null,
+      days: 7,
       includeDryRun: isDryRun,
     });
 
@@ -416,11 +427,16 @@ async function createServer() {
           ) {
             return { stable: autoObj.stable, hedgedLp: autoObj.hedged_lp, hlMargin: autoObj.hl_margin };
           }
-          const st = Number(env.ALLOC_STABLE_PCT) || 10;
-          const lp = Number(env.ALLOC_HEDGED_LP_PCT) || 60;
-          const hl = Number(env.ALLOC_HL_MARGIN_PCT) || 30;
-          if (st === 10 && lp === 65 && hl === 25) {
-            return { stable: 10, hedgedLp: 60, hlMargin: 30 };
+          const parsePct = (raw: string | undefined, fallback: number): number => {
+            if (raw === undefined || raw.trim() === '') return fallback;
+            const n = Number(raw);
+            return Number.isFinite(n) ? n : fallback;
+          };
+          const st = parsePct(env.ALLOC_STABLE_PCT, 0);
+          const lp = parsePct(env.ALLOC_HEDGED_LP_PCT, 68);
+          const hl = parsePct(env.ALLOC_HL_MARGIN_PCT, 32);
+          if ((st === 10 && lp === 65 && hl === 25) || (st === 10 && lp === 60 && hl === 30)) {
+            return { stable: 0, hedgedLp: 68, hlMargin: 32 };
           }
           return { stable: st, hedgedLp: lp, hlMargin: hl };
         })(),
@@ -442,7 +458,13 @@ async function createServer() {
         ethRangeProfile: (env.ETH_RANGE_PROFILE || 'turbo').trim(),
         stableRangePct: Number(env.STABLE_RANGE_PCT) || 0.0004,
         autoCompound: (env.AUTO_COMPOUND || 'true').toLowerCase() === 'true',
-        autoCompoundMinUsd: Number(env.AUTO_COMPOUND_MIN_USD) || 3.0,
+        autoCompoundMinUsd: (() => {
+          const raw = (env.AUTO_COMPOUND_MIN_USD || '').trim();
+          if (!raw) return 8.0;
+          const n = Number(raw);
+          if (!Number.isFinite(n) || n <= 0 || n === 3) return 8.0;
+          return n;
+        })(),
         autoSweepIdle: (env.AUTO_SWEEP_IDLE || 'true').toLowerCase() === 'true',
         autoCapitalAdapt: (env.AUTO_CAPITAL_ADAPT || 'true').toLowerCase() === 'true',
         autoRecenter: (env.AUTO_RECENTER || 'true').toLowerCase() === 'true',
@@ -472,6 +494,7 @@ async function createServer() {
       botStateUpdatedAt,
       logs,
       analytics,
+      logDiagnostics,
       logMeta: {
         totalBytes,
         totalLines: allLogLines.length,
@@ -479,6 +502,34 @@ async function createServer() {
         maxChunkBytes,
       },
     });
+  });
+
+  // Authenticated backend log diagnostic analyzer endpoint (recent N days recenter freq, fee income, gas/slippage wear, daily net PnL)
+  app.get('/api/diagnostics/logs', requireAuth, (req, res) => {
+    const rawDays = typeof req.query.days === 'string' ? Number.parseInt(req.query.days, 10) : 7;
+    const days = Number.isFinite(rawDays) ? Math.max(1, Math.min(30, rawDays)) : 7;
+    const env = readEnvSnapshot();
+    const isDryRun = (env.DRY_RUN || 'true').toLowerCase() === 'true';
+    const { botState } = readBotState();
+    const { lines: allLogLines } = readLogLinesForDiagnostics(path.resolve(__dirname, 'bot.log'));
+    const { lines: historyJsonlLines } = readLogLinesForDiagnostics(
+      path.resolve(__dirname, 'bot_history.jsonl'),
+      2 * 1024 * 1024,
+    );
+    const { lines: eventJsonlLines } = readLogLinesForDiagnostics(
+      path.resolve(__dirname, 'bot_events.jsonl'),
+      2 * 1024 * 1024,
+    );
+
+    const report = analyzeBackendLogs({
+      rawLogLines: allLogLines,
+      historyJsonlLines,
+      eventJsonlLines,
+      botState: botState as BotStatePayload | null,
+      days,
+      includeDryRun: isDryRun,
+    });
+    res.json({ report });
   });
 
   // Authenticated one-click AI diagnostic bundle (strictly <= 42 KB, redacted secrets)

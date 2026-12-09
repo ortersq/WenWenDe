@@ -3,15 +3,15 @@
 纯量化风控与自适应参数决策引擎 (risk_engine.py)
 负责：
   1. 根据近期 7 日 4h K 线振幅与年化波动率，自动选择 ETH LP 区间宽度：
-     - 极速复利模式 profile=turbo (默认)：温和 ±4.5% / 常规 ±7% / 高波动 ±11%（资金效率最高，配合 10 分钟出圈重开与冲击刹车保本）
+     - 极速集中模式 profile=turbo (默认)：温和 ±5% / 常规 ±6% / 高波动 ±7%（高集中度收益翻倍，配合出圈自动重开与防锯齿缓冲）
      - 均衡增效模式 profile=yield：温和 ±6% / 常规 ±9% / 高波动 ±14%
      - 保守防出圈模式 profile=conservative：温和 ±12% / 常规 ±15% / 高波动 ±20%
      （主源 Hyperliquid 拥堵时自动切换 Binance / OKX 备用 K 线）
-  2. 全自动无人值守风控状态机（针对 2000U 级别与 -50%~-80% / +50%~+100% 极端行情保本优化）：
+  2. 震荡防锯齿缓冲 + 全自动无人值守风控状态机：
+     - 窄区间 Gamma 自适应阈值抬升 + 4 小时反向对冲 1.35x 迟滞 + 90 秒连续确认去插针毛刺
      - 剧烈急跌/暴涨冲击刹车（30 分钟振幅 >= 8% 时暂停重开 LP，锁死 1:1 零无常损失对冲态）
-     - 突发大额偏差即时纠偏通道（绕过 5 分钟普通冷却，仅留 45 秒防重锁；平空降仓永不被日限额阻断）
-     - 出圈持续确认后自动重开区间（防假突破反复磨损）
-     - 稳定币池出圈自愈判断
+     - 突发大额偏差即时纠偏通道（绕过 5 分钟冷却与缓冲，仅留 45 秒防重锁；平空降仓永不被日限额阻断）
+     - 出圈持续确认后自动重开区间（全自动撤旧池、换币与对齐空单）
      - 暴涨保证金高危自动跨链追保（含 5 分钟防重复充值冷却）
      - 黑天鹅极端行情全自动平仓避险（稳定币脱锚 >= 1.2% 连续2次 / 保证金危急 >= 78% / 真实杠杆 >= 2.6x / 强平距离 <= 22% / 极端价差持续脱轨）
 """
@@ -49,7 +49,7 @@ def compute_adaptive_eth_range_from_candles(
     elif prof == "yield":
         calm_w, normal_w, wide_w, prof_tag = 0.06, 0.09, 0.14, "均衡增效"
     else:
-        calm_w, normal_w, wide_w, prof_tag = 0.045, 0.07, 0.11, "极速复利"
+        calm_w, normal_w, wide_w, prof_tag = 0.05, 0.06, 0.07, "极速集中"
 
     if not candles or len(candles) < 6:
         return normal_w, f"默认{prof_tag} ±{round(normal_w * 100, 1):g}%（K 线样本不足）"
@@ -126,7 +126,7 @@ def fetch_adaptive_eth_range_pct(config_value: str = "auto", profile: str = "tur
         return compute_adaptive_eth_range_from_candles([], config_value, profile=profile)
 
     prof = (profile or "turbo").strip().lower()
-    fallback_w = 0.15 if prof == "conservative" else (0.09 if prof == "yield" else 0.07)
+    fallback_w = 0.15 if prof == "conservative" else (0.09 if prof == "yield" else 0.06)
 
     # 1. 主源 Hyperliquid (含 1 次快速重试)
     for _ in range(2):
@@ -225,32 +225,48 @@ def compute_adaptive_rebalance_threshold(
         except ValueError:
             pass
 
-    # 基础规模项 + LP 比例项：
-    # - 标准 ±11% 宽区间时：~6.5% LP（如 1500U/$945 LP -> ~$61.43；282U/$115 LP -> ~$14.73）
-    # - 若行情平稳自动缩窄到 ±4.5%~±7%：LP Gamma 变陡，按区间宽度反比平滑上调目标比例 (5%~11.5%)，防窄区间高频锯齿
-    # - 若近 24h 震荡调仓偏多 (>=8 次)：施加温和防磨损阻尼（封顶 14% LP）
-    lp_pct_ratio = 0.065
+    # 基础规模项 + 震荡防锯齿 LP 比例项：
+    # - 标准 ±11% 宽区间时：8.5% LP（防中幅震荡高抛低吸磨损）
+    # - 收窄到 ±5%~±7% 集中区间时：LP Gamma 变陡，按宽度反比平滑抬升目标比例至 13.4%~15.5%，过滤 1%~2% 毛刺震荡
+    # - 若近 24h 震荡调仓仍偏多 (>=6 次)：进一步施加防磨损阻尼（最高 17% LP）
+    lp_pct_ratio = 0.085
     if lp_range_width_pct is not None and lp_range_width_pct > 0:
         clamped_w = max(0.035, min(0.25, float(lp_range_width_pct)))
-        lp_pct_ratio = max(0.050, min(0.115, 0.065 * (0.11 / clamped_w)))
+        lp_pct_ratio = max(0.065, min(0.155, 0.085 * (0.11 / clamped_w)))
 
     damping = 1.0
-    if trades_24h >= 8:
-        damping = 1.0 + min(0.35, (trades_24h - 6) * 0.04)
+    if trades_24h >= 6:
+        damping = 1.0 + min(0.35, (trades_24h - 5) * 0.05)
 
     base_auto = max(10.5 + safe_total * 0.015, safe_lp * lp_pct_ratio * damping)
     if safe_lp > 0:
-        lp_cap = max(11.0, safe_lp * 0.14)
+        lp_cap = max(11.0, safe_lp * 0.17)
         effective = round(max(11.0, min(base_auto, lp_cap)), 2)
     else:
         effective = round(max(11.0, base_auto), 2)
 
     width_tag = f", 区间±{lp_range_width_pct * 100:.1f}%" if lp_range_width_pct and lp_range_width_pct > 0 else ""
     damp_tag = f", 震荡阻尼×{damping:.2f}" if damping > 1.0 else ""
-    return effective, f"按总资金/区间自适应 ${effective:.2f} (总资产=${safe_total:.0f}, ETH池=${safe_lp:.0f}{width_tag}{damp_tag})"
+    return effective, f"防锯齿自适应 ${effective:.2f} (总资产=${safe_total:.0f}, ETH池=${safe_lp:.0f}{width_tag}{damp_tag})"
 
 
-DEFAULT_ALLOC_PCTS = (10.0, 60.0, 30.0)
+DEFAULT_ALLOC_PCTS = (0.0, 68.0, 32.0)
+
+
+def resolve_auto_compound_min_config(raw_value: Optional[str]) -> Tuple[float, bool]:
+    """标准化 AUTO_COMPOUND_MIN_USD：将空值或旧版小额默认值 (3.0) 自动升级为 8.0，减少小额复投滑点损耗"""
+    raw = (raw_value or "").strip()
+    if not raw:
+        return 8.0, True
+    try:
+        val = float(raw)
+        if val <= 0:
+            return 8.0, True
+        if abs(val - 3.0) < 1e-6:
+            return 8.0, True
+        return max(1.0, val), False
+    except ValueError:
+        return 8.0, True
 
 
 def resolve_hl_cross_leverage(raw_value: Optional[str]) -> int:
@@ -296,7 +312,7 @@ def resolve_alloc_pcts_config(
     raw_hedged_lp: Optional[str],
     raw_hl_margin: Optional[str],
 ) -> Tuple[float, float, float, bool]:
-    """标准化多策略资金分配比例：将空值或旧版紧绷默认 (10/65/25) 自动升级为稳健高利用率 (10/60/30)"""
+    """标准化资金分配比例：将空值或含稳健池的旧版默认 (10/65/25、10/60/30) 自动升级为集中高收益配比 (0/68/32)"""
     def _parse(val: Optional[str], default: float) -> float:
         s = (val or "").strip()
         if not s:
@@ -310,7 +326,9 @@ def resolve_alloc_pcts_config(
     lp = _parse(raw_hedged_lp, DEFAULT_ALLOC_PCTS[1])
     hl = _parse(raw_hl_margin, DEFAULT_ALLOC_PCTS[2])
 
-    if abs(st - 10.0) < 1e-6 and abs(lp - 65.0) < 1e-6 and abs(hl - 25.0) < 1e-6:
+    is_legacy_tight = abs(st - 10.0) < 1e-6 and abs(lp - 65.0) < 1e-6 and abs(hl - 25.0) < 1e-6
+    is_legacy_stable = abs(st - 10.0) < 1e-6 and abs(lp - 60.0) < 1e-6 and abs(hl - 30.0) < 1e-6
+    if is_legacy_tight or is_legacy_stable:
         return DEFAULT_ALLOC_PCTS[0], DEFAULT_ALLOC_PCTS[1], DEFAULT_ALLOC_PCTS[2], True
 
     return st, lp, hl, False
@@ -321,13 +339,13 @@ def validate_and_balance_alloc_pcts(
     hedged_pct: float,
     margin_pct: float,
 ) -> Tuple[float, float, float, Optional[str]]:
-    """校验用户修改后的三策略比例：归一化到 100%，并确保 HL 保证金足以承受极端单边下行而不触发爆仓保护"""
+    """校验用户修改后的策略比例：归一化到 100%，并确保 HL 保证金足以承受极端单边下行而不触发爆仓保护"""
     st = max(0.0, float(stable_pct or 0.0))
     lp = max(0.0, float(hedged_pct or 0.0))
     hl = max(0.0, float(margin_pct or 0.0))
     total = st + lp + hl
     if total <= 0:
-        return 10.0, 60.0, 30.0, "分配比例无效（总和为 0），已自动恢复安全默认 10/60/30"
+        return 0.0, 68.0, 32.0, "分配比例无效（总和为 0），已自动恢复集中高收益默认 0/68/32"
 
     notes: List[str] = []
     if abs(total - 100.0) > 0.1:
@@ -534,6 +552,12 @@ def evaluate_autonomous_risk(
     liq_distance_pct: Optional[float] = None,
     price_move_30m_pct: float = 0.0,
     is_reducing_short: bool = False,
+    proposed_trade_side: Optional[str] = None,
+    last_trade_side: Optional[str] = None,
+    pending_hedge_since: Optional[float] = None,
+    reversal_window_sec: int = 14400,
+    reversal_multiplier: float = 1.35,
+    hedge_confirm_sec: int = 90,
     auto_recenter_enabled: bool = True,
     auto_black_swan_enabled: bool = True,
     out_of_range_confirm_sec: int = 600,
@@ -549,7 +573,7 @@ def evaluate_autonomous_risk(
     margin_emergency_ratio: float = 0.78,
     shock_freeze_move_pct: float = 0.08,
 ) -> Dict[str, Any]:
-    """根据当前持仓、价差、实际杠杆、强平距离、短时剧烈波动与稳定币锚定返回全自动保本决策"""
+    """根据当前持仓、价差、实际杠杆、强平距离、短时剧烈波动与防锯齿缓冲返回全自动保本决策"""
 
     # 1. 稳定币脱锚跟踪（连续 2 次偏离 >= 1.2% 约 60 秒即触发）
     if stable_present and stable_price > 0 and abs(stable_price - 1.0) >= 0.012:
@@ -596,6 +620,10 @@ def evaluate_autonomous_risk(
             "recenter_eth": False,
             "recenter_stable": False,
             "hedge_action": "NONE",
+            "anti_whipsaw_hold": False,
+            "anti_whipsaw_reason": "",
+            "required_threshold_usd": round(effective_threshold_usd, 2),
+            "pending_hedge_since": None,
             "shock_hold": False,
             "out_of_range_since": next_oor_since,
             "stable_oor_since": next_stable_oor_since,
@@ -644,24 +672,56 @@ def evaluate_autonomous_risk(
     ):
         recenter_stable = True
 
-    # 8. 常规对冲 vs 突发快速通道
-    # - 若偏差较大 (>= max(2.5*th, 10% LP)) 或 正在平空降仓，绕过 300s 冷却走 45s 快速通道
-    # - 减仓平空操作（is_reducing_short=True）永不被日均次数上限阻断！
+    # 8. 震荡防锯齿缓冲 + 常规对冲 vs 突发大偏差快速通道
+    # - 区间内反向对冲（刚买完又跌、或刚卖空又反弹）在 4 小时内自动抬高 1.35x 阈值抑制高抛低吸磨损
+    # - 常规温和偏差需连续确认 >= hedge_confirm_sec (90秒 ≈ 3次巡检) 才下单，自动过滤瞬时插针毛刺
+    # - 真实单边急涨急跌大偏差 (>= max(2.0*th, 14% LP)) 或出圈清仓：直接绕过迟滞与确认缓冲走 45s 快速通道
     hedge_action = "NONE"
-    # 允许在剧烈行情时（最大 2.5% 价差内）完成紧急风控对冲，平空降风险允许到 3.5%
-    effective_div_limit = extreme_divergence_ratio if is_reducing_short else max(max_price_divergence, 0.025 if delta_usd >= lp_val_usd * 0.10 else max_price_divergence)
+    anti_whipsaw_hold = False
+    anti_whipsaw_reason = ""
+    next_pending_hedge_since: Optional[float] = None
 
-    if not recenter_eth and price_divergence <= effective_div_limit and delta_usd >= effective_threshold_usd:
-        emergency_delta_trigger = max(effective_threshold_usd * 2.5, lp_val_usd * 0.10)
-        is_urgent = delta_usd >= emergency_delta_trigger
-        elapsed = float("inf") if last_trade_ts <= 0.0 else (now_ts - last_trade_ts)
+    effective_div_limit = (
+        extreme_divergence_ratio
+        if is_reducing_short
+        else max(max_price_divergence, 0.025 if delta_usd >= lp_val_usd * 0.14 else max_price_divergence)
+    )
 
-        if is_urgent or is_reducing_short:
-            if elapsed >= 45 and (is_reducing_short or trades_24h_count < (max_daily_trades + 12)):
-                hedge_action = "EMERGENCY_FAST" if is_urgent else ("NORMAL" if elapsed >= cooldown_seconds else "NONE")
-        else:
-            if elapsed >= cooldown_seconds and trades_24h_count < max_daily_trades:
-                hedge_action = "NORMAL"
+    is_reversal = bool(
+        lp_in_range
+        and last_trade_side
+        and proposed_trade_side
+        and last_trade_side != proposed_trade_side
+        and last_trade_ts > 0.0
+        and (now_ts - last_trade_ts) < reversal_window_sec
+    )
+    required_threshold_usd = round(
+        effective_threshold_usd * (reversal_multiplier if is_reversal else 1.0), 2
+    )
+    emergency_delta_trigger = max(effective_threshold_usd * 2.0, lp_val_usd * 0.14)
+    is_urgent = delta_usd >= emergency_delta_trigger
+
+    if not recenter_eth and price_divergence <= effective_div_limit:
+        if delta_usd >= required_threshold_usd or is_urgent:
+            next_pending_hedge_since = pending_hedge_since if pending_hedge_since is not None else now_ts
+            held_sec = max(0.0, now_ts - next_pending_hedge_since)
+            elapsed = float("inf") if last_trade_ts <= 0.0 else (now_ts - last_trade_ts)
+
+            if is_urgent:
+                if elapsed >= 45 and (is_reducing_short or trades_24h_count < (max_daily_trades + 12)):
+                    hedge_action = "EMERGENCY_FAST"
+            elif held_sec < hedge_confirm_sec and lp_in_range:
+                anti_whipsaw_hold = True
+                anti_whipsaw_reason = f"插针去噪连续确认中 ({int(held_sec)}s/{hedge_confirm_sec}s)"
+            elif is_reducing_short:
+                if elapsed >= cooldown_seconds:
+                    hedge_action = "NORMAL"
+            else:
+                if elapsed >= cooldown_seconds and trades_24h_count < max_daily_trades:
+                    hedge_action = "NORMAL"
+        elif is_reversal and delta_usd >= effective_threshold_usd:
+            anti_whipsaw_hold = True
+            anti_whipsaw_reason = f"反向震荡防锯齿缓冲中 (偏差 ${delta_usd:.2f} < 反向门槛 ${required_threshold_usd:.2f})"
 
     return {
         "emergency_reason": None,
@@ -669,6 +729,10 @@ def evaluate_autonomous_risk(
         "recenter_eth": recenter_eth,
         "recenter_stable": recenter_stable,
         "hedge_action": hedge_action,
+        "anti_whipsaw_hold": anti_whipsaw_hold,
+        "anti_whipsaw_reason": anti_whipsaw_reason,
+        "required_threshold_usd": required_threshold_usd,
+        "pending_hedge_since": next_pending_hedge_since,
         "shock_hold": shock_hold,
         "out_of_range_since": next_oor_since,
         "stable_oor_since": next_stable_oor_since,

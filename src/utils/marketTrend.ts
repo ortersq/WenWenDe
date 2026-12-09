@@ -17,7 +17,7 @@ export interface MarketTrendAnalysis {
   emaFastLatest: number;
   emaSlowLatest: number;
   regime: TrendRegime;
-  recommendedRangePct: 0.045 | 0.07 | 0.11;
+  recommendedRangePct: 0.05 | 0.06 | 0.07;
   recommendedLowerPx: number;
   recommendedUpperPx: number;
   strategyHeadline: string;
@@ -64,9 +64,9 @@ export function analyzeMarketTrend(
       emaFastLatest: px,
       emaSlowLatest: px,
       regime: '区间震荡',
-      recommendedRangePct: 0.07,
-      recommendedLowerPx: px * 0.93,
-      recommendedUpperPx: px * 1.07,
+      recommendedRangePct: 0.06,
+      recommendedLowerPx: px * 0.94,
+      recommendedUpperPx: px * 1.06,
       strategyHeadline: '暂无 K 线数据，请点击刷新获取行情',
       strategyNotes: ['未能读取到有效行情数据，建议先核实网络后再评估区间与仓位。'],
     };
@@ -123,15 +123,15 @@ export function analyzeMarketTrend(
     regime = '下跌趋势';
   }
 
-  // 根据振幅和波动率推荐极速复利 LP 区间宽度 (±4.5% / ±7% / ±11%)
+  // 根据振幅和波动率推荐集中复利 LP 区间宽度 (±5% / ±6% / ±7%)
   const highAmpThreshold = range === '24h' ? 7 : range === '7d' ? 16 : 25;
   const lowAmpThreshold = range === '24h' ? 3.5 : range === '7d' ? 9 : 14;
 
-  let recommendedRangePct: 0.045 | 0.07 | 0.11 = 0.07;
+  let recommendedRangePct: 0.05 | 0.06 | 0.07 = 0.06;
   if (amplitudePct >= highAmpThreshold || annualizedVolPct >= 75) {
-    recommendedRangePct = 0.11;
+    recommendedRangePct = 0.07;
   } else if (regime === '区间震荡' && amplitudePct <= lowAmpThreshold && annualizedVolPct < 55) {
-    recommendedRangePct = 0.045;
+    recommendedRangePct = 0.05;
   }
 
   const recommendedLowerPx = latestPrice * (1 - recommendedRangePct);
@@ -144,15 +144,15 @@ export function analyzeMarketTrend(
   if (regime === '区间震荡') {
     strategyHeadline = `当前 ${coin} 处于区间震荡，最适合 Delta 中性 LP 持续赚取手续费`;
     notes.push(
-      `近 ${range === '24h' ? '24 小时' : range === '7d' ? '7 天' : '30 天'}振幅 ${amplitudePct.toFixed(1)}%，价格围绕均线往复拉锯，无单边强破位风险，建议采用 ${widthLabel} 区间。`,
+      `近 ${range === '24h' ? '24 小时' : range === '7d' ? '7 天' : '30 天'}振幅 ${amplitudePct.toFixed(1)}%，价格围绕均线往复拉锯，无单边强破位风险，建议采用 ${widthLabel} 集中区间。`,
     );
   } else if (regime === '上升趋势') {
-    strategyHeadline = `当前 ${coin} 偏强单边上行，建议适当放宽区间或留意 HL 空单保证金`;
+    strategyHeadline = `当前 ${coin} 偏强单边上行，建议适当放宽至 ±7% 或留意 HL 空单保证金`;
     notes.push(
-      `${coin} 近期涨幅 ${changePct >= 0 ? '+' : ''}${changePct.toFixed(1)}% 且快线高于慢线，LP 会逐步换成 USDC、HL 空单占用会上升，建议使用 ${widthLabel} 降低频繁触顶出圈与加仓损耗。`,
+      `${coin} 近期涨幅 ${changePct >= 0 ? '+' : ''}${changePct.toFixed(1)}% 且快线高于慢线，LP 会逐步换成 USDC、HL 空单占用会上升，建议使用 ${widthLabel} 区间并结合震荡防锯齿缓冲降低加仓损耗。`,
     );
   } else {
-    strategyHeadline = `当前 ${coin} 处于下行通道，稳健策略应多留稳定币底池并防急跌插针`;
+    strategyHeadline = `当前 ${coin} 处于下行通道，建议保留充足 HL 保证金并防急跌插针`;
     notes.push(
       `${coin} 近期回撤 ${changePct.toFixed(1)}%（期间最大回撤 ${maxDrawdownPct.toFixed(1)}%），下行期 LP 会变成更多现货，有 HL 1:1 空单对冲整体可稳住本金；建议采用 ${widthLabel} 区间，并避免此时主动加高风险杠杆。`,
     );
@@ -164,7 +164,7 @@ export function analyzeMarketTrend(
     );
   } else if (annualFundingPct < 0) {
     notes.push(
-      `Hyperliquid 当前 ${coin} 空头资金费率为负（${annualFundingPct.toFixed(2)}%），空单需要倒贴资金费；稳健运行期可适当提高 USDC/USDT0 稳定池占比。`,
+      `Hyperliquid 当前 ${coin} 空头资金费率为负（${annualFundingPct.toFixed(2)}%），空单需要倒贴资金费；若负费率持续偏深，需留意净收益变化。`,
     );
   } else {
     notes.push(
@@ -178,7 +178,7 @@ export function analyzeMarketTrend(
     );
   } else {
     notes.push(
-      `当前策略已启用极速高利用率模式：建议配合 ${widthLabel} 参考上下限 [${recommendedLowerPx.toFixed(0)}, ${recommendedUpperPx.toFixed(0)}] 与 10% 稳健池(±0.04%) + 60% ETH LP + 30% HL 保证金（3x 全仓上限）运行，兼顾高收益与下行抗压。`,
+      `当前策略已启用集中高收益模式：建议配合 ${widthLabel} 参考上下限 [${recommendedLowerPx.toFixed(0)}, ${recommendedUpperPx.toFixed(0)}] 与 68% ETH LP + 32% HL 保证金（已取消稳健池集中主力，配合 3 重震荡防锯齿缓冲 + 3x 全仓上限）运行。`,
     );
   }
 
