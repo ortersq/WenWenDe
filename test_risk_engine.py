@@ -661,7 +661,198 @@ class TestRiskEngine(unittest.TestCase):
         self.assertAlmostEqual(r_hl_deposit["net_added_usd"], 300.0)
         self.assertAlmostEqual(r_hl_deposit["new_init_usd"], 1876.94)
 
+    def test_asymmetric_trend_skewed_ranges_and_funding_guard(self):
+        from risk_engine import (
+            compute_asymmetric_eth_range_from_candles,
+            compute_adaptive_rebalance_threshold,
+            evaluate_recenter_economics,
+            fetch_adaptive_eth_range_bounds,
+        )
+
+        # 上涨趋势 K 线 -> 向上偏置 (upper_pct > lower_pct)
+        bull_closes = [1450 + i * 3.5 for i in range(42)]
+        bull_bounds = compute_asymmetric_eth_range_from_candles(_make_candles(bull_closes, 0.004), "auto", profile="turbo")
+        self.assertEqual(bull_bounds["trend_bias"], "BULLISH")
+        self.assertGreater(bull_bounds["upper_pct"], bull_bounds["lower_pct"])
+
+        # 下跌趋势 K 线 -> 向下偏置 (lower_pct > upper_pct)
+        bear_closes = [1650 - i * 3.5 for i in range(42)]
+        bear_bounds = compute_asymmetric_eth_range_from_candles(_make_candles(bear_closes, 0.004), "auto", profile="turbo")
+        self.assertEqual(bear_bounds["trend_bias"], "BEARISH")
+        self.assertGreater(bear_bounds["lower_pct"], bear_bounds["upper_pct"])
+
+        # 深负资金费率护栏 (-22% <= -18% APR): turbo 自动切 yield 宽带降低磨损；手动配置不被覆盖
+        from unittest.mock import patch
+        calm_closes = [1500 + ((i % 4) - 1.5) * 4 for i in range(42)]
+        with patch("risk_engine._fetch_eth_candles_with_fallback", return_value=(_make_candles(calm_closes, 0.002), "Test")):
+            guarded = fetch_adaptive_eth_range_bounds("auto", profile="turbo", annual_funding_pct=-22.0, funding_guard_enabled=True)
+            self.assertEqual(guarded["sym_pct"], 0.06)  # yield calm_w = 0.06 vs turbo calm_w = 0.05
+            self.assertIn("深负费率护栏", guarded["reason"])
+
+        # 负资金费率阻尼：空头年化贴水 -20% 时，允许的 delta 阈值应适当抬高以减少频繁调仓磨损
+        th_neutral, _ = compute_adaptive_rebalance_threshold(
+            total_portfolio_usd=1500.0, lp_val_usd=1000.0, config_value="auto", lp_range_width_pct=0.06, annual_funding_pct=5.0
+        )
+        th_neg_fund, fund_reason = compute_adaptive_rebalance_threshold(
+            total_portfolio_usd=1500.0, lp_val_usd=1000.0, config_value="auto", lp_range_width_pct=0.06, annual_funding_pct=-20.0
+        )
+        self.assertGreater(th_neg_fund, th_neutral)
+        self.assertIn("负费率阻尼", fund_reason)
+
+        # 主动收窄区间经济账校验：从 ±12% 收窄到 ±6% 回本很快 -> worth_it=True；微调 ±6.5% -> ±6% 不值得换币 -> worth_it=False
+        econ_good = evaluate_recenter_economics(lp_val_usd=1000.0, cur_width_pct=0.12, target_width_pct=0.06)
+        self.assertTrue(econ_good["worth_it"])
+        self.assertLessEqual(econ_good["payback_hours"], 48.0)
+
+        econ_marginal = evaluate_recenter_economics(lp_val_usd=1000.0, cur_width_pct=0.065, target_width_pct=0.06)
+        self.assertFalse(econ_marginal["worth_it"])
+
+    def test_oor_hysteresis_and_pre_recenter_lookahead(self):
+        # A. 刚贴边出圈仅 0.15% (< 0.30% 迟滞阈值)：暂不开启出圈重开计时器
+        d_edge = evaluate_autonomous_risk(
+            now_ts=1000.0,
+            lp_in_range=False,
+            lp_val_usd=1000.0,
+            delta_usd=20.0,
+            effective_threshold_usd=90.0,
+            stable_present=False,
+            stable_in_range=True,
+            stable_price=1.0,
+            price_divergence=0.002,
+            margin_ratio=0.45,
+            arb_idle_usdc=40.0,
+            out_of_range_since=None,
+            stable_oor_since=None,
+            severe_depeg_streak=0,
+            severe_div_since=None,
+            last_recenter_ts=0.0,
+            recenter_count_24h=0,
+            last_trade_ts=0.0,
+            trades_24h_count=0,
+            oor_edge_distance_pct=0.0015,
+        )
+        self.assertTrue(d_edge["oor_hysteresis_hold"])
+        self.assertIsNone(d_edge["out_of_range_since"])
+        self.assertFalse(d_edge["recenter_eth"])
+
+        # B. 出圈确认已过 300s (共需 600s，还剩 300s 即将自动重开)，此时常规小额 Delta 对冲 ($110 < emergency_trigger $180) 暂缓避免双倍磨损
+        d_pre = evaluate_autonomous_risk(
+            now_ts=1300.0,
+            lp_in_range=False,
+            lp_val_usd=1000.0,
+            delta_usd=110.0,
+            effective_threshold_usd=90.0,
+            stable_present=False,
+            stable_in_range=True,
+            stable_price=1.0,
+            price_divergence=0.002,
+            margin_ratio=0.45,
+            arb_idle_usdc=40.0,
+            out_of_range_since=1000.0,
+            stable_oor_since=None,
+            severe_depeg_streak=0,
+            severe_div_since=None,
+            last_recenter_ts=0.0,
+            recenter_count_24h=0,
+            last_trade_ts=0.0,
+            trades_24h_count=0,
+            oor_edge_distance_pct=0.008,
+        )
+        self.assertTrue(d_pre["pre_recenter_hold"])
+        self.assertEqual(d_pre["hedge_action"], "NONE")
+
+    def test_maker_alo_limit_pricing_and_funding_cashflow_summary(self):
+        from risk_engine import compute_maker_alo_limit_px, summarize_hl_funding_entries
+
+        # Buy Alo must stay strictly below best_ask
+        buy_px = compute_maker_alo_limit_px(is_buy=True, best_bid=1500.0, best_ask=1500.8, sz_decimals=4)
+        self.assertIsNotNone(buy_px)
+        self.assertGreaterEqual(buy_px, 1500.0)
+        self.assertLess(buy_px, 1500.8)
+
+        # Sell Alo must stay strictly above best_bid
+        sell_px = compute_maker_alo_limit_px(is_buy=False, best_bid=1500.0, best_ask=1500.8, sz_decimals=4)
+        self.assertIsNotNone(sell_px)
+        self.assertLessEqual(sell_px, 1500.8)
+        self.assertGreater(sell_px, 1500.0)
+
+        # Tight 1-tick spread clamps safely to bid / ask
+        tight_buy = compute_maker_alo_limit_px(is_buy=True, best_bid=1500.0, best_ask=1500.1, sz_decimals=4)
+        self.assertEqual(tight_buy, 1500.0)
+
+        # userFunding summary sums last 24h ETH cashflows cleanly
+        now_ms = 1_700_100_000_000
+        entries = [
+            {"time": now_ms - 3_600_000, "delta": {"coin": "ETH", "usdc": "0.18"}},
+            {"time": now_ms - 7_200_000, "delta": {"coin": "ETH", "usdc": "-0.05"}},
+            {"time": now_ms - 10_000_000, "delta": {"coin": "BTC", "usdc": "99.0"}},
+            {"time": now_ms - 90_000_000, "delta": {"coin": "ETH", "usdc": "0.50"}},
+        ]
+        summary = summarize_hl_funding_entries(entries, now_ms=now_ms, coin="ETH")
+        self.assertAlmostEqual(summary["funding_24h_usd"], 0.13)
+        self.assertAlmostEqual(summary["funding_window_usd"], 0.63)
+        self.assertEqual(summary["funding_events_24h"], 2)
+
+    def test_oracle_guarded_min_out_and_asymmetric_ticks(self):
+        import sys
+        import types
+        import importlib
+
+        # Stub lightweight web3 module if sandbox lacks third-party web3
+        injected_stub = False
+        if "web3" not in sys.modules:
+            fake_web3_mod = types.ModuleType("web3")
+
+            class _FakeWeb3:
+                @staticmethod
+                def to_checksum_address(addr):
+                    return addr
+
+            fake_web3_mod.Web3 = _FakeWeb3
+            sys.modules["web3"] = fake_web3_mod
+            injected_stub = True
+
+        try:
+            univ3 = importlib.import_module("univ3_helpers")
+            # Asymmetric bullish ticks have wider upper distance than lower distance
+            tl, tu = univ3.compute_ticks_for_asymmetric_range(-202000, 10, 0.049, 0.071)
+            self.assertEqual(tl % 10, 0)
+            self.assertEqual(tu % 10, 0)
+            self.assertGreater(tu - (-202000), (-202000) - tl)
+
+            # Normal slippage check anchored against external oracle passes
+            min_out, _ = univ3.compute_oracle_guarded_min_out(
+                amount_in_raw=100_000_000,  # 100 USDC
+                token_in_is_token0=False,
+                pool_raw_price_1_per_0=1500.0 / 1e12,
+                pool_eth_usd=1500.0,
+                dec0=18,
+                dec1=6,
+                fee=500,
+                max_slippage=0.005,
+                external_ref_eth_usd=1501.0,
+            )
+            self.assertGreater(min_out, 0)
+
+            # Manipulated pool slot0 (> 2.5% divergence vs HL mark_px) raises protective error
+            with self.assertRaises(RuntimeError):
+                univ3.compute_oracle_guarded_min_out(
+                    amount_in_raw=100_000_000,
+                    token_in_is_token0=False,
+                    pool_raw_price_1_per_0=1620.0 / 1e12,
+                    pool_eth_usd=1620.0,
+                    dec0=18,
+                    dec1=6,
+                    fee=500,
+                    max_slippage=0.005,
+                    external_ref_eth_usd=1500.0,
+                )
+        finally:
+            if injected_stub:
+                sys.modules.pop("web3", None)
+
 
 if __name__ == "__main__":
     unittest.main()
+
 

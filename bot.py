@@ -37,11 +37,13 @@ from univ3_helpers import (
     ARB_WETH,
     ARB_USDC,
     ARB_USDT,
+    build_resilient_arbitrum_web3,
     get_erc20_balance,
     deposit_usdc_to_hyperliquid,
     ensure_arbitrum_gas_eth,
     get_pool_state,
     compute_ticks_for_range,
+    compute_ticks_for_asymmetric_range,
     compute_optimal_token0_value_fraction,
     swap_exact_input_single,
     mint_v3_position,
@@ -54,6 +56,8 @@ from univ3_helpers import (
 )
 from risk_engine import (
     fetch_adaptive_eth_range_pct,
+    fetch_adaptive_eth_range_bounds,
+    evaluate_recenter_economics,
     evaluate_autonomous_risk,
     compute_idle_sweep_plan,
     resolve_rebalance_threshold_config,
@@ -65,6 +69,9 @@ from risk_engine import (
     resolve_idle_reserve_config,
     compute_adaptive_idle_reserve_usd,
     resolve_auto_compound_min_config,
+    format_hl_px_value,
+    compute_maker_alo_limit_px,
+    summarize_hl_funding_entries,
 )
 
 logging.basicConfig(
@@ -103,10 +110,17 @@ def round_sz(sz: float, sz_decimals: int) -> float:
 
 
 def format_hl_px(px: float, sz_decimals: int) -> float:
-    if px >= 10000:
-        return float(round(float(f"{px:.5g}")))
-    sig_px = float(f"{px:.5g}")
-    return round(sig_px, max(0, 6 - sz_decimals))
+    return format_hl_px_value(px, sz_decimals)
+
+
+def _mask_rpc_url(url: str) -> str:
+    if not url:
+        return ""
+    if "://" in url:
+        scheme, rest = url.split("://", 1)
+        host = rest.split("/", 1)[0]
+        return f"{scheme}://{host}"
+    return url.split("/", 1)[0]
 
 
 def append_bot_event(event: Dict[str, Any], path: str = "bot_events.jsonl") -> None:
@@ -130,12 +144,12 @@ class AutonomousHedgedLPBot:
         self.reload_config_from_env(force=True)
 
         rpc_url = os.getenv("ARBITRUM_RPC_URL", "https://arb1.arbitrum.io/rpc").strip()
-        if "eth-mainnet" in rpc_url:
-            raise RuntimeError("ARBITRUM_RPC_URL 错误：不能使用 eth-mainnet，请使用 Arbitrum One RPC！")
-
-        self.w3 = Web3(Web3.HTTPProvider(rpc_url, request_kwargs={"timeout": 15}))
-        if not self.w3.is_connected() or self.w3.eth.chain_id != ARB_CHAIN_ID:
-            raise RuntimeError("无法连接到 Arbitrum One (chainId=42161) RPC")
+        self.w3, self.active_rpc_url, self.rpc_candidates = build_resilient_arbitrum_web3(
+            primary_url=rpc_url, timeout=15
+        )
+        logger.info(
+            f"🌐 已连接 Arbitrum One RPC: {_mask_rpc_url(self.active_rpc_url)} (可用备用节点池 {len(self.rpc_candidates)} 个)"
+        )
 
         self.arb_priv_key = os.getenv("ARBITRUM_PRIVATE_KEY", "").strip()
         self.arb_account = eth_account.Account.from_key(self.arb_priv_key) if not _is_placeholder(self.arb_priv_key) else None
@@ -201,8 +215,33 @@ class AutonomousHedgedLPBot:
         self._hl_lev_synced: bool = False
         self._hl_lev_sync_ts: float = 0.0
         self._cached_target_range_pct: Optional[float] = None
+        self._cached_target_range_bounds: Optional[Dict[str, Any]] = None
         self._cached_target_range_ts: float = 0.0
         self._cached_target_range_reason: str = ""
+        self._last_user_funding_fetch_ts: float = 0.0
+        self._cached_funding_24h_usd: Optional[float] = None
+        self.funding_samples_24h: List[Tuple[float, float]] = []
+        self.hl_order_exec_24h: List[Tuple[float, str, float]] = []
+
+    def _rotate_rpc_if_needed(self, err: Exception) -> bool:
+        err_l = str(err).lower()
+        transient_tokens = ("timeout", "timed out", "429", "502", "503", "504", "connection", "remote", "ssl", "reset", "eof", "json")
+        if not any(tok in err_l for tok in transient_tokens):
+            return False
+        try:
+            new_w3, new_url, candidates = build_resilient_arbitrum_web3(
+                primary_url=os.getenv("ARBITRUM_RPC_URL", "https://arb1.arbitrum.io/rpc").strip(),
+                timeout=15,
+                exclude_url=self.active_rpc_url,
+            )
+            self.w3 = new_w3
+            self.active_rpc_url = new_url
+            self.rpc_candidates = candidates
+            logger.warning(f"🔁 主 RPC 异常 ({err_l[:80]})，已自动切换至备用 Arbitrum RPC: {_mask_rpc_url(new_url)}")
+            return True
+        except Exception as rot_err:
+            logger.warning(f"⚠️ 尝试切换 Arbitrum 备用 RPC 失败: {rot_err}")
+            return False
 
     def reload_config_from_env(self, force: bool = False) -> bool:
         """热加载 .env：用户在运行中途修改本金基准、策略比例或风控模式后无需手动重启，下轮巡检即自动生效"""
@@ -295,6 +334,9 @@ class AutonomousHedgedLPBot:
 
         self.eth_range_cfg = os.getenv("ETH_RANGE_PCT", "auto").strip() or "auto"
         self.eth_range_profile = (os.getenv("ETH_RANGE_PROFILE", "turbo").strip() or "turbo").lower()
+        self.eth_range_funding_guard = os.getenv("ETH_RANGE_FUNDING_GUARD", "true").lower() == "true"
+        self.hl_maker_first = os.getenv("HL_MAKER_FIRST", "true").lower() == "true"
+        self.hl_maker_wait_sec = max(3, min(30, int(float(os.getenv("HL_MAKER_WAIT_SECONDS", "12") or "12"))))
         self.stable_range_pct = max(0.0002, min(0.005, float(os.getenv("STABLE_RANGE_PCT", "0.0004"))))
         self.auto_recenter = os.getenv("AUTO_RECENTER", "true").lower() == "true"
         self.out_of_range_confirm_sec = int(os.getenv("OUT_OF_RANGE_CONFIRM_SECONDS", "600"))
@@ -315,6 +357,7 @@ class AutonomousHedgedLPBot:
         fallback_res = float(self.idle_reserve_cfg) if self.idle_reserve_cfg != "auto" else 40.0
         self.idle_usdc_reserve_usd = fallback_res
         self._cached_target_range_ts = 0.0
+        self._cached_target_range_bounds = None
 
         self._env_mtime = cur_mtime
         if not force:
@@ -362,6 +405,8 @@ class AutonomousHedgedLPBot:
         liquidation_px = None
         eth_lev_type = ""
         eth_lev_val = 0
+        cum_funding_since_open: Optional[float] = None
+        cum_funding_all_time: Optional[float] = None
         for p in user_state.get("assetPositions", []):
             pos = p.get("position", {})
             if pos.get("coin") == "ETH":
@@ -375,6 +420,14 @@ class AutonomousHedgedLPBot:
                     eth_lev_val = int(round(float(lev_info.get("value") or 0)))
                 except (TypeError, ValueError):
                     eth_lev_val = 0
+                cf = pos.get("cumFunding") or {}
+                try:
+                    if cf.get("sinceOpen") is not None:
+                        cum_funding_since_open = float(cf["sinceOpen"])
+                    if cf.get("allTime") is not None:
+                        cum_funding_all_time = float(cf["allTime"])
+                except (TypeError, ValueError):
+                    pass
                 break
 
         universe = meta_and_ctxs[0]["universe"]
@@ -382,6 +435,34 @@ class AutonomousHedgedLPBot:
         eth_idx = next(i for i, a in enumerate(universe) if a["name"] == "ETH")
         mark_px = float(ctxs[eth_idx]["markPx"])
         hourly_funding = float(ctxs[eth_idx]["funding"])
+        annual_funding = hourly_funding * 24.0 * 365.0
+
+        now_ts = time.time()
+        self.funding_samples_24h = [(ts, ann) for (ts, ann) in self.funding_samples_24h if (now_ts - ts) <= 86400]
+        self.funding_samples_24h.append((now_ts, annual_funding * 100.0))
+        avg_funding_24h_pct = (
+            sum(ann for _, ann in self.funding_samples_24h) / len(self.funding_samples_24h)
+            if self.funding_samples_24h
+            else annual_funding * 100.0
+        )
+
+        # 每 120s 拉取 Hyperliquid 实收/实付 userFunding 流水，用于真实净收益率归因
+        if (now_ts - self._last_user_funding_fetch_ts) >= 120 or self._cached_funding_24h_usd is None:
+            self._last_user_funding_fetch_ts = now_ts
+            try:
+                now_ms = int(now_ts * 1000)
+                uf_res = requests.post(
+                    f"{constants.MAINNET_API_URL}/info",
+                    json={"type": "userFunding", "user": self.hl_main_addr, "startTime": now_ms - 86_400_000},
+                    timeout=4,
+                )
+                if uf_res.ok:
+                    uf_rows = uf_res.json()
+                    if isinstance(uf_rows, list):
+                        f_sum = summarize_hl_funding_entries(uf_rows, now_ms=now_ms, coin="ETH")
+                        self._cached_funding_24h_usd = float(f_sum["funding_24h_usd"])
+            except Exception as uf_err:
+                logger.debug(f"读取 userFunding 流水忽略非致命异常: {uf_err}")
 
         notional_leverage = (abs(eth_szi) * mark_px / account_val) if (account_val > 0 and mark_px > 0) else 0.0
         liq_distance_pct: Optional[float] = None
@@ -404,7 +485,11 @@ class AutonomousHedgedLPBot:
             "liquidation_px": liquidation_px,
             "mark_px": mark_px,
             "hourly_funding": hourly_funding,
-            "annual_funding": hourly_funding * 24.0 * 365.0,
+            "annual_funding": annual_funding,
+            "avg_funding_24h_pct": avg_funding_24h_pct,
+            "funding_24h_usd": self._cached_funding_24h_usd,
+            "cum_funding_since_open": cum_funding_since_open,
+            "cum_funding_all_time": cum_funding_all_time,
             "eth_lev_type": eth_lev_type,
             "eth_lev_val": eth_lev_val,
         }
@@ -483,30 +568,111 @@ class AutonomousHedgedLPBot:
 
         return "OK"
 
-    def execute_hl_order(
+    def fetch_hl_l2_top(self, coin: str = "ETH") -> Optional[Tuple[float, float]]:
+        try:
+            r = requests.post(
+                f"{constants.MAINNET_API_URL}/info",
+                json={"type": "l2Book", "coin": coin},
+                timeout=4,
+            )
+            if not r.ok:
+                return None
+            data = r.json()
+            levels = data.get("levels") if isinstance(data, dict) else None
+            if not isinstance(levels, list) or len(levels) < 2:
+                return None
+            bids, asks = levels[0], levels[1]
+            if not bids or not asks:
+                return None
+            best_bid = float(bids[0]["px"])
+            best_ask = float(asks[0]["px"])
+            if best_bid > 0 and best_ask > best_bid:
+                return best_bid, best_ask
+        except Exception as e:
+            logger.debug(f"读取 Hyperliquid l2Book 盘口失败: {e}")
+        return None
+
+    def query_hl_order_status(self, oid: int) -> Optional[Dict[str, Any]]:
+        try:
+            r = requests.post(
+                f"{constants.MAINNET_API_URL}/info",
+                json={"type": "orderStatus", "user": self.hl_main_addr, "oid": int(oid)},
+                timeout=4,
+            )
+            if r.ok:
+                data = r.json()
+                if isinstance(data, dict):
+                    return data
+        except Exception as e:
+            logger.debug(f"查询 Hyperliquid 订单状态 #{oid} 失败: {e}")
+        return None
+
+    def _record_hl_fill(
         self,
+        *,
         is_buy: bool,
-        sz: float,
+        fill_sz: float,
+        fill_px: float,
+        mark_px: float,
+        exec_mode: str,
+        fee_rate: float,
+        saved_vs_taker_usd: float = 0.0,
+        notify_tg: bool = True,
+    ) -> None:
+        side_str = "买入平空 (Reduce)" if is_buy else "卖出加空 (Short)"
+        fill_notional = fill_sz * fill_px
+        slip_component = 0.0 if exec_mode == "MAKER_ALO" else abs(fill_px - mark_px) * fill_sz
+        est_cost = slip_component + fill_notional * fee_rate
+        now_ts = time.time()
+        self.last_trade_ts = now_ts
+        self.last_trade_side = "BUY" if is_buy else "SELL"
+        self.pending_hedge_since = None
+        self.trade_timestamps_24h.append(now_ts)
+        self.hl_order_exec_24h.append((now_ts, exec_mode, round(saved_vs_taker_usd, 4)))
+        append_bot_event({
+            "type": "hl_order",
+            "side": self.last_trade_side,
+            "exec_mode": exec_mode,
+            "fee_rate": fee_rate,
+            "sz_eth": round(fill_sz, 5),
+            "mark_px": round(mark_px, 2),
+            "fill_px": round(fill_px, 2),
+            "notional_usd": round(fill_notional, 2),
+            "est_fee_slip_usd": round(est_cost, 4),
+            "saved_vs_taker_usd": round(saved_vs_taker_usd, 4),
+        })
+        if exec_mode == "MAKER_ALO":
+            logger.info(
+                f"🎯 Maker ALO 成交: {side_str} {fill_sz:.4f} ETH (~${fill_notional:.2f}), "
+                f"成交价=${fill_px:.2f} | 省费 +${saved_vs_taker_usd:.4f}"
+            )
+        if notify_tg:
+            mode_tag = "Maker ALO 省费成交" if exec_mode == "MAKER_ALO" else f"{exec_mode} 成交"
+            save_note = f"\n费率节约: +${saved_vs_taker_usd:.3f}" if saved_vs_taker_usd > 0 else ""
+            send_tg(
+                f"🤖 <b>自动对冲执行成功 ({mode_tag})</b>\n"
+                f"操作: {side_str}\n数量: <code>{fill_sz:.4f} ETH</code> (~${fill_notional:.2f}){save_note}"
+            )
+
+    def _execute_ioc_hl_order(
+        self,
+        *,
+        is_buy: bool,
+        sz_rounded: float,
         mark_px: float,
         reduce_only: bool,
-        slippage_override: Optional[float] = None,
+        slip: float,
+        exec_mode: str,
     ) -> None:
-        sz_rounded = round_sz(sz, self.eth_sz_decimals)
         notional = sz_rounded * mark_px
-        if notional < 10.5:
-            logger.info(f"下单金额 ${notional:.2f} 低于 Hyperliquid $10.5 安全门槛，跳过。")
+        if notional < 10.5 or sz_rounded <= 0:
             return
-
-        slip = slippage_override if slippage_override is not None else self.max_slippage
         raw_limit_px = mark_px * (1 + slip) if is_buy else mark_px * (1 - slip)
         limit_px = format_hl_px(raw_limit_px, self.eth_sz_decimals)
         side_str = "买入平空 (Reduce)" if is_buy else "卖出加空 (Short)"
-
-        if self.dry_run:
-            logger.info(f"[模拟 DRY_RUN] 计划执行 {side_str}: {sz_rounded} ETH (~${notional:.2f}), 限价=${limit_px}")
-            return
-
-        logger.info(f"⚡ 发送真实订单: {side_str} {sz_rounded} ETH (~${notional:.2f}), 限价=${limit_px} (滑点上限 {slip*100:.2f}%)")
+        logger.info(
+            f"⚡ 发送真实订单 [{exec_mode}]: {side_str} {sz_rounded} ETH (~${notional:.2f}), 限价=${limit_px} (滑点上限 {slip*100:.2f}%)"
+        )
         res = self.exchange.order("ETH", is_buy, sz_rounded, limit_px, {"limit": {"tif": "Ioc"}}, reduce_only=reduce_only)
         if res.get("status") == "ok":
             statuses = res.get("response", {}).get("data", {}).get("statuses", [])
@@ -518,25 +684,160 @@ class AutonomousHedgedLPBot:
             filled_info = next((st.get("filled") for st in statuses if isinstance(st, dict) and isinstance(st.get("filled"), dict)), None)
             fill_px = float(filled_info["avgPx"]) if filled_info and filled_info.get("avgPx") else mark_px
             fill_sz = float(filled_info["totalSz"]) if filled_info and filled_info.get("totalSz") else sz_rounded
-            fill_notional = fill_sz * fill_px
-            slip_cost_usd = abs(fill_px - mark_px) * fill_sz + fill_notional * 0.00045
-            self.last_trade_ts = time.time()
-            self.last_trade_side = "BUY" if is_buy else "SELL"
-            self.pending_hedge_since = None
-            self.trade_timestamps_24h.append(self.last_trade_ts)
-            append_bot_event({
-                "type": "hl_order",
-                "side": self.last_trade_side,
-                "sz_eth": round(fill_sz, 5),
-                "mark_px": round(mark_px, 2),
-                "fill_px": round(fill_px, 2),
-                "notional_usd": round(fill_notional, 2),
-                "est_fee_slip_usd": round(slip_cost_usd, 4),
-            })
-            send_tg(f"🤖 <b>自动对冲执行成功</b>\n操作: {side_str}\n数量: <code>{sz_rounded} ETH</code> (~${notional:.2f})")
+            self._record_hl_fill(
+                is_buy=is_buy,
+                fill_sz=fill_sz,
+                fill_px=fill_px,
+                mark_px=mark_px,
+                exec_mode=exec_mode,
+                fee_rate=0.00045,
+                saved_vs_taker_usd=0.0,
+            )
         else:
             logger.error(f"❌ 下单失败: {res}")
             send_tg(f"❌ <b>Hyperliquid 下单报错</b>: <code>{res}</code>")
+
+    def execute_hl_order(
+        self,
+        is_buy: bool,
+        sz: float,
+        mark_px: float,
+        reduce_only: bool,
+        slippage_override: Optional[float] = None,
+        prefer_maker: Optional[bool] = None,
+        exec_reason: str = "NORMAL",
+    ) -> None:
+        sz_rounded = round_sz(sz, self.eth_sz_decimals)
+        notional = sz_rounded * mark_px
+        if notional < 10.5:
+            logger.info(f"下单金额 ${notional:.2f} 低于 Hyperliquid $10.5 安全门槛，跳过。")
+            return
+
+        slip = slippage_override if slippage_override is not None else self.max_slippage
+        side_str = "买入平空 (Reduce)" if is_buy else "卖出加空 (Short)"
+        use_maker = (
+            self.hl_maker_first
+            if prefer_maker is None
+            else bool(prefer_maker)
+        ) and exec_reason not in ("EMERGENCY_FAST", "ORPHAN_CLEANUP", "RECENTER_ALIGN")
+
+        if self.dry_run:
+            mode_lbl = "Maker ALO 优先" if use_maker else "IOC"
+            logger.info(f"[模拟 DRY_RUN · {mode_lbl}] 计划执行 {side_str}: {sz_rounded} ETH (~${notional:.2f})")
+            return
+
+        if use_maker:
+            remaining_sz = sz_rounded
+            total_maker_filled = 0.0
+            weighted_maker_px = 0.0
+            half_wait = max(2.0, min(8.0, self.hl_maker_wait_sec / 2.0))
+
+            for chase_round in range(2):
+                if remaining_sz * mark_px < 10.5:
+                    break
+                l2_top = self.fetch_hl_l2_top("ETH")
+                if not l2_top:
+                    break
+                maker_px = compute_maker_alo_limit_px(
+                    is_buy=is_buy,
+                    best_bid=l2_top[0],
+                    best_ask=l2_top[1],
+                    sz_decimals=self.eth_sz_decimals,
+                )
+                if not maker_px:
+                    break
+
+                logger.info(
+                    f"🎯 挂出 Maker ALO 被动单 (第 {chase_round + 1} 轮): {side_str} {remaining_sz} ETH @ ${maker_px} "
+                    f"(L2盘口 ${l2_top[0]:.2f}/${l2_top[1]:.2f})"
+                )
+                res = self.exchange.order("ETH", is_buy, remaining_sz, maker_px, {"limit": {"tif": "Alo"}}, reduce_only=reduce_only)
+                if res.get("status") != "ok":
+                    break
+                statuses = res.get("response", {}).get("data", {}).get("statuses", [])
+                rejected_err = next((st["error"] for st in statuses if isinstance(st, dict) and "error" in st), None)
+                if rejected_err:
+                    logger.info(f"ℹ️ ALO 被动挂单价格接近盘口被拒 ({rejected_err})，切换回 IOC 立即对齐。")
+                    break
+
+                filled_st = next((st.get("filled") for st in statuses if isinstance(st, dict) and isinstance(st.get("filled"), dict)), None)
+                if filled_st:
+                    f_sz = float(filled_st.get("totalSz") or remaining_sz)
+                    f_px = float(filled_st.get("avgPx") or maker_px)
+                    weighted_maker_px = ((weighted_maker_px * total_maker_filled) + (f_px * f_sz)) / max(1e-9, total_maker_filled + f_sz)
+                    total_maker_filled += f_sz
+                    remaining_sz = round_sz(max(0.0, sz_rounded - total_maker_filled), self.eth_sz_decimals)
+                    break
+
+                resting_st = next((st.get("resting") for st in statuses if isinstance(st, dict) and isinstance(st.get("resting"), dict)), None)
+                if not resting_st or not resting_st.get("oid"):
+                    break
+
+                oid = int(resting_st["oid"])
+                time.sleep(half_wait)
+
+                # 查询挂单最新状态，若未全成则撤单并检查累计成交
+                try:
+                    self.exchange.cancel("ETH", oid)
+                except Exception as cancel_err:
+                    logger.debug(f"撤单 ALO #{oid} 提示（可能已成交）: {cancel_err}")
+
+                st_info = self.query_hl_order_status(oid)
+                ord_body = ((st_info or {}).get("order") or {}).get("order") or {}
+                try:
+                    orig_sz_q = float(ord_body.get("origSz") or remaining_sz)
+                    rem_sz_q = float(ord_body.get("sz") or 0.0)
+                    filled_delta = max(0.0, orig_sz_q - rem_sz_q)
+                    avg_px_q = float(ord_body.get("limitPx") or maker_px)
+                except (TypeError, ValueError):
+                    filled_delta = 0.0
+                    avg_px_q = maker_px
+
+                ord_status_str = str(((st_info or {}).get("order") or {}).get("status") or "").lower()
+                if ord_status_str == "filled" and filled_delta <= 0:
+                    filled_delta = remaining_sz
+
+                if filled_delta > 0:
+                    weighted_maker_px = ((weighted_maker_px * total_maker_filled) + (avg_px_q * filled_delta)) / max(1e-9, total_maker_filled + filled_delta)
+                    total_maker_filled += filled_delta
+                    remaining_sz = round_sz(max(0.0, sz_rounded - total_maker_filled), self.eth_sz_decimals)
+
+                if remaining_sz * mark_px < 10.5:
+                    break
+
+            if total_maker_filled > 0:
+                maker_notional = total_maker_filled * weighted_maker_px
+                # Hyperliquid ALO (0.015% Maker vs 0.045% Taker) 至少节省 0.030% 费率 + 半点差
+                saved_usd = maker_notional * 0.00030
+                self._record_hl_fill(
+                    is_buy=is_buy,
+                    fill_sz=total_maker_filled,
+                    fill_px=weighted_maker_px,
+                    mark_px=mark_px,
+                    exec_mode="MAKER_ALO",
+                    fee_rate=0.00015,
+                    saved_vs_taker_usd=saved_usd,
+                )
+
+            if remaining_sz * mark_px >= 10.5:
+                self._execute_ioc_hl_order(
+                    is_buy=is_buy,
+                    sz_rounded=remaining_sz,
+                    mark_px=mark_px,
+                    reduce_only=reduce_only,
+                    slip=slip,
+                    exec_mode="IOC_FALLBACK",
+                )
+            return
+
+        self._execute_ioc_hl_order(
+            is_buy=is_buy,
+            sz_rounded=sz_rounded,
+            mark_px=mark_px,
+            reduce_only=reduce_only,
+            slip=slip,
+            exec_mode=exec_reason if exec_reason in ("EMERGENCY_FAST", "RECENTER_ALIGN") else "IOC_TIF",
+        )
 
     def inspect_stable_pool(self) -> Dict[str, Any]:
         if self.stable_nft_id <= 0:
@@ -567,15 +868,25 @@ class AutonomousHedgedLPBot:
             return {}
 
     def recenter_range(self, trigger_source: str = "自动巡检触发") -> None:
-        """全自动重置到新台阶：撤出旧 LP -> 兑换为最优比例 -> 按最新波动率自适应 Mint 新区间 LP -> 更新 .env -> 对齐 HL 空单"""
-        eth_range_pct, eth_range_reason = fetch_adaptive_eth_range_pct(self.eth_range_cfg, profile=self.eth_range_profile)
+        """全自动重置到新台阶：撤出旧 LP -> 外部预言机护航换币 -> 按波动率+趋势偏度+资金费率护栏重开新区间 -> 更新 .env -> 对齐 HL 空单"""
+        hl = self.get_hl_eth_state()
+        range_bounds = fetch_adaptive_eth_range_bounds(
+            self.eth_range_cfg,
+            profile=self.eth_range_profile,
+            annual_funding_pct=hl["annual_funding"] * 100.0,
+            funding_guard_enabled=self.eth_range_funding_guard,
+        )
+        eth_range_pct = float(range_bounds["sym_pct"])
+        lower_pct = float(range_bounds["lower_pct"])
+        upper_pct = float(range_bounds["upper_pct"])
+        eth_range_reason = str(range_bounds["reason"])
+        trend_bias = str(range_bounds.get("trend_bias") or "NEUTRAL")
         logger.info(f"🔄 正在执行【ETH LP 重置到新台阶】({trigger_source} | {eth_range_reason})...")
         if self.eth_usdc_nft_id <= 0:
             raise RuntimeError("未配置 ETH_USDC_NFT_ID，无法重置")
         if not self.arb_account and not self.dry_run:
             raise RuntimeError("实盘重置需要配置 ARBITRUM_PRIVATE_KEY")
 
-        hl = self.get_hl_eth_state()
         old_nft_id = self.eth_usdc_nft_id
         old_lp = get_uniswap_position_details(self.w3, old_nft_id)
         old_eth_amt = old_lp["amount0"] if old_lp["token0"] == ARB_WETH else old_lp["amount1"]
@@ -603,7 +914,7 @@ class AutonomousHedgedLPBot:
             pos_usdc_raw = 0
 
         pool = get_pool_state(self.w3, ARB_WETH, ARB_USDC, 500)
-        tick_l, tick_u = compute_ticks_for_range(pool["current_tick"], pool["tick_spacing"], eth_range_pct)
+        tick_l, tick_u = compute_ticks_for_asymmetric_range(pool["current_tick"], pool["tick_spacing"], lower_pct, upper_pct)
         frac_weth = compute_optimal_token0_value_fraction(pool["sqrt_p"], tick_l, tick_u)
 
         swap_notional_usd = 0.0
@@ -613,12 +924,12 @@ class AutonomousHedgedLPBot:
 
         if self.dry_run:
             logger.info(
-                f"[DRY_RUN] 将以当前市价 ${pool['price_1_per_0']:.2f} 重置 ±{eth_range_pct*100:.0f}% 区间 [{tick_l}, {tick_u}]，目标 WETH 比例 {frac_weth*100:.1f}%"
+                f"[DRY_RUN] 将以当前市价 ${pool['price_1_per_0']:.2f} 重置 -{lower_pct*100:.1f}%/+{upper_pct*100:.1f}% ({trend_bias}) 区间 [{tick_l}, {tick_u}]，目标 WETH 比例 {frac_weth*100:.1f}%"
             )
             new_nft_id = old_nft_id
             new_eth_amt = (old_val_usd * frac_weth) / pool["price_1_per_0"]
-            new_px_low = pool["price_1_per_0"] * (1 - eth_range_pct)
-            new_px_high = pool["price_1_per_0"] * (1 + eth_range_pct)
+            new_px_low = pool["price_1_per_0"] * (1 - lower_pct)
+            new_px_high = pool["price_1_per_0"] * (1 + upper_pct)
         else:
             weth_val_usd = (pos_weth_raw / 1e18) * pool["price_1_per_0"]
             usdc_val_usd = pos_usdc_raw / 1e6
@@ -628,13 +939,29 @@ class AutonomousHedgedLPBot:
             def _swap_with_emergency_slip(token_in: str, token_out: str, amt_raw: int) -> int:
                 try:
                     return swap_exact_input_single(
-                        self.w3, self.arb_account, token_in, token_out, 500, amt_raw, self.max_slippage, dry_run=False
+                        self.w3,
+                        self.arb_account,
+                        token_in,
+                        token_out,
+                        500,
+                        amt_raw,
+                        self.max_slippage,
+                        dry_run=False,
+                        external_ref_eth_usd=hl["mark_px"],
                     )
                 except Exception as first_err:
                     emergency_slip = min(0.025, max(self.max_slippage * 3.0, 0.015))
                     logger.warning(f"重开换币滑点重试 ({emergency_slip*100:.1f}%): {first_err}")
                     return swap_exact_input_single(
-                        self.w3, self.arb_account, token_in, token_out, 500, amt_raw, emergency_slip, dry_run=False
+                        self.w3,
+                        self.arb_account,
+                        token_in,
+                        token_out,
+                        500,
+                        amt_raw,
+                        emergency_slip,
+                        dry_run=False,
+                        external_ref_eth_usd=hl["mark_px"],
                     )
 
             try:
@@ -661,7 +988,6 @@ class AutonomousHedgedLPBot:
                     self.w3, self.arb_account, pool["token0"], pool["token1"], 500, tick_l, tick_u, pos_weth_raw, pos_usdc_raw, dry_run=False
                 )
             except Exception as recenter_err:
-                # 防止旧 LP 已撤出归零但后续 Swap/Mint 失败，导致产生“裸持 WETH + 无人管空单”的半残状态
                 try:
                     old_check = get_uniswap_position_details(self.w3, old_nft_id)
                     if old_check["liquidity"] == 0:
@@ -676,6 +1002,8 @@ class AutonomousHedgedLPBot:
                                 hl["mark_px"],
                                 reduce_only=True,
                                 slippage_override=0.02,
+                                prefer_maker=False,
+                                exec_reason="ORPHAN_CLEANUP",
                             )
                         send_tg(
                             f"🚨 <b>重开区间中断应急保护已触发</b>\n"
@@ -709,7 +1037,15 @@ class AutonomousHedgedLPBot:
             hl_align_notional = abs(delta_eth) * hl["mark_px"]
             hl_align_slip = hl_align_notional * 0.00045
             is_buy = delta_eth > 0
-            self.execute_hl_order(is_buy, abs(delta_eth), hl["mark_px"], reduce_only=is_buy, slippage_override=0.012)
+            self.execute_hl_order(
+                is_buy,
+                abs(delta_eth),
+                hl["mark_px"],
+                reduce_only=is_buy,
+                slippage_override=0.012,
+                prefer_maker=False,
+                exec_reason="RECENTER_ALIGN",
+            )
 
         total_slippage_usd = swap_slippage_usd + hl_align_slip
         total_wear_usd = gas_cost_usd + total_slippage_usd
@@ -718,7 +1054,7 @@ class AutonomousHedgedLPBot:
                 f"📊 [重开结算] NFT #{old_nft_id}->#{new_nft_id} | 领取手续费=${collected_fees_usd:.4f} | "
                 f"换币规模=${swap_notional_usd:.2f} | 滑点与池费磨损=${total_slippage_usd:.4f} | "
                 f"Gas磨损=${gas_cost_usd:.4f} ({gas_used_eth:.6f} ETH) | 合计磨损=${total_wear_usd:.4f} | "
-                f"新区间=[${new_px_low:.0f}, ${new_px_high:.0f}]"
+                f"新区间=[${new_px_low:.0f}, ${new_px_high:.0f}] ({trend_bias})"
             )
             append_bot_event({
                 "type": "eth_recenter",
@@ -734,6 +1070,9 @@ class AutonomousHedgedLPBot:
                 "total_wear_usd": round(total_wear_usd, 4),
                 "price_lower": round(new_px_low, 2),
                 "price_upper": round(new_px_high, 2),
+                "lower_pct": round(lower_pct * 100, 2),
+                "upper_pct": round(upper_pct * 100, 2),
+                "trend_bias": trend_bias,
             })
 
         now_ts = time.time()
@@ -742,6 +1081,8 @@ class AutonomousHedgedLPBot:
         self.out_of_range_since = None
         self.pending_hedge_since = None
         self._cached_target_range_pct = eth_range_pct
+        self._cached_target_range_bounds = range_bounds
+        self._cached_target_range_reason = eth_range_reason
         self._cached_target_range_ts = now_ts
         self.was_in_range = True
 
@@ -905,6 +1246,8 @@ class AutonomousHedgedLPBot:
                         hl_orphan["mark_px"],
                         reduce_only=True,
                         slippage_override=0.02,
+                        prefer_maker=False,
+                        exec_reason="ORPHAN_CLEANUP",
                     )
             except Exception as orphan_err:
                 logger.warning(f"检查/清理残留 HL 仓位时提示: {orphan_err}")
@@ -1023,6 +1366,7 @@ class AutonomousHedgedLPBot:
             config_value=self.rebalance_threshold_cfg,
             lp_range_width_pct=lp_range_width_pct,
             trades_24h=len(self.trade_timestamps_24h),
+            annual_funding_pct=hl["annual_funding"] * 100.0,
         )
 
         logger.info(
@@ -1066,14 +1410,21 @@ class AutonomousHedgedLPBot:
         now_ts = time.time()
         if (now_ts - self._cached_target_range_ts) >= 900 or self._cached_target_range_pct is None:
             try:
-                t_pct, t_reason = fetch_adaptive_eth_range_pct(self.eth_range_cfg, profile=self.eth_range_profile)
-                self._cached_target_range_pct = t_pct
-                self._cached_target_range_reason = t_reason
+                t_bounds = fetch_adaptive_eth_range_bounds(
+                    self.eth_range_cfg,
+                    profile=self.eth_range_profile,
+                    annual_funding_pct=hl["annual_funding"] * 100.0,
+                    funding_guard_enabled=self.eth_range_funding_guard,
+                )
+                self._cached_target_range_bounds = t_bounds
+                self._cached_target_range_pct = float(t_bounds["sym_pct"])
+                self._cached_target_range_reason = str(t_bounds["reason"])
                 self._cached_target_range_ts = now_ts
             except Exception:
                 pass
 
         self.recenter_timestamps_24h = [t for t in self.recenter_timestamps_24h if now_ts - t < 86400]
+        self.hl_order_exec_24h = [(ts, m, sv) for (ts, m, sv) in self.hl_order_exec_24h if (now_ts - ts) < 86400]
         self.price_history = [(ts, px) for (ts, px) in self.price_history if now_ts - ts <= 1800]
         self.price_history.append((now_ts, float(hl["mark_px"])))
         if len(self.price_history) >= 2:
@@ -1085,6 +1436,13 @@ class AutonomousHedgedLPBot:
 
         price_divergence = abs(uni_eth_px - hl["mark_px"]) / hl["mark_px"]
         proposed_trade_side = "BUY" if delta_eth > 0 else "SELL"
+
+        oor_edge_distance_pct: Optional[float] = None
+        if not lp["in_range"] and price_upper > price_lower > 0 and uni_eth_px > 0:
+            if uni_eth_px < price_lower:
+                oor_edge_distance_pct = max(0.0, (price_lower - uni_eth_px) / price_lower)
+            elif uni_eth_px > price_upper:
+                oor_edge_distance_pct = max(0.0, (uni_eth_px - price_upper) / price_upper)
 
         decision = evaluate_autonomous_risk(
             now_ts=now_ts,
@@ -1125,6 +1483,7 @@ class AutonomousHedgedLPBot:
             max_price_divergence=self.max_price_divergence,
             margin_rescue_ratio=self.auto_margin_rescue_ratio,
             margin_emergency_ratio=self.auto_margin_emergency_ratio,
+            oor_edge_distance_pct=oor_edge_distance_pct,
         )
 
         self.out_of_range_since = decision["out_of_range_since"]
@@ -1149,9 +1508,15 @@ class AutonomousHedgedLPBot:
             logger.info(
                 f"🛡️ [剧烈行情冲击刹车] 近 30 分钟 ETH 振幅 {price_move_30m_pct*100:.1f}% >= 8%，暂停重开 LP，锁死 1:1 零无常损失对冲态。"
             )
+        if decision.get("oor_hysteresis_hold") and not lp["in_range"]:
+            logger.info(
+                f"🛡️ [边缘迟滞防抖] 当前仅贴边出圈 {(oor_edge_distance_pct or 0)*100:.2f}% (< 0.30%)，暂缓计时以防临界摩擦误重开。"
+            )
 
-        # 3. 持续出圈确认 OR 旧宽区间显著宽于当前集中目标 (>= 1.40x) 时，全自动重开收窄区间提效
-        should_tighten_legacy_band = bool(
+        # 3. 持续出圈确认 OR 旧宽区间显著宽于当前集中目标 (>= 1.40x 且 48h 内可回本) 时，全自动重开收窄区间提效
+        should_tighten_legacy_band = False
+        tighten_econ: Optional[Dict[str, Any]] = None
+        if (
             self.auto_recenter
             and not decision["shock_hold"]
             and lp["in_range"]
@@ -1161,12 +1526,22 @@ class AutonomousHedgedLPBot:
             and price_divergence <= self.max_price_divergence
             and (self.last_recenter_ts <= 0.0 or (now_ts - self.last_recenter_ts) >= self.recenter_cooldown_sec)
             and len(self.recenter_timestamps_24h) < self.max_daily_recenters
-        )
+        ):
+            tighten_econ = evaluate_recenter_economics(
+                lp_val_usd=lp_val,
+                cur_width_pct=lp_range_width_pct,
+                target_width_pct=self._cached_target_range_pct,
+                est_hl_align_usd=delta_usd,
+            )
+            should_tighten_legacy_band = bool(tighten_econ["worth_it"])
+            if not should_tighten_legacy_band:
+                logger.info(f"ℹ️ [经济账拦截收窄] {tighten_econ['reason']}，暂保留当前区间继续收租。")
+
         if (decision["recenter_eth"] or should_tighten_legacy_band) and not _reentered:
             reason_txt = (
                 f"持续出圈 {self.out_of_range_confirm_sec // 60} 分钟自动重开"
                 if decision["recenter_eth"]
-                else f"区间收窄集中提效 (±{lp_range_width_pct*100:.1f}% -> ±{self._cached_target_range_pct*100:.1f}%)"
+                else f"区间收窄集中提效 (±{lp_range_width_pct*100:.1f}% -> ±{self._cached_target_range_pct*100:.1f}% | {tighten_econ['reason'] if tighten_econ else ''})"
             )
             try:
                 self.recenter_range(trigger_source=reason_txt)
@@ -1206,13 +1581,23 @@ class AutonomousHedgedLPBot:
 
         # 5. 震荡防锯齿缓冲 + 对冲调仓（常规冷却 vs 突发大偏差快速纠偏通道）
         if decision["hedge_action"] in ("NORMAL", "EMERGENCY_FAST"):
-            if decision["hedge_action"] == "EMERGENCY_FAST":
+            is_emergency = decision["hedge_action"] == "EMERGENCY_FAST"
+            if is_emergency:
                 logger.warning(f"⚡ [突发大偏差快速对冲] 偏差 ${delta_usd:.2f} 触发紧急通道（跳过常规冷却与缓冲）")
             is_buy = delta_eth > 0
             reduce_only = (current_szi < 0) if is_buy else False
             trade_sz = min(delta_eth, abs(current_szi)) if (is_buy and reduce_only) else abs(delta_eth)
-            urgent_slip = max(self.max_slippage, 0.012) if (decision["hedge_action"] == "EMERGENCY_FAST" or is_reducing_short) else None
-            self.execute_hl_order(is_buy, trade_sz, hl["mark_px"], reduce_only, slippage_override=urgent_slip)
+            urgent_slip = max(self.max_slippage, 0.012) if (is_emergency or is_reducing_short) else None
+            use_maker_now = self.hl_maker_first and not is_emergency and not is_reducing_short
+            self.execute_hl_order(
+                is_buy,
+                trade_sz,
+                hl["mark_px"],
+                reduce_only,
+                slippage_override=urgent_slip,
+                prefer_maker=use_maker_now,
+                exec_reason="EMERGENCY_FAST" if is_emergency else "NORMAL",
+            )
         elif decision.get("anti_whipsaw_hold"):
             logger.info(
                 f"🛡️ [震荡防锯齿缓冲] {decision.get('anti_whipsaw_reason', '缓冲过滤中')} | "
@@ -1388,6 +1773,10 @@ class AutonomousHedgedLPBot:
             except Exception as sweep_err:
                 logger.warning(f"⚠️ 零钱自动归集生息提示: {sweep_err}")
 
+        maker_orders_24h = sum(1 for _, mode, _ in self.hl_order_exec_24h if mode == "MAKER_ALO")
+        maker_saved_usd_24h = round(sum(sv for _, _, sv in self.hl_order_exec_24h), 4)
+        cur_bounds = self._cached_target_range_bounds or {}
+
         write_state_atomic(
             {
                 "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -1399,6 +1788,14 @@ class AutonomousHedgedLPBot:
                 "automation": {
                     "eth_range_cfg": self.eth_range_cfg,
                     "eth_range_profile": self.eth_range_profile,
+                    "eth_range_funding_guard": self.eth_range_funding_guard,
+                    "eth_range_trend_bias": str(cur_bounds.get("trend_bias") or "NEUTRAL"),
+                    "eth_range_lower_pct": round(float(cur_bounds.get("lower_pct") or lp_range_width_pct or 0.06) * 100, 2),
+                    "eth_range_upper_pct": round(float(cur_bounds.get("upper_pct") or lp_range_width_pct or 0.06) * 100, 2),
+                    "hl_maker_first": self.hl_maker_first,
+                    "maker_orders_24h": maker_orders_24h,
+                    "maker_saved_usd_24h": maker_saved_usd_24h,
+                    "active_rpc_host": _mask_rpc_url(self.active_rpc_url),
                     "rebalance_threshold_cfg": self.rebalance_threshold_cfg,
                     "effective_threshold_reason": threshold_reason,
                     "idle_reserve_cfg": self.idle_reserve_cfg,
@@ -1420,6 +1817,8 @@ class AutonomousHedgedLPBot:
                     "auto_black_swan_exit": self.auto_black_swan_exit,
                     "anti_whipsaw_hold": bool(decision.get("anti_whipsaw_hold")),
                     "anti_whipsaw_reason": str(decision.get("anti_whipsaw_reason") or ""),
+                    "oor_hysteresis_hold": bool(decision.get("oor_hysteresis_hold")),
+                    "pre_recenter_hold": bool(decision.get("pre_recenter_hold")),
                     "required_threshold_usd": float(decision.get("required_threshold_usd") or effective_threshold),
                     "last_trade_side": self.last_trade_side or "",
                     "shock_hold": bool(decision["shock_hold"]),
@@ -1471,6 +1870,10 @@ class AutonomousHedgedLPBot:
                     "liquidation_px": round(hl["liquidation_px"], 2) if hl["liquidation_px"] else None,
                     "mark_px": round(hl["mark_px"], 2),
                     "annual_funding_pct": round(hl["annual_funding"] * 100, 2),
+                    "avg_funding_24h_pct": round(hl["avg_funding_24h_pct"], 2),
+                    "funding_24h_usd": hl.get("funding_24h_usd"),
+                    "cum_funding_since_open": hl.get("cum_funding_since_open"),
+                    "cum_funding_all_time": hl.get("cum_funding_all_time"),
                 },
                 "delta": {
                     "delta_eth": round(delta_eth, 5),
@@ -1492,12 +1895,12 @@ class AutonomousHedgedLPBot:
                     "lp_realized_pnl_usd": round(net_pnl_usd - hl["unrealized_pnl"], 2),
                     "unclaimed_fees_usd": round(total_unclaimed_fees_usd, 4),
                     "eth_price": round(hl["mark_px"], 2),
+                    "annual_funding_pct": round(hl["annual_funding"] * 100, 2),
                     "trades_24h": len(self.trade_timestamps_24h),
                     "recenters_24h": len(self.recenter_timestamps_24h),
                 }
                 with open("bot_history.jsonl", "a", encoding="utf-8") as hf:
                     hf.write(json.dumps(snap, ensure_ascii=False) + "\n")
-                # 若行数超过 3500 行则裁剪保留最新 2500 行，避免无限膨胀
                 if os.path.getsize("bot_history.jsonl") > 900_000:
                     with open("bot_history.jsonl", "r", encoding="utf-8") as rf:
                         all_rows = rf.readlines()
@@ -1521,6 +1924,14 @@ class AutonomousHedgedLPBot:
                 self.run_once()
             except Exception as e:
                 logger.exception(f"主循环发生异常: {e}")
+                rotated = self._rotate_rpc_if_needed(e)
+                if rotated:
+                    try:
+                        self.run_once()
+                        time.sleep(self.poll_interval)
+                        continue
+                    except Exception as retry_err:
+                        logger.warning(f"⚠️ 切换备用 RPC 后重试巡检仍失败: {retry_err}")
                 self.rate_limited_alert("loop_err", f"⚠️ <b>机器人运行异常</b>: <code>{str(e)[:200]}</code>", 900)
             time.sleep(self.poll_interval)
 

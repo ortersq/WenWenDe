@@ -120,15 +120,116 @@ def normalize_external_candles(source: str, payload: Any) -> List[Dict[str, Any]
     return out
 
 
-def fetch_adaptive_eth_range_pct(config_value: str = "auto", profile: str = "turbo") -> Tuple[float, str]:
+def _compute_vol_stats_from_candles(candles: List[Dict[str, Any]]) -> Tuple[float, float]:
+    """返回 (7日振幅%, 年化波动率%)"""
+    highs: List[float] = []
+    lows: List[float] = []
+    closes: List[float] = []
+    for c in candles:
+        try:
+            h = float(c.get("h", 0))
+            l = float(c.get("l", 0))
+            cl = float(c.get("c", 0))
+            if h > 0 and l > 0 and cl > 0:
+                highs.append(h)
+                lows.append(l)
+                closes.append(cl)
+        except (TypeError, ValueError):
+            continue
+
+    if len(closes) < 6 or min(lows) <= 0:
+        return 0.0, 0.0
+
+    amplitude_pct = ((max(highs) - min(lows)) / min(lows)) * 100.0
+    log_rets: List[float] = []
+    for i in range(1, len(closes)):
+        if closes[i - 1] > 0 and closes[i] > 0:
+            log_rets.append(math.log(closes[i] / closes[i - 1]))
+
+    annual_vol_pct = 0.0
+    if len(log_rets) >= 2:
+        mean_r = sum(log_rets) / len(log_rets)
+        var = sum((r - mean_r) ** 2 for r in log_rets) / (len(log_rets) - 1)
+        annual_vol_pct = math.sqrt(var) * math.sqrt(365.0 * 6.0) * 100.0
+    return amplitude_pct, annual_vol_pct
+
+
+def _calc_ema(values: List[float], period: int) -> List[float]:
+    if not values or period <= 1:
+        return list(values)
+    alpha = 2.0 / (period + 1.0)
+    out = [values[0]]
+    for v in values[1:]:
+        out.append(alpha * v + (1.0 - alpha) * out[-1])
+    return out
+
+
+def compute_asymmetric_eth_range_from_candles(
+    candles: List[Dict[str, Any]], config_value: str = "auto", profile: str = "turbo"
+) -> Dict[str, Any]:
+    """根据波动率与短期趋势偏度计算不对称上下界（总带宽稳健，降低顺势秒出圈频率）"""
+    sym_w, base_reason = compute_adaptive_eth_range_from_candles(candles, config_value=config_value, profile=profile)
+    amplitude_pct, annual_vol_pct = _compute_vol_stats_from_candles(candles)
+
     raw = (config_value or "auto").strip().lower()
     if raw and raw != "auto":
-        return compute_adaptive_eth_range_from_candles([], config_value, profile=profile)
+        return {
+            "lower_pct": round(sym_w, 4),
+            "upper_pct": round(sym_w, 4),
+            "sym_pct": round(sym_w, 4),
+            "trend_bias": "NEUTRAL",
+            "amplitude_pct": round(amplitude_pct, 2),
+            "annual_vol_pct": round(annual_vol_pct, 2),
+            "reason": base_reason,
+        }
 
-    prof = (profile or "turbo").strip().lower()
-    fallback_w = 0.15 if prof == "conservative" else (0.09 if prof == "yield" else 0.06)
+    closes: List[float] = []
+    for c in candles:
+        try:
+            cl = float(c.get("c", 0))
+            if cl > 0:
+                closes.append(cl)
+        except (TypeError, ValueError):
+            continue
 
-    # 1. 主源 Hyperliquid (含 1 次快速重试)
+    lower_pct = sym_w
+    upper_pct = sym_w
+    trend_bias = "NEUTRAL"
+    bias_note = ""
+
+    if len(closes) >= 12:
+        ema8 = _calc_ema(closes, 8)
+        ema24 = _calc_ema(closes, 24)
+        cur_close = closes[-1]
+        cur_ema8 = ema8[-1]
+        cur_ema24 = ema24[-1]
+        if cur_ema24 > 0 and cur_ema8 > 0:
+            ema_spread = (cur_ema8 - cur_ema24) / cur_ema24
+            momentum = (cur_close - cur_ema8) / cur_ema8
+            if ema_spread >= 0.008 and momentum >= -0.004:
+                trend_bias = "BULLISH"
+                lower_pct = max(0.035, round(sym_w * 0.82, 4))
+                upper_pct = min(0.35, round(sym_w * 1.18, 4))
+                bias_note = f" | 偏多趋势微偏 (-{lower_pct*100:.1f}% / +{upper_pct*100:.1f}%)"
+            elif ema_spread <= -0.008 and momentum <= 0.004:
+                trend_bias = "BEARISH"
+                lower_pct = min(0.35, round(sym_w * 1.18, 4))
+                upper_pct = max(0.035, round(sym_w * 0.82, 4))
+                bias_note = f" | 偏空趋势微偏 (-{lower_pct*100:.1f}% / +{upper_pct*100:.1f}%)"
+
+    return {
+        "lower_pct": round(lower_pct, 4),
+        "upper_pct": round(upper_pct, 4),
+        "sym_pct": round(sym_w, 4),
+        "trend_bias": trend_bias,
+        "amplitude_pct": round(amplitude_pct, 2),
+        "annual_vol_pct": round(annual_vol_pct, 2),
+        "reason": f"{base_reason}{bias_note}",
+    }
+
+
+def _fetch_eth_candles_with_fallback() -> Tuple[List[Dict[str, Any]], str]:
+    """依次尝试 Hyperliquid / Binance Vision / OKX 获取最近 7 日 4h ETH K 线"""
     for _ in range(2):
         try:
             now_ms = int(time.time() * 1000)
@@ -148,11 +249,10 @@ def fetch_adaptive_eth_range_pct(config_value: str = "auto", profile: str = "tur
             with urllib.request.urlopen(req, timeout=6) as resp:
                 candles = json.loads(resp.read().decode("utf-8"))
             if isinstance(candles, list) and len(candles) >= 6:
-                return compute_adaptive_eth_range_from_candles(candles, "auto", profile=prof)
+                return candles, ""
         except Exception as e:
             logger.warning(f"Hyperliquid 7 日 K 线获取重试中: {e}")
 
-    # 2. 备用源 Binance Vision
     try:
         req = urllib.request.Request(
             "https://data-api.binance.vision/api/v3/klines?symbol=ETHUSDT&interval=4h&limit=42",
@@ -161,12 +261,10 @@ def fetch_adaptive_eth_range_pct(config_value: str = "auto", profile: str = "tur
         with urllib.request.urlopen(req, timeout=6) as resp:
             candles = normalize_external_candles("binance", json.loads(resp.read().decode("utf-8")))
         if len(candles) >= 6:
-            pct, reason = compute_adaptive_eth_range_from_candles(candles, "auto", profile=prof)
-            return pct, f"{reason} [Binance镜像]"
+            return candles, "Binance镜像"
     except Exception as e:
         logger.warning(f"Binance 镜像 K 线获取失败: {e}")
 
-    # 3. 备用源 OKX
     try:
         req = urllib.request.Request(
             "https://www.okx.com/api/v5/market/candles?instId=ETH-USDT-SWAP&bar=4H&limit=42",
@@ -175,10 +273,65 @@ def fetch_adaptive_eth_range_pct(config_value: str = "auto", profile: str = "tur
         with urllib.request.urlopen(req, timeout=6) as resp:
             candles = normalize_external_candles("okx", json.loads(resp.read().decode("utf-8")))
         if len(candles) >= 6:
-            pct, reason = compute_adaptive_eth_range_from_candles(candles, "auto", profile=prof)
-            return pct, f"{reason} [OKX备用]"
+            return candles, "OKX备用"
     except Exception as e:
-        logger.warning(f"OKX 备用 K 线获取失败，回退默认 ±{round(fallback_w * 100, 1):g}%: {e}")
+        logger.warning(f"OKX 备用 K 线获取失败: {e}")
+
+    return [], ""
+
+
+def fetch_adaptive_eth_range_bounds(
+    config_value: str = "auto",
+    profile: str = "turbo",
+    annual_funding_pct: Optional[float] = None,
+    funding_guard_enabled: bool = True,
+) -> Dict[str, Any]:
+    """获取包含波动率、趋势偏度与深度负资金费率护栏的自适应 ETH LP 上下界配置"""
+    raw = (config_value or "auto").strip().lower()
+    if raw and raw != "auto":
+        return compute_asymmetric_eth_range_from_candles([], config_value, profile=profile)
+
+    prof = (profile or "turbo").strip().lower()
+    funding_guard_note = ""
+    if (
+        funding_guard_enabled
+        and prof == "turbo"
+        and annual_funding_pct is not None
+        and float(annual_funding_pct) <= -18.0
+    ):
+        prof = "yield"
+        funding_guard_note = f" [深负费率护栏({float(annual_funding_pct):.1f}%): 切至均衡宽带降磨损]"
+
+    candles, src_tag = _fetch_eth_candles_with_fallback()
+    if len(candles) >= 6:
+        res = compute_asymmetric_eth_range_from_candles(candles, "auto", profile=prof)
+        suffix = f" [{src_tag}]" if src_tag else ""
+        res["reason"] = f"{res['reason']}{suffix}{funding_guard_note}"
+        return res
+
+    fallback_w = 0.15 if prof == "conservative" else (0.09 if prof == "yield" else 0.06)
+    return {
+        "lower_pct": fallback_w,
+        "upper_pct": fallback_w,
+        "sym_pct": fallback_w,
+        "trend_bias": "NEUTRAL",
+        "amplitude_pct": 0.0,
+        "annual_vol_pct": 0.0,
+        "reason": f"回退默认 ±{round(fallback_w * 100, 1):g}%{funding_guard_note}",
+    }
+
+
+def fetch_adaptive_eth_range_pct(config_value: str = "auto", profile: str = "turbo") -> Tuple[float, str]:
+    raw = (config_value or "auto").strip().lower()
+    if raw and raw != "auto":
+        return compute_adaptive_eth_range_from_candles([], config_value, profile=profile)
+
+    prof = (profile or "turbo").strip().lower()
+    fallback_w = 0.15 if prof == "conservative" else (0.09 if prof == "yield" else 0.06)
+    candles, src_tag = _fetch_eth_candles_with_fallback()
+    if len(candles) >= 6:
+        pct, reason = compute_adaptive_eth_range_from_candles(candles, "auto", profile=prof)
+        return (pct, f"{reason} [{src_tag}]") if src_tag else (pct, reason)
 
     return fallback_w, f"回退默认 ±{round(fallback_w * 100, 1):g}%"
 
@@ -209,8 +362,9 @@ def compute_adaptive_rebalance_threshold(
     config_value: Optional[str] = "auto",
     lp_range_width_pct: Optional[float] = None,
     trades_24h: int = 0,
+    annual_funding_pct: Optional[float] = None,
 ) -> Tuple[float, str]:
-    """根据当前总资产、ETH LP 规模、区间宽窄 (Gamma 灵敏度) 与近 24h 调仓频率自适应计算防磨损对冲阈值"""
+    """根据当前总资产、ETH LP 规模、区间宽窄 (Gamma 灵敏度)、近 24h 调仓频率与负资金费率阻尼自适应计算防磨损对冲阈值"""
     safe_total = max(0.0, float(total_portfolio_usd or 0.0))
     safe_lp = max(0.0, float(lp_val_usd or 0.0))
     raw = (config_value or "auto").strip().lower()
@@ -225,10 +379,6 @@ def compute_adaptive_rebalance_threshold(
         except ValueError:
             pass
 
-    # 基础规模项 + 震荡防锯齿 LP 比例项：
-    # - 标准 ±11% 宽区间时：8.5% LP（防中幅震荡高抛低吸磨损）
-    # - 收窄到 ±5%~±7% 集中区间时：LP Gamma 变陡，按宽度反比平滑抬升目标比例至 13.4%~15.5%，过滤 1%~2% 毛刺震荡
-    # - 若近 24h 震荡调仓仍偏多 (>=6 次)：进一步施加防磨损阻尼（最高 17% LP）
     lp_pct_ratio = 0.085
     if lp_range_width_pct is not None and lp_range_width_pct > 0:
         clamped_w = max(0.035, min(0.25, float(lp_range_width_pct)))
@@ -238,16 +388,65 @@ def compute_adaptive_rebalance_threshold(
     if trades_24h >= 6:
         damping = 1.0 + min(0.35, (trades_24h - 5) * 0.05)
 
-    base_auto = max(10.5 + safe_total * 0.015, safe_lp * lp_pct_ratio * damping)
+    funding_damping = 1.0
+    if annual_funding_pct is not None and float(annual_funding_pct) < -5.0:
+        funding_damping = 1.0 + min(0.25, (-float(annual_funding_pct) - 5.0) / 80.0)
+
+    base_auto = max(10.5 + safe_total * 0.015, safe_lp * lp_pct_ratio * damping * funding_damping)
     if safe_lp > 0:
-        lp_cap = max(11.0, safe_lp * 0.17)
+        max_cap_ratio = 0.19 if funding_damping > 1.0 else 0.17
+        lp_cap = max(11.0, safe_lp * max_cap_ratio)
         effective = round(max(11.0, min(base_auto, lp_cap)), 2)
     else:
         effective = round(max(11.0, base_auto), 2)
 
     width_tag = f", 区间±{lp_range_width_pct * 100:.1f}%" if lp_range_width_pct and lp_range_width_pct > 0 else ""
     damp_tag = f", 震荡阻尼×{damping:.2f}" if damping > 1.0 else ""
-    return effective, f"防锯齿自适应 ${effective:.2f} (总资产=${safe_total:.0f}, ETH池=${safe_lp:.0f}{width_tag}{damp_tag})"
+    fund_tag = f", 负费率阻尼×{funding_damping:.2f}" if funding_damping > 1.0 else ""
+    return effective, f"防锯齿自适应 ${effective:.2f} (总资产=${safe_total:.0f}, ETH池=${safe_lp:.0f}{width_tag}{damp_tag}{fund_tag})"
+
+
+def evaluate_recenter_economics(
+    *,
+    lp_val_usd: float,
+    cur_width_pct: float,
+    target_width_pct: float,
+    est_swap_notional_usd: Optional[float] = None,
+    est_hl_align_usd: Optional[float] = None,
+    est_gas_usd: float = 0.35,
+    baseline_daily_fee_bps: float = 45.0,
+    max_payback_hours: float = 48.0,
+) -> Dict[str, Any]:
+    """评估主动收窄旧区间重开的经济账：只有预期手续费增量能在合理回本周期内覆盖磨损才批准执行"""
+    safe_lp = max(0.0, float(lp_val_usd or 0.0))
+    safe_cur = max(0.01, float(cur_width_pct or 0.10))
+    safe_target = max(0.02, float(target_width_pct or 0.06))
+
+    swap_notional = est_swap_notional_usd if est_swap_notional_usd is not None else safe_lp * 0.35
+    hl_align = est_hl_align_usd if est_hl_align_usd is not None else safe_lp * 0.12
+    est_wear_usd = round(max(0.0, swap_notional * 0.0006 + hl_align * 0.0002 + max(0.0, est_gas_usd)), 4)
+
+    uplift_ratio = max(0.0, (safe_cur / safe_target) - 1.0)
+    cur_daily_fee_usd = safe_lp * (baseline_daily_fee_bps / 10000.0)
+    est_daily_gain_usd = round(cur_daily_fee_usd * uplift_ratio, 4)
+
+    if uplift_ratio <= 0.05 or est_daily_gain_usd <= 0.01:
+        payback_hours = 999.0
+    else:
+        payback_hours = round((est_wear_usd / est_daily_gain_usd) * 24.0, 1)
+
+    worth_it = safe_lp >= 80.0 and uplift_ratio >= 0.35 and payback_hours <= max_payback_hours
+    reason = (
+        f"收窄增效比 +{uplift_ratio*100:.0f}% · 预估日增收 +${est_daily_gain_usd:.2f} vs 磨损 ${est_wear_usd:.2f}"
+        f" (回本约 {payback_hours:.1f}h)"
+    )
+    return {
+        "worth_it": worth_it,
+        "est_wear_usd": est_wear_usd,
+        "est_daily_gain_usd": est_daily_gain_usd,
+        "payback_hours": payback_hours,
+        "reason": reason,
+    }
 
 
 DEFAULT_ALLOC_PCTS = (0.0, 68.0, 32.0)
@@ -572,8 +771,10 @@ def evaluate_autonomous_risk(
     margin_rescue_ratio: float = 0.68,
     margin_emergency_ratio: float = 0.78,
     shock_freeze_move_pct: float = 0.08,
+    oor_edge_distance_pct: Optional[float] = None,
+    oor_hysteresis_pct: float = 0.003,
 ) -> Dict[str, Any]:
-    """根据当前持仓、价差、实际杠杆、强平距离、短时剧烈波动与防锯齿缓冲返回全自动保本决策"""
+    """根据当前持仓、价差、实际杠杆、强平距离、出圈边缘迟滞与防抵消锁返回全自动保本决策"""
 
     # 1. 稳定币脱锚跟踪（连续 2 次偏离 >= 1.2% 约 60 秒即触发）
     if stable_present and stable_price > 0 and abs(stable_price - 1.0) >= 0.012:
@@ -601,9 +802,20 @@ def evaluate_autonomous_risk(
         elif next_severe_div_since is not None and (now_ts - next_severe_div_since) >= extreme_div_confirm_sec:
             emergency_reason = f"EXTREME_DIVERGENCE ({price_divergence * 100:.2f}% 持续超过 {extreme_div_confirm_sec}s)"
 
-    # 4. 出圈持续时间跟踪
+    # 4. 出圈边缘迟滞与持续时间跟踪（防止价格在区间边界 ±0.3% 内来回摩擦误触重开）
+    oor_hysteresis_hold = False
     if not lp_in_range:
-        next_oor_since = out_of_range_since if out_of_range_since is not None else now_ts
+        if oor_edge_distance_pct is not None and oor_edge_distance_pct < oor_hysteresis_pct:
+            if out_of_range_since is None:
+                next_oor_since = None
+                oor_hysteresis_hold = True
+            else:
+                # 已开始倒计时但又飘回贴边 (<0.15%)，先暂缓触发重开
+                next_oor_since = out_of_range_since
+                if oor_edge_distance_pct < (oor_hysteresis_pct * 0.5):
+                    oor_hysteresis_hold = True
+        else:
+            next_oor_since = out_of_range_since if out_of_range_since is not None else now_ts
     else:
         next_oor_since = None
 
@@ -622,6 +834,8 @@ def evaluate_autonomous_risk(
             "hedge_action": "NONE",
             "anti_whipsaw_hold": False,
             "anti_whipsaw_reason": "",
+            "oor_hysteresis_hold": False,
+            "pre_recenter_hold": False,
             "required_threshold_usd": round(effective_threshold_usd, 2),
             "pending_hedge_since": None,
             "shock_hold": False,
@@ -651,6 +865,7 @@ def evaluate_autonomous_risk(
     if (
         auto_recenter_enabled
         and not shock_hold
+        and not oor_hysteresis_hold
         and next_oor_since is not None
         and (now_ts - next_oor_since) >= out_of_range_confirm_sec
         and price_divergence <= max_price_divergence
@@ -672,13 +887,11 @@ def evaluate_autonomous_risk(
     ):
         recenter_stable = True
 
-    # 8. 震荡防锯齿缓冲 + 常规对冲 vs 突发大偏差快速通道
-    # - 区间内反向对冲（刚买完又跌、或刚卖空又反弹）在 4 小时内自动抬高 1.35x 阈值抑制高抛低吸磨损
-    # - 常规温和偏差需连续确认 >= hedge_confirm_sec (90秒 ≈ 3次巡检) 才下单，自动过滤瞬时插针毛刺
-    # - 真实单边急涨急跌大偏差 (>= max(2.0*th, 14% LP)) 或出圈清仓：直接绕过迟滞与确认缓冲走 45s 快速通道
+    # 8. 震荡防锯齿缓冲 + 重开前瞻期防抵消锁 + 常规/突发对冲通道
     hedge_action = "NONE"
     anti_whipsaw_hold = False
     anti_whipsaw_reason = ""
+    pre_recenter_hold = False
     next_pending_hedge_since: Optional[float] = None
 
     effective_div_limit = (
@@ -701,24 +914,47 @@ def evaluate_autonomous_risk(
     emergency_delta_trigger = max(effective_threshold_usd * 2.0, lp_val_usd * 0.14)
     is_urgent = delta_usd >= emergency_delta_trigger
 
+    oor_elapsed_sec = (now_ts - next_oor_since) if next_oor_since is not None else 0.0
+    oor_remaining_sec = max(0.0, out_of_range_confirm_sec - oor_elapsed_sec) if next_oor_since is not None else float("inf")
+    recenter_imminent = bool(
+        auto_recenter_enabled
+        and not lp_in_range
+        and not shock_hold
+        and not oor_hysteresis_hold
+        and recenter_cooldown_ok
+        and recenter_count_24h < max_daily_recenters
+        and next_oor_since is not None
+        and oor_elapsed_sec >= 180
+        and oor_remaining_sec <= 420
+        and margin_ratio < margin_rescue_ratio
+        and (liq_distance_pct is None or liq_distance_pct > 0.32)
+    )
+
     if not recenter_eth and price_divergence <= effective_div_limit:
         if delta_usd >= required_threshold_usd or is_urgent:
-            next_pending_hedge_since = pending_hedge_since if pending_hedge_since is not None else now_ts
-            held_sec = max(0.0, now_ts - next_pending_hedge_since)
-            elapsed = float("inf") if last_trade_ts <= 0.0 else (now_ts - last_trade_ts)
-
-            if is_urgent:
-                if elapsed >= 45 and (is_reducing_short or trades_24h_count < (max_daily_trades + 12)):
-                    hedge_action = "EMERGENCY_FAST"
-            elif held_sec < hedge_confirm_sec and lp_in_range:
+            if recenter_imminent and not is_urgent:
+                pre_recenter_hold = True
                 anti_whipsaw_hold = True
-                anti_whipsaw_reason = f"插针去噪连续确认中 ({int(held_sec)}s/{hedge_confirm_sec}s)"
-            elif is_reducing_short:
-                if elapsed >= cooldown_seconds:
-                    hedge_action = "NORMAL"
+                anti_whipsaw_reason = (
+                    f"即将自动重开新区间（剩 {int(oor_remaining_sec)}s），暂缓常规对冲避免重开时反向平仓双重磨损"
+                )
             else:
-                if elapsed >= cooldown_seconds and trades_24h_count < max_daily_trades:
-                    hedge_action = "NORMAL"
+                next_pending_hedge_since = pending_hedge_since if pending_hedge_since is not None else now_ts
+                held_sec = max(0.0, now_ts - next_pending_hedge_since)
+                elapsed = float("inf") if last_trade_ts <= 0.0 else (now_ts - last_trade_ts)
+
+                if is_urgent:
+                    if elapsed >= 45 and (is_reducing_short or trades_24h_count < (max_daily_trades + 12)):
+                        hedge_action = "EMERGENCY_FAST"
+                elif held_sec < hedge_confirm_sec and lp_in_range:
+                    anti_whipsaw_hold = True
+                    anti_whipsaw_reason = f"插针去噪连续确认中 ({int(held_sec)}s/{hedge_confirm_sec}s)"
+                elif is_reducing_short:
+                    if elapsed >= cooldown_seconds:
+                        hedge_action = "NORMAL"
+                else:
+                    if elapsed >= cooldown_seconds and trades_24h_count < max_daily_trades:
+                        hedge_action = "NORMAL"
         elif is_reversal and delta_usd >= effective_threshold_usd:
             anti_whipsaw_hold = True
             anti_whipsaw_reason = f"反向震荡防锯齿缓冲中 (偏差 ${delta_usd:.2f} < 反向门槛 ${required_threshold_usd:.2f})"
@@ -731,6 +967,8 @@ def evaluate_autonomous_risk(
         "hedge_action": hedge_action,
         "anti_whipsaw_hold": anti_whipsaw_hold,
         "anti_whipsaw_reason": anti_whipsaw_reason,
+        "oor_hysteresis_hold": oor_hysteresis_hold,
+        "pre_recenter_hold": pre_recenter_hold,
         "required_threshold_usd": required_threshold_usd,
         "pending_hedge_since": next_pending_hedge_since,
         "shock_hold": shock_hold,
@@ -806,4 +1044,83 @@ def compute_topup_capital_adjustment(
         "net_added_usd": net_added,
         "new_init_usd": new_init,
     }
+
+
+def format_hl_px_value(px: float, sz_decimals: int = 4) -> float:
+    """按 Hyperliquid 5 位有效数字与小数精度规则舍入委托价"""
+    if px <= 0:
+        return 0.0
+    if px >= 10000:
+        return float(round(float(f"{px:.5g}")))
+    sig_px = float(f"{px:.5g}")
+    return round(sig_px, max(0, 6 - sz_decimals))
+
+
+def compute_maker_alo_limit_px(
+    *,
+    is_buy: bool,
+    best_bid: float,
+    best_ask: float,
+    sz_decimals: int = 4,
+) -> Optional[float]:
+    """根据 L2 盘口最优买卖价计算严格 Post-Only (ALO) 被动挂单价（绝不跨盘成交）"""
+    if best_bid <= 0 or best_ask <= 0 or best_ask <= best_bid:
+        return None
+    decimals = max(0, 6 - sz_decimals)
+    # 5 sig figs step approximation around current price
+    mag = int(math.floor(math.log10(best_bid))) if best_bid > 0 else 0
+    sig_tick = 10 ** (mag - 4)
+    tick = max(10 ** (-decimals), sig_tick)
+    spread = best_ask - best_bid
+
+    if is_buy:
+        candidate = best_bid + tick if spread >= (tick * 3.0) else best_bid
+        limit_px = format_hl_px_value(candidate, sz_decimals)
+        if limit_px >= best_ask:
+            limit_px = format_hl_px_value(best_bid, sz_decimals)
+        return limit_px if 0 < limit_px < best_ask else None
+
+    candidate = best_ask - tick if spread >= (tick * 3.0) else best_ask
+    limit_px = format_hl_px_value(candidate, sz_decimals)
+    if limit_px <= best_bid:
+        limit_px = format_hl_px_value(best_ask, sz_decimals)
+    return limit_px if limit_px > best_bid else None
+
+
+def summarize_hl_funding_entries(
+    entries: List[Dict[str, Any]],
+    *,
+    now_ms: Optional[int] = None,
+    coin: str = "ETH",
+) -> Dict[str, Any]:
+    """汇总 Hyperliquid userFunding 账户实收/实付资金费率现金流（+收入 / -支出）"""
+    ref_ms = int(now_ms if now_ms is not None else time.time() * 1000)
+    cutoff_24h = ref_ms - 86_400_000
+    total_24h_usd = 0.0
+    total_window_usd = 0.0
+    count_24h = 0
+
+    for item in entries or []:
+        if not isinstance(item, dict):
+            continue
+        delta = item.get("delta") if isinstance(item.get("delta"), dict) else item
+        item_coin = str(delta.get("coin") or coin).upper()
+        if coin and item_coin != coin.upper():
+            continue
+        try:
+            usdc_amt = float(delta.get("usdc", 0.0) or 0.0)
+            ts_ms = int(item.get("time", ref_ms))
+        except (TypeError, ValueError):
+            continue
+        total_window_usd += usdc_amt
+        if ts_ms >= cutoff_24h:
+            total_24h_usd += usdc_amt
+            count_24h += 1
+
+    return {
+        "funding_24h_usd": round(total_24h_usd, 4),
+        "funding_window_usd": round(total_window_usd, 4),
+        "funding_events_24h": count_24h,
+    }
+
 

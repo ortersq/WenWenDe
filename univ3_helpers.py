@@ -8,7 +8,7 @@ import time
 import math
 import json
 import logging
-from typing import Dict, Any, Tuple, Optional
+from typing import Dict, Any, Tuple, Optional, List
 from decimal import Decimal, ROUND_DOWN
 from web3 import Web3
 
@@ -19,6 +19,12 @@ ARB_CHAIN_ID = 42161
 ARB_WETH = Web3.to_checksum_address("0x82aF49447D8a07e3bd95BD0d56f35241523fBab1")  # 18 decimals
 ARB_USDC = Web3.to_checksum_address("0xaf88d065e77c8cC2239327C5EDb3A432268e5831")  # 6 decimals (Native USDC)
 ARB_USDT = Web3.to_checksum_address("0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9")  # 6 decimals (Native USDT)
+
+DEFAULT_ARB_RPC_FALLBACKS = [
+    "https://arb1.arbitrum.io/rpc",
+    "https://arbitrum-one-rpc.publicnode.com",
+    "https://1rpc.io/arb",
+]
 
 UNISWAP_V3_FACTORY = Web3.to_checksum_address("0x1F98431c8aD98523631AE4a59f267346ea31F984")
 UNISWAP_V3_POS_MANAGER = Web3.to_checksum_address("0xC36442b4a4522E871399CD717aBDD847Ab11FE88")
@@ -260,12 +266,62 @@ def get_erc20_balance(w3: Web3, token_addr: str, owner: str) -> Tuple[int, int]:
     return bal, dec
 
 
+def get_arbitrum_rpc_candidates(primary_url: Optional[str] = None, fallback_csv: Optional[str] = None) -> List[str]:
+    """构建 Arbitrum One 主从 RPC 候选列表（自动剔除误填的 eth-mainnet 与重复项）"""
+    primary = (primary_url if primary_url is not None else os.getenv("ARBITRUM_RPC_URL", "https://arb1.arbitrum.io/rpc")).strip()
+    if "eth-mainnet" in primary.lower():
+        raise RuntimeError("ARBITRUM_RPC_URL 错误：不能使用 eth-mainnet，请使用 Arbitrum One RPC！")
+
+    extra_raw = fallback_csv if fallback_csv is not None else os.getenv("ARBITRUM_RPC_FALLBACK_URLS", "")
+    extras = [u.strip() for u in extra_raw.split(",") if u.strip() and "eth-mainnet" not in u.lower()]
+
+    ordered: List[str] = []
+    for cand in [primary, *extras, *DEFAULT_ARB_RPC_FALLBACKS]:
+        if cand and cand not in ordered:
+            ordered.append(cand)
+    return ordered
+
+
+def build_resilient_arbitrum_web3(
+    primary_url: Optional[str] = None,
+    fallback_csv: Optional[str] = None,
+    timeout: int = 15,
+    exclude_url: Optional[str] = None,
+) -> Tuple[Web3, str, List[str]]:
+    """依次探测并连接健康的 Arbitrum One (chainId=42161) RPC 节点"""
+    candidates = get_arbitrum_rpc_candidates(primary_url=primary_url, fallback_csv=fallback_csv)
+    probe_list = [u for u in candidates if u != exclude_url] if (exclude_url and len(candidates) > 1) else list(candidates)
+    last_err: Optional[str] = None
+
+    for url in probe_list:
+        try:
+            w3 = Web3(Web3.HTTPProvider(url, request_kwargs={"timeout": timeout}))
+            if w3.is_connected() and w3.eth.chain_id == ARB_CHAIN_ID:
+                _ = w3.eth.block_number
+                return w3, url, candidates
+            last_err = f"chain_id={getattr(w3.eth, 'chain_id', 'unknown')}"
+        except Exception as e:
+            last_err = str(e)
+            logger.warning(f"⚠️ Arbitrum RPC 节点连接失败，准备切换备用节点 ({url}): {e}")
+
+    raise RuntimeError(f"无法连接到任何 Arbitrum One (chainId=42161) RPC 节点: {last_err}")
+
+
 def send_tx(w3: Web3, account: Any, tx_fn: Any, dry_run: bool = False) -> Optional[Dict[str, Any]]:
     if w3.eth.chain_id != ARB_CHAIN_ID:
         raise RuntimeError(f"链 ID 错误: 期望 {ARB_CHAIN_ID} (Arbitrum One), 当前为 {w3.eth.chain_id}")
 
     nonce = w3.eth.get_transaction_count(account.address, "pending")
-    gas_price = int(w3.eth.gas_price * 1.25)
+    raw_gas_price = int(w3.eth.gas_price)
+    max_cap_gwei = float(os.getenv("MAX_ARB_GAS_GWEI", "2.5") or "2.5")
+    # 高 Gas 尖峰时收敛加价系数至 1.08x，日常低 Gas 时保留 1.22x 快速打包
+    if raw_gas_price > int(max_cap_gwei * 1e9):
+        logger.warning(
+            f"⚠️ Arbitrum L2 Gas 偏高 ({raw_gas_price / 1e9:.3f} gwei > {max_cap_gwei:g} gwei)，收敛溢出倍数以节约手续费"
+        )
+        gas_price = int(raw_gas_price * 1.08)
+    else:
+        gas_price = int(raw_gas_price * 1.22)
 
     tx_params = {
         "from": account.address,
@@ -359,15 +415,24 @@ def get_pool_state(w3: Web3, token_a: str, token_b: str, fee: int) -> Dict[str, 
     }
 
 
-def compute_ticks_for_range(current_tick: int, tick_spacing: int, pct_width: float) -> Tuple[int, int]:
-    """根据当前 tick 与目标百分比区间计算对齐 tickSpacing 的上下边界"""
-    delta_lower = math.log(1.0 - pct_width) / math.log(1.0001)
-    delta_upper = math.log(1.0 + pct_width) / math.log(1.0001)
+def compute_ticks_for_asymmetric_range(
+    current_tick: int, tick_spacing: int, lower_pct: float, upper_pct: float
+) -> Tuple[int, int]:
+    """根据当前 tick 与不对称下/上百分比宽度计算对齐 tickSpacing 的上下边界"""
+    safe_low = max(0.0001, min(0.80, float(lower_pct)))
+    safe_high = max(0.0001, min(2.00, float(upper_pct)))
+    delta_lower = math.log(1.0 - safe_low) / math.log(1.0001)
+    delta_upper = math.log(1.0 + safe_high) / math.log(1.0001)
     tick_lower = math.floor((current_tick + delta_lower) / tick_spacing) * tick_spacing
     tick_upper = math.ceil((current_tick + delta_upper) / tick_spacing) * tick_spacing
     if tick_lower >= tick_upper:
         tick_upper = tick_lower + tick_spacing
     return tick_lower, tick_upper
+
+
+def compute_ticks_for_range(current_tick: int, tick_spacing: int, pct_width: float) -> Tuple[int, int]:
+    """根据当前 tick 与目标百分比区间计算对齐 tickSpacing 的上下边界"""
+    return compute_ticks_for_asymmetric_range(current_tick, tick_spacing, pct_width, pct_width)
 
 
 def compute_optimal_token0_value_fraction(sqrt_p: float, tick_lower: int, tick_upper: int) -> float:
@@ -385,6 +450,43 @@ def compute_optimal_token0_value_fraction(sqrt_p: float, tick_lower: int, tick_u
     return val0_in_1 / total if total > 0 else 0.5
 
 
+def compute_oracle_guarded_min_out(
+    *,
+    amount_in_raw: int,
+    token_in_is_token0: bool,
+    pool_raw_price_1_per_0: float,
+    pool_eth_usd: float,
+    dec0: int,
+    dec1: int,
+    fee: int,
+    max_slippage: float,
+    external_ref_eth_usd: Optional[float] = None,
+) -> Tuple[int, float]:
+    """使用链上池价与外部标价交叉保护计算 amountOutMinimum，防范同区块 slot0 夹子操纵"""
+    if token_in_is_token0:
+        pool_expected_out = amount_in_raw * pool_raw_price_1_per_0
+    else:
+        pool_expected_out = amount_in_raw / pool_raw_price_1_per_0
+
+    anchored_expected_out = pool_expected_out
+    if external_ref_eth_usd is not None and external_ref_eth_usd > 0 and pool_eth_usd > 0:
+        div = abs(pool_eth_usd - external_ref_eth_usd) / external_ref_eth_usd
+        max_guard_div = max(0.025, max_slippage * 2.5)
+        if div > max_guard_div:
+            raise RuntimeError(
+                f"🛡️ 链上池价(${pool_eth_usd:.2f})与外部公允标价(${external_ref_eth_usd:.2f})偏离 "
+                f"{div * 100:.2f}% > 安全阈值 {max_guard_div * 100:.2f}%，拦截换币以防夹子/流动性失真"
+            )
+        ext_raw_price = float(external_ref_eth_usd) / (10 ** (dec0 - dec1))
+        ext_expected_out = (amount_in_raw * ext_raw_price) if token_in_is_token0 else (amount_in_raw / ext_raw_price)
+        # 取外部公允价与池内预期中更保护买方/卖方的保守下限基准
+        anchored_expected_out = max(pool_expected_out, ext_expected_out)
+
+    fee_factor = 1.0 - (fee / 1_000_000.0)
+    amount_out_min = int(anchored_expected_out * fee_factor * (1.0 - max_slippage))
+    return max(0, amount_out_min), anchored_expected_out
+
+
 def swap_exact_input_single(
     w3: Web3,
     account: Any,
@@ -394,21 +496,38 @@ def swap_exact_input_single(
     amount_in_raw: int,
     max_slippage: float,
     dry_run: bool = False,
+    external_ref_eth_usd: Optional[float] = None,
 ) -> int:
     if amount_in_raw <= 0:
         return 0
 
     pool = get_pool_state(w3, token_in, token_out, fee)
     sqrt_p = pool["sqrt_p"]
-    # token0 -> token1: raw_out = raw_in * (sqrt_p^2); token1 -> token0: raw_out = raw_in / (sqrt_p^2)
     raw_price_1_per_0 = sqrt_p ** 2
-    if Web3.to_checksum_address(token_in) == pool["token0"]:
-        expected_out_raw = amount_in_raw * raw_price_1_per_0
-    else:
-        expected_out_raw = amount_in_raw / raw_price_1_per_0
+    token_in_is_0 = Web3.to_checksum_address(token_in) == pool["token0"]
 
+    is_eth_usdc_pair = (
+        {pool["token0"].lower(), pool["token1"].lower()} == {ARB_WETH.lower(), ARB_USDC.lower()}
+    )
+    pool_eth_usd = (
+        pool["price_1_per_0"]
+        if pool["token0"].lower() == ARB_WETH.lower()
+        else (1.0 / pool["price_1_per_0"] if pool["price_1_per_0"] > 0 else 0.0)
+    )
+    ref_eth_usd = external_ref_eth_usd if is_eth_usdc_pair else None
+
+    amount_out_min, anchored_expected_out = compute_oracle_guarded_min_out(
+        amount_in_raw=amount_in_raw,
+        token_in_is_token0=token_in_is_0,
+        pool_raw_price_1_per_0=raw_price_1_per_0,
+        pool_eth_usd=pool_eth_usd,
+        dec0=pool["dec0"],
+        dec1=pool["dec1"],
+        fee=fee,
+        max_slippage=max_slippage,
+        external_ref_eth_usd=ref_eth_usd,
+    )
     fee_factor = 1.0 - (fee / 1_000_000.0)
-    amount_out_min = int(expected_out_raw * fee_factor * (1.0 - max_slippage))
 
     ensure_allowance(w3, account, token_in, UNISWAP_V3_SWAP_ROUTER_02, amount_in_raw, dry_run=dry_run)
 
@@ -427,7 +546,7 @@ def swap_exact_input_single(
         logger.info(
             f"[DRY_RUN] Swap {amount_in_raw} ({token_in}) -> >= {amount_out_min} ({token_out}), fee={fee}"
         )
-        return int(expected_out_raw * fee_factor)
+        return int(anchored_expected_out * fee_factor)
 
     bal_before, _ = get_erc20_balance(w3, token_out, account.address)
     send_tx(w3, account, router.functions.exactInputSingle(params), dry_run=False)
@@ -503,6 +622,7 @@ def mint_v3_position(
     amount0_desired: int,
     amount1_desired: int,
     dry_run: bool = False,
+    min_ratio: float = 0.96,
 ) -> int:
     token0 = Web3.to_checksum_address(token0)
     token1 = Web3.to_checksum_address(token1)
@@ -521,8 +641,9 @@ def mint_v3_position(
     ensure_allowance(w3, account, token0, UNISWAP_V3_POS_MANAGER, amount0_desired, dry_run=dry_run)
     ensure_allowance(w3, account, token1, UNISWAP_V3_POS_MANAGER, amount1_desired, dry_run=dry_run)
 
-    amount0_min = int(amount0_desired * 0.75)
-    amount1_min = int(amount1_desired * 0.75)
+    safe_min_ratio = max(0.50, min(0.99, float(min_ratio)))
+    amount0_min = int(amount0_desired * safe_min_ratio)
+    amount1_min = int(amount1_desired * safe_min_ratio)
     deadline = int(time.time()) + 600
 
     pos_mgr = w3.eth.contract(address=UNISWAP_V3_POS_MANAGER, abi=POS_MANAGER_ABI)
@@ -565,7 +686,7 @@ def increase_v3_position(
     amount0_desired: int,
     amount1_desired: int,
     dry_run: bool = False,
-    min_ratio: float = 0.75,
+    min_ratio: float = 0.95,
 ) -> Tuple[int, int]:
     """向已有 Uniswap V3 LP NFT 原地追加流动性"""
     token0 = Web3.to_checksum_address(token0)
@@ -706,7 +827,7 @@ def get_uniswap_position_details(w3: Web3, token_id: int) -> Dict[str, Any]:
 
 
 def close_and_collect_position(
-    w3: Web3, account: Any, token_id: int, dry_run: bool = False, min_ratio: float = 0.88
+    w3: Web3, account: Any, token_id: int, dry_run: bool = False, min_ratio: float = 0.96
 ) -> Tuple[int, int]:
     """撤出 100% 流动性并领取全部本金与手续费回钱包"""
     details = get_uniswap_position_details(w3, token_id)

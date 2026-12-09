@@ -476,6 +476,9 @@ async function createServer() {
         autoGasTopup: (env.AUTO_GAS_TOPUP || 'true').toLowerCase() === 'true',
         gasMinUsd: Number(env.GAS_MIN_USD) || 5.0,
         gasTargetUsd: Number(env.GAS_TARGET_USD) || 8.0,
+        hlMakerFirst: (env.HL_MAKER_FIRST || 'true').toLowerCase() === 'true',
+        ethRangeFundingGuard: (env.ETH_RANGE_FUNDING_GUARD || 'true').toLowerCase() === 'true',
+        hasFallbackRpc: Boolean((env.ARBITRUM_RPC_FALLBACK_URLS || '').trim()),
         hlCrossLeverageCfg: (env.HL_CROSS_LEVERAGE || 'auto').trim() || 'auto',
         idleUsdcReserveCfg: (() => {
           const raw = (env.IDLE_USDC_RESERVE_USD || 'auto').trim();
@@ -529,7 +532,7 @@ async function createServer() {
       days,
       includeDryRun: isDryRun,
     });
-    res.json({ report });
+    res.json(report);
   });
 
   // Authenticated one-click AI diagnostic bundle (strictly <= 42 KB, redacted secrets)

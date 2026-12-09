@@ -29,6 +29,7 @@ from univ3_helpers import (
     ARB_USDC,
     ARB_USDT,
     ARB_WETH,
+    build_resilient_arbitrum_web3,
     get_erc20_balance,
     deposit_usdc_to_hyperliquid,
     ensure_arbitrum_gas_eth,
@@ -125,9 +126,7 @@ def _build_clients() -> Dict[str, Any]:
     if _is_placeholder(priv_key):
         raise RuntimeError("未配置 ARBITRUM_PRIVATE_KEY")
 
-    w3 = Web3(Web3.HTTPProvider(rpc_url, request_kwargs={"timeout": 20}))
-    if not w3.is_connected() or w3.eth.chain_id != ARB_CHAIN_ID:
-        raise RuntimeError("无法连接 Arbitrum One (chainId=42161) RPC")
+    w3, _, _ = build_resilient_arbitrum_web3(primary_url=rpc_url, timeout=20)
 
     arb_account = eth_account.Account.from_key(priv_key)
     hl_main_raw = os.getenv("HL_MAIN_ADDRESS", "").strip()
@@ -701,7 +700,9 @@ def _topup_existing_positions(
             frac_weth = compute_optimal_token0_value_fraction(pool_eth["sqrt_p"], tick_l, tick_u)
             swap_raw = int(use_eth_raw * frac_weth)
             keep_usdc_raw = use_eth_raw - swap_raw
-            got_weth_raw = swap_exact_input_single(w3, arb_account, ARB_USDC, ARB_WETH, 500, swap_raw, max_slippage=0.005, dry_run=dry_run)
+            got_weth_raw = swap_exact_input_single(
+                w3, arb_account, ARB_USDC, ARB_WETH, 500, swap_raw, max_slippage=0.005, dry_run=dry_run, external_ref_eth_usd=mark_px
+            )
             increase_v3_position(w3, arb_account, eth_id, pool_eth["token0"], pool_eth["token1"], got_weth_raw, keep_usdc_raw, dry_run=dry_run)
         else:
             logger.info(f"ℹ️ 策略二 WETH/USDC 池需重铸 ({'区间显著宽于集中目标，收窄提效' if too_wide_legacy else '已出圈'} | {eth_range_reason})...")
@@ -716,11 +717,15 @@ def _topup_existing_positions(
             cur_weth_usd = (weth_now / 1e18) * pool_eth["price_1_per_0"]
             if cur_weth_usd < target_weth_usd - 2.0:
                 sw = min(usable_usdc_now, int((target_weth_usd - cur_weth_usd) * 1e6))
-                weth_now += swap_exact_input_single(w3, arb_account, ARB_USDC, ARB_WETH, 500, sw, 0.005, dry_run=dry_run)
+                weth_now += swap_exact_input_single(
+                    w3, arb_account, ARB_USDC, ARB_WETH, 500, sw, 0.005, dry_run=dry_run, external_ref_eth_usd=mark_px
+                )
                 usable_usdc_now -= sw
             elif cur_weth_usd > target_weth_usd + 2.0:
                 sw_weth = min(weth_now, int(((cur_weth_usd - target_weth_usd) / pool_eth["price_1_per_0"]) * 1e18))
-                usable_usdc_now += swap_exact_input_single(w3, arb_account, ARB_WETH, ARB_USDC, 500, sw_weth, 0.005, dry_run=dry_run)
+                usable_usdc_now += swap_exact_input_single(
+                    w3, arb_account, ARB_WETH, ARB_USDC, 500, sw_weth, 0.005, dry_run=dry_run, external_ref_eth_usd=mark_px
+                )
                 weth_now -= sw_weth
             active_eth_id = mint_v3_position(w3, arb_account, pool_eth["token0"], pool_eth["token1"], 500, tick_l, tick_u, weth_now, usable_usdc_now, dry_run=dry_run)
             if not dry_run:

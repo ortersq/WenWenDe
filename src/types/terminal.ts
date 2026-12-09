@@ -40,6 +40,9 @@ export interface ServerConfigStatus {
   idleUsdcReserveUsd?: number;
   hlCrossLeverageCfg?: string;
   autoCapitalAdapt?: boolean;
+  hlMakerFirst?: boolean;
+  ethRangeFundingGuard?: boolean;
+  hasFallbackRpc?: boolean;
 }
 
 export interface BotStatePayload {
@@ -56,6 +59,14 @@ export interface BotStatePayload {
   automation?: {
     eth_range_cfg?: string;
     eth_range_profile?: string;
+    eth_range_funding_guard?: boolean;
+    eth_range_trend_bias?: string;
+    eth_range_lower_pct?: number;
+    eth_range_upper_pct?: number;
+    hl_maker_first?: boolean;
+    maker_orders_24h?: number;
+    maker_saved_usd_24h?: number;
+    active_rpc_host?: string;
     rebalance_threshold_cfg?: string;
     effective_threshold_reason?: string;
     idle_reserve_cfg?: string;
@@ -77,6 +88,8 @@ export interface BotStatePayload {
     auto_black_swan_exit?: boolean;
     anti_whipsaw_hold?: boolean;
     anti_whipsaw_reason?: string;
+    oor_hysteresis_hold?: boolean;
+    pre_recenter_hold?: boolean;
     required_threshold_usd?: number;
     last_trade_side?: string;
     shock_hold?: boolean;
@@ -138,6 +151,10 @@ export interface BotStatePayload {
     liquidation_px?: number | null;
     mark_px: number;
     annual_funding_pct: number;
+    avg_funding_24h_pct?: number;
+    funding_24h_usd?: number | null;
+    cum_funding_since_open?: number | null;
+    cum_funding_all_time?: number | null;
   };
   delta?: {
     delta_eth: number;
@@ -246,6 +263,10 @@ export interface LogDiagnosticsSummary {
   estimatedRecenterCount: number;
   totalHedgeTrades: number;
   estimatedHedgeCostUsd: number;
+  makerOrderCount: number;
+  takerOrderCount: number;
+  makerSharePct: number | null;
+  totalSavedVsTakerUsd: number;
   periodNetPnlUsd: number;
   activeEpochNetPnlUsd: number | null;
   feeMinusRecenterWearUsd: number;

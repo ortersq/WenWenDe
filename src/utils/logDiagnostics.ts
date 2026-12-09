@@ -23,7 +23,10 @@ const PATROL_LOG_RE =
   /^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),\d+ \[INFO\] \[巡检\] 总资产=\$([\d.]+) \(净盈亏 ([+-]?[\d.]+) \/ ([+-]?[\d.]+)%\).*?\| HL空单=([-\d.]+) ETH \(净值=\$([\d.]+),/;
 const SWAP_DONE_RE = /Swap 完成:\s*收到\s*(\d+)\s*最小单位代币\s*\((0x[a-fA-F0-9]{40})\)/;
 const MINT_NFT_RE = /成功铸造 Uniswap V3 LP NFT!\s*Token ID\s*=\s*(\d+)/;
-const HL_ORDER_RE = /发送真实订单:\s*(买入平空|卖出加空)[^$]*?\(\~\$([\d.]+)\)(?:[^$]*?限价=\$([\d.]+))?/;
+const HL_ORDER_RE =
+  /发送真实订单(?:\s*\[([^\]]+)\])?:\s*(买入平空|卖出加空)[^$]*?\(\~\$([\d.]+)\)(?:[^$]*?限价=\$([\d.]+))?/;
+const MAKER_FILL_RE =
+  /Maker ALO 成交:\s*(买入平空|卖出加空)[^$]*?\(\~\$([\d.]+)\)[^$]*?成交价=\$([\d.]+)(?:.*?省费\s*\+\$([\d.]+))?/;
 const COMPOUND_RE = /\[自动利滚利复投\]\s*正在领取 LP #(\d+)\s*手续费\s*\(\~\$([\d.]+)\)/;
 const RECENTER_SETTLE_RE =
   /\[重开结算\]\s*NFT #(\d+)->#(\d+)\s*\|\s*领取手续费=\$([\d.]+)\s*\|\s*换币规模=\$([\d.]+)\s*\|\s*滑点与池费磨损=\$([\d.]+)\s*\|\s*Gas磨损=\$([\d.]+)\s*\(([\d.]+) ETH\)\s*\|\s*合计磨损=\$([\d.]+)/;
@@ -82,6 +85,8 @@ export interface ParsedBotEventRecord {
   fees_usd?: number;
   notional_usd?: number;
   est_fee_slip_usd?: number;
+  exec_mode?: string;
+  saved_vs_taker_usd?: number;
 }
 
 export function parseBotEventJsonlLines(lines: readonly string[]): ParsedBotEventRecord[] {
@@ -195,8 +200,16 @@ export function analyzeBackendLogs(input: {
     const tsInfo = parseLogTs(line);
     if (!tsInfo) continue;
     const ord = HL_ORDER_RE.exec(line);
-    if (ord && ord[3]) {
-      const px = Number(ord[3]);
+    if (ord && ord[4]) {
+      const px = Number(ord[4]);
+      if (Number.isFinite(px) && px > 100) {
+        pricePoints.push({ ts: tsInfo.ts, px });
+      }
+      continue;
+    }
+    const mk = MAKER_FILL_RE.exec(line);
+    if (mk && mk[3]) {
+      const px = Number(mk[3]);
       if (Number.isFinite(px) && px > 100) {
         pricePoints.push({ ts: tsInfo.ts, px });
       }
@@ -213,7 +226,14 @@ export function analyzeBackendLogs(input: {
   const resetTimestamps: number[] = [];
   const logPatrolSamples: TimelineSample[] = [];
   const compoundEvents: Array<{ ts: number; ymd: string; feesUsd: number }> = [];
-  const hlOrders: Array<{ ts: number; ymd: string; notionalUsd: number; estCostUsd: number }> = [];
+  const hlOrders: Array<{
+    ts: number;
+    ymd: string;
+    notionalUsd: number;
+    estCostUsd: number;
+    isMaker: boolean;
+    savedVsTakerUsd: number;
+  }> = [];
   const manualRestartDates: number[] = [];
 
   interface PendingRecenterRaw {
@@ -338,15 +358,36 @@ export function analyzeBackendLogs(input: {
       continue;
     }
 
-    const orderMatch = HL_ORDER_RE.exec(line);
-    if (orderMatch) {
-      const notional = Number(orderMatch[2]);
+    const makerMatch = MAKER_FILL_RE.exec(line);
+    if (makerMatch) {
+      const notional = Number(makerMatch[2]);
+      const saved = makerMatch[4] ? Number(makerMatch[4]) : notional * 0.0003;
       if (Number.isFinite(notional) && notional > 0) {
         hlOrders.push({
           ts: tsInfo.ts,
           ymd: tsInfo.ymd,
           notionalUsd: notional,
-          estCostUsd: notional * 0.00045,
+          estCostUsd: notional * 0.00015,
+          isMaker: true,
+          savedVsTakerUsd: Number.isFinite(saved) ? saved : notional * 0.0003,
+        });
+      }
+      continue;
+    }
+
+    const orderMatch = HL_ORDER_RE.exec(line);
+    if (orderMatch) {
+      const modeTag = (orderMatch[1] || '').toUpperCase();
+      const notional = Number(orderMatch[3]);
+      if (Number.isFinite(notional) && notional > 0) {
+        const isMaker = modeTag === 'MAKER_ALO';
+        hlOrders.push({
+          ts: tsInfo.ts,
+          ymd: tsInfo.ymd,
+          notionalUsd: notional,
+          estCostUsd: notional * (isMaker ? 0.00015 : 0.00045),
+          isMaker,
+          savedVsTakerUsd: isMaker ? notional * 0.0003 : 0,
         });
       }
     }
@@ -362,14 +403,24 @@ export function analyzeBackendLogs(input: {
         compoundEvents.push({ ts: evt.ts, ymd, feesUsd: evt.fees_usd });
       }
     } else if (evt.type === 'hl_order' && typeof evt.notional_usd === 'number' && evt.notional_usd > 0) {
-      const dup = hlOrders.some((o) => Math.abs(o.ts - evt.ts) <= 30_000);
-      if (!dup) {
+      const isMakerEvt = (evt.exec_mode || '').toUpperCase() === 'MAKER_ALO';
+      const dupIdx = hlOrders.findIndex((o) => Math.abs(o.ts - evt.ts) <= 30_000 && o.isMaker === isMakerEvt);
+      if (dupIdx < 0) {
         hlOrders.push({
           ts: evt.ts,
           ymd,
           notionalUsd: evt.notional_usd,
           estCostUsd:
-            typeof evt.est_fee_slip_usd === 'number' ? evt.est_fee_slip_usd : evt.notional_usd * 0.00045,
+            typeof evt.est_fee_slip_usd === 'number'
+              ? evt.est_fee_slip_usd
+              : evt.notional_usd * (isMakerEvt ? 0.00015 : 0.00045),
+          isMaker: isMakerEvt,
+          savedVsTakerUsd:
+            typeof evt.saved_vs_taker_usd === 'number'
+              ? evt.saved_vs_taker_usd
+              : isMakerEvt
+                ? evt.notional_usd * 0.0003
+                : 0,
         });
       }
     }
@@ -755,6 +806,10 @@ export function analyzeBackendLogs(input: {
   const estimatedHedgeCostUsd = round4(
     hlOrders.reduce((acc, o, idx) => (matchedOrderIndices.has(idx) ? acc : acc + o.estCostUsd), 0),
   );
+  const makerOrderCount = hlOrders.filter((o) => o.isMaker).length;
+  const takerOrderCount = hlOrders.length - makerOrderCount;
+  const makerSharePct = hlOrders.length > 0 ? round2((makerOrderCount / hlOrders.length) * 100) : null;
+  const totalSavedVsTakerUsd = round4(hlOrders.reduce((acc, o) => acc + o.savedVsTakerUsd, 0));
 
   const periodNetPnlUsd = round2(dailySeries.reduce((acc, d) => acc + d.dailyNetPnlUsd, 0));
   const activeEpochNetPnlUsd =
@@ -793,6 +848,10 @@ export function analyzeBackendLogs(input: {
     estimatedRecenterCount,
     totalHedgeTrades: hlOrders.length,
     estimatedHedgeCostUsd,
+    makerOrderCount,
+    takerOrderCount,
+    makerSharePct,
+    totalSavedVsTakerUsd,
     periodNetPnlUsd,
     activeEpochNetPnlUsd,
     feeMinusRecenterWearUsd,
@@ -835,8 +894,12 @@ export function analyzeBackendLogs(input: {
   }
 
   if (hlOrders.length > 0) {
+    const makerNote =
+      makerOrderCount > 0 && makerSharePct !== null
+        ? `；其中 Maker ALO 被动挂单成交 ${makerOrderCount} 笔 (${makerSharePct.toFixed(0)}%)，累计省费 +$${totalSavedVsTakerUsd.toFixed(3)}`
+        : '';
     insights.push(
-      `近 ${days} 天共执行 ${hlOrders.length} 次合约对冲调仓，估算 HL 吃单手续费与点差约 $${estimatedHedgeCostUsd.toFixed(2)}（已启用震荡防锯齿缓冲降低无效来回交易）。`,
+      `近 ${days} 天共执行 ${hlOrders.length} 次合约对冲调仓，估算 HL 手续费与点差约 $${estimatedHedgeCostUsd.toFixed(2)}（已启用震荡防锯齿缓冲${makerNote}）。`,
     );
   }
 
@@ -866,7 +929,7 @@ export function formatDiagnosticsCliReport(report: LogDiagnosticsReport): string
         ? `${s.activeEpochNetPnlUsd >= 0 ? '+' : '-'}$${Math.abs(s.activeEpochNetPnlUsd).toFixed(2)}`
         : '--'
     } | 费损差 ${s.feeMinusRecenterWearUsd >= 0 ? '+' : '-'}$${Math.abs(s.feeMinusRecenterWearUsd).toFixed(2)}`,
-    `5. 合约对冲流水: ${s.totalHedgeTrades} 笔 (非重开对冲预估吃单费 ~$${s.estimatedHedgeCostUsd.toFixed(2)})`,
+    `5. 合约对冲流水: ${s.totalHedgeTrades} 笔 (非重开对冲预估费用 ~$${s.estimatedHedgeCostUsd.toFixed(2)} | Maker ALO ${s.makerOrderCount} 笔 / 省费 +$${s.totalSavedVsTakerUsd.toFixed(3)})`,
     '',
     '--- 每日明细 ---',
     '日期        | 当日净收益 | 累计净收益 | 手续费收入 | 重开 | 调仓 | 重开磨损(Gas+滑点)',

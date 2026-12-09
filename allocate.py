@@ -31,11 +31,13 @@ from univ3_helpers import (
     ARB_USDC,
     ARB_USDT,
     ARB_WETH,
+    build_resilient_arbitrum_web3,
     get_erc20_balance,
     deposit_usdc_to_hyperliquid,
     ensure_arbitrum_gas_eth,
     get_pool_state,
     compute_ticks_for_range,
+    compute_ticks_for_asymmetric_range,
     compute_optimal_token0_value_fraction,
     swap_exact_input_single,
     mint_v3_position,
@@ -44,7 +46,7 @@ from univ3_helpers import (
     write_state_atomic,
 )
 from risk_engine import (
-    fetch_adaptive_eth_range_pct,
+    fetch_adaptive_eth_range_bounds,
     compute_capital_reserves,
     resolve_alloc_pcts_config,
     validate_and_balance_alloc_pcts,
@@ -100,9 +102,10 @@ def full_autonomous_allocate() -> None:
         logger.error("❌ 请先在 .env 中配置有效的 ARBITRUM_PRIVATE_KEY")
         sys.exit(1)
 
-    w3 = Web3(Web3.HTTPProvider(rpc_url, request_kwargs={"timeout": 20}))
-    if not w3.is_connected() or w3.eth.chain_id != ARB_CHAIN_ID:
-        logger.error(f"❌ Arbitrum RPC 连接失败或链 ID 不是 42161 (当前: {w3.eth.chain_id if w3.is_connected() else '未连接'})")
+    try:
+        w3, _, _ = build_resilient_arbitrum_web3(primary_url=rpc_url, timeout=20)
+    except Exception as rpc_err:
+        logger.error(f"❌ Arbitrum RPC 连接失败: {rpc_err}")
         sys.exit(1)
 
     arb_account = eth_account.Account.from_key(arb_priv_key)
@@ -431,10 +434,23 @@ def full_autonomous_allocate() -> None:
 
         eth_range_cfg = os.getenv("ETH_RANGE_PCT", "auto").strip()
         eth_range_profile = (os.getenv("ETH_RANGE_PROFILE", "turbo").strip() or "turbo").lower()
-        eth_range_pct, eth_range_reason = fetch_adaptive_eth_range_pct(eth_range_cfg, profile=eth_range_profile)
+        funding_guard_enabled = os.getenv("ETH_RANGE_FUNDING_GUARD", "true").lower() == "true"
+        cur_funding_ann = float(meta_and_ctxs[1][eth_idx].get("funding", 0.0) or 0.0) * 24.0 * 365.0 * 100.0
+        range_bounds = fetch_adaptive_eth_range_bounds(
+            eth_range_cfg,
+            profile=eth_range_profile,
+            annual_funding_pct=cur_funding_ann,
+            funding_guard_enabled=funding_guard_enabled,
+        )
+        eth_range_reason = str(range_bounds["reason"])
         logger.info(f"📐 策略二 ETH LP 区间决策: {eth_range_reason}")
 
-        tick_l, tick_u = compute_ticks_for_range(pool_eth["current_tick"], pool_eth["tick_spacing"], eth_range_pct)
+        tick_l, tick_u = compute_ticks_for_asymmetric_range(
+            pool_eth["current_tick"],
+            pool_eth["tick_spacing"],
+            float(range_bounds["lower_pct"]),
+            float(range_bounds["upper_pct"]),
+        )
         frac_weth = compute_optimal_token0_value_fraction(pool_eth["sqrt_p"], tick_l, tick_u)
 
         cur_usdc_raw, _ = get_erc20_balance(w3, ARB_USDC, arb_account.address)
@@ -445,7 +461,15 @@ def full_autonomous_allocate() -> None:
         usdc_keep_raw = total_eth_lp_usdc_raw - usdc_to_weth_raw
 
         weth_received_raw = swap_exact_input_single(
-            w3, arb_account, ARB_USDC, ARB_WETH, 500, usdc_to_weth_raw, max_slippage=0.005, dry_run=dry_run
+            w3,
+            arb_account,
+            ARB_USDC,
+            ARB_WETH,
+            500,
+            usdc_to_weth_raw,
+            max_slippage=0.005,
+            dry_run=dry_run,
+            external_ref_eth_usd=hl_mark_px,
         )
         eth_nft_id = mint_v3_position(
             w3,

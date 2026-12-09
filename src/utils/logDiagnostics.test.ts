@@ -127,3 +127,42 @@ test('analyzeBackendLogs handles structured bot_events.jsonl without double coun
   assert.equal(report.summary.totalRecenterWearUsd, 0.93);
   assert.equal(report.summary.recenterCollectedFeesUsd, 4.2);
 });
+
+test('analyzeBackendLogs tracks Maker ALO fills and fee savings vs IOC Taker orders', () => {
+  const ts = new Date(2026, 11, 8, 15, 0, 0).getTime();
+  const report = analyzeBackendLogs({
+    rawLogLines: [
+      '2026-12-08 15:00:00,000 [INFO] 🎯 Maker ALO 成交: 卖出加空 (Short) 0.1000 ETH (~$150.00), 成交价=$1500.00 | 省费 +$0.0450',
+      '2026-12-08 16:00:00,000 [INFO] ⚡ 发送真实订单 [IOC_NORMAL]: 买入平空 (Reduce) 0.0500 ETH (~$75.00), 限价=$1505.0 (滑点上限 0.50%)',
+    ],
+    eventJsonlLines: [
+      // Matching Maker ALO event inside 30s dedup window must not double count
+      JSON.stringify({
+        ts: ts + 2_000,
+        type: 'hl_order',
+        exec_mode: 'MAKER_ALO',
+        notional_usd: 150,
+        est_fee_slip_usd: 0.0225,
+        saved_vs_taker_usd: 0.045,
+      }),
+      // Separate structured Maker event
+      JSON.stringify({
+        ts: ts + 7_200_000,
+        type: 'hl_order',
+        exec_mode: 'MAKER_ALO',
+        notional_usd: 200,
+        est_fee_slip_usd: 0.03,
+        saved_vs_taker_usd: 0.06,
+      }),
+    ],
+    days: 3,
+    referenceDateYmd: '2026-12-08',
+  });
+
+  assert.equal(report.summary.totalHedgeTrades, 3);
+  assert.equal(report.summary.makerOrderCount, 2);
+  assert.equal(report.summary.takerOrderCount, 1);
+  assert.ok(Math.abs((report.summary.makerSharePct ?? 0) - 66.67) < 0.02);
+  assert.ok(Math.abs(report.summary.totalSavedVsTakerUsd - 0.105) < 0.001);
+});
+

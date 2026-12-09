@@ -28,6 +28,7 @@ import { MarketTrendSection } from './MarketTrendSection';
 import { RebalanceFrequencyChart } from './RebalanceFrequencyChart';
 import { PnlAttributionChart } from './PnlAttributionChart';
 import { DailyNetReturnChart } from './DailyNetReturnChart';
+import { StrategyHealthMatrix } from './StrategyHealthMatrix';
 
 interface MonitorViewProps {
   status: ServerStatusResponse | null;
@@ -425,6 +426,13 @@ export function MonitorView({
         loading={diagLoading}
         error={diagError}
         onSelectDays={onSelectDiagDays}
+      />
+
+      {/* 收益摩擦健康矩阵与区间宽度回本模拟 */}
+      <StrategyHealthMatrix
+        status={status}
+        liveHl={liveHl}
+        logDiagnostics={logDiagnostics ?? null}
       />
 
       {/* 一键策略调度与极端行情控制面板 */}
