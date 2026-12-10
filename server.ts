@@ -563,23 +563,45 @@ async function createServer() {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 3500);
       try {
-        const hlRes = await fetch(HL_INFO_URL, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ type: 'clearinghouseState', user: resolvedHlAddr }),
-          signal: controller.signal,
-        });
+        const [hlRes, spotRes] = await Promise.all([
+          fetch(HL_INFO_URL, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ type: 'clearinghouseState', user: resolvedHlAddr }),
+            signal: controller.signal,
+          }),
+          fetch(HL_INFO_URL, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ type: 'spotClearinghouseState', user: resolvedHlAddr }),
+            signal: controller.signal,
+          }).catch(() => null),
+        ]);
         if (hlRes.ok) {
           const userData = (await hlRes.json()) as {
             marginSummary?: { accountValue?: string; totalMarginUsed?: string };
             withdrawable?: string;
             assetPositions?: Array<{ position?: Record<string, unknown> }>;
           };
+          let spotUsdc = 0;
+          if (spotRes && spotRes.ok) {
+            try {
+              const spotData = (await spotRes.json()) as { balances?: Array<{ coin?: string; total?: string }> };
+              const usdcBal = spotData.balances?.find((b) => b.coin === 'USDC');
+              if (usdcBal && usdcBal.total) {
+                spotUsdc = Number(usdcBal.total) || 0;
+              }
+            } catch {
+              spotUsdc = 0;
+            }
+          }
+          const perpVal = Number(userData.marginSummary?.accountValue || 0);
+          const totalVal = perpVal + spotUsdc;
           liveHlSnapshot = {
             address: resolvedHlAddr,
-            accountValue: userData.marginSummary?.accountValue ?? null,
+            accountValue: totalVal > 0 ? String(totalVal) : (userData.marginSummary?.accountValue ?? null),
             totalMarginUsed: userData.marginSummary?.totalMarginUsed ?? null,
-            withdrawable: userData.withdrawable ?? null,
+            withdrawable: String(Number(userData.withdrawable || 0) + spotUsdc),
             ethPosition: userData.assetPositions?.find((p) => p.position?.coin === 'ETH')?.position ?? null,
           };
         }
@@ -670,13 +692,19 @@ async function createServer() {
     const timer = setTimeout(() => controller.abort(), 8000);
 
     try {
-      const [userRes, metaRes] = await Promise.all([
+      const [userRes, spotRes, metaRes] = await Promise.all([
         fetchWithRetry(HL_INFO_URL, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ type: 'clearinghouseState', user: targetAddr }),
           signal: controller.signal,
         }),
+        fetchWithRetry(HL_INFO_URL, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ type: 'spotClearinghouseState', user: targetAddr }),
+          signal: controller.signal,
+        }).catch(() => null),
         fetchWithRetry(HL_INFO_URL, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -707,6 +735,18 @@ async function createServer() {
           };
         }>;
       };
+      let spotUsdc = 0;
+      if (spotRes && spotRes.ok) {
+        try {
+          const spotData = (await spotRes.json()) as { balances?: Array<{ coin?: string; total?: string }> };
+          const usdcBal = spotData.balances?.find((b) => b.coin === 'USDC');
+          if (usdcBal && usdcBal.total) {
+            spotUsdc = Number(usdcBal.total) || 0;
+          }
+        } catch {
+          spotUsdc = 0;
+        }
+      }
       const metaData = (await metaRes.json()) as [
         { universe: Array<{ name: string; szDecimals: number }> },
         Array<{ markPx: string; funding: string }>,
@@ -721,9 +761,10 @@ async function createServer() {
         userData.assetPositions?.find((p) => p.position?.coin === activeCoin)?.position ??
         userData.assetPositions?.find((p) => p.position?.coin === 'ETH')?.position;
 
-      const accountValue = Number(userData.marginSummary?.accountValue || 0);
+      const perpAccountValue = Number(userData.marginSummary?.accountValue || 0);
+      const accountValue = perpAccountValue + spotUsdc;
       const marginUsed = Number(userData.marginSummary?.totalMarginUsed || 0);
-      const withdrawable = Number(userData.withdrawable || 0);
+      const withdrawable = Number(userData.withdrawable || 0) + spotUsdc;
       const markPx = Number(ethCtx?.markPx || 0);
       const hourlyFunding = Number(ethCtx?.funding || 0);
 

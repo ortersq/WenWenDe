@@ -1079,3 +1079,35 @@ def write_state_atomic(state: Dict[str, Any], path: str = "bot_state.json") -> N
     with open(tmp_path, "w", encoding="utf-8") as f:
         json.dump(state, f, ensure_ascii=False, indent=2)
     os.replace(tmp_path, path)
+
+
+def get_hl_combined_account_state(info: Any, address: str) -> Dict[str, Any]:
+    """读取 Hyperliquid 合约 (Perp) 与现货 (Spot) 综合状态，完美兼容 Unified Account (统一账户模式)"""
+    user_state = info.user_state(address)
+    spot_usdc = 0.0
+    spot_state: Dict[str, Any] = {}
+    try:
+        spot_state = info.spot_user_state(address)
+        for b in spot_state.get("balances", []):
+            if b.get("coin") == "USDC":
+                spot_usdc += float(b.get("total", 0.0))
+    except Exception as e:
+        logger.debug(f"读取 spot_user_state 异常忽略: {e}")
+
+    margin_summary = user_state.get("marginSummary", {})
+    perp_val = float(margin_summary.get("accountValue", 0.0))
+    margin_used = float(margin_summary.get("totalMarginUsed", 0.0))
+    total_account_val = perp_val + spot_usdc
+    margin_ratio = (margin_used / total_account_val) if total_account_val > 0 else 0.0
+    withdrawable = float(user_state.get("withdrawable", 0.0) or 0.0) + spot_usdc
+
+    return {
+        "user_state": user_state,
+        "spot_state": spot_state,
+        "perp_val": perp_val,
+        "spot_usdc": spot_usdc,
+        "account_val": total_account_val,
+        "margin_used": margin_used,
+        "margin_ratio": margin_ratio,
+        "withdrawable": withdrawable,
+    }

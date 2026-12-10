@@ -53,6 +53,7 @@ from univ3_helpers import (
     sweep_idle_surplus_to_lp,
     update_env_file,
     write_state_atomic,
+    get_hl_combined_account_state,
 )
 from risk_engine import (
     fetch_adaptive_eth_range_pct,
@@ -386,11 +387,11 @@ class AutonomousHedgedLPBot:
 
     def get_hl_eth_state(self) -> Dict[str, Any]:
         last_err: Optional[Exception] = None
-        user_state: Dict[str, Any] = {}
+        hl_combo: Dict[str, Any] = {}
         meta_and_ctxs: Any = None
         for attempt in range(2):
             try:
-                user_state = self.info.user_state(self.hl_main_addr)
+                hl_combo = get_hl_combined_account_state(self.info, self.hl_main_addr)
                 meta_and_ctxs = self.info.meta_and_asset_ctxs()
                 break
             except Exception as e:
@@ -398,13 +399,14 @@ class AutonomousHedgedLPBot:
                 if attempt == 0:
                     logger.warning(f"Hyperliquid 状态读取第 1 次失败，正在重试: {e}")
                     time.sleep(0.8)
-        if meta_and_ctxs is None:
+        if meta_and_ctxs is None or not hl_combo:
             raise RuntimeError(f"Hyperliquid 状态连续读取失败: {last_err}")
 
-        margin_summary = user_state["marginSummary"]
-        account_val = float(margin_summary["accountValue"])
-        margin_used = float(margin_summary["totalMarginUsed"])
-        margin_ratio = (margin_used / account_val) if account_val > 0 else 0.0
+        user_state = hl_combo["user_state"]
+        account_val = hl_combo["account_val"]
+        margin_used = hl_combo["margin_used"]
+        margin_ratio = hl_combo["margin_ratio"]
+        withdrawable = hl_combo["withdrawable"]
 
         eth_szi = 0.0
         unrealized_pnl = 0.0
@@ -481,7 +483,7 @@ class AutonomousHedgedLPBot:
 
         return {
             "account_val": account_val,
-            "withdrawable": float(user_state.get("withdrawable", 0.0) or 0.0),
+            "withdrawable": withdrawable,
             "margin_used": margin_used,
             "margin_ratio": margin_ratio,
             "notional_leverage": notional_leverage,

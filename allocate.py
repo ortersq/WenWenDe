@@ -44,6 +44,7 @@ from univ3_helpers import (
     get_uniswap_position_details,
     update_env_file,
     write_state_atomic,
+    get_hl_combined_account_state,
 )
 from risk_engine import (
     fetch_adaptive_eth_range_bounds,
@@ -135,33 +136,28 @@ def full_autonomous_allocate() -> None:
     arb_usdc_raw, usdc_dec = get_erc20_balance(w3, ARB_USDC, arb_account.address)
     arb_usdc_bal = arb_usdc_raw / (10 ** usdc_dec)
 
-    user_state = None
-    spot_state = None
+    hl_combo = None
     meta_and_ctxs = None
     last_err = None
     for attempt in range(2):
         try:
-            user_state = info.user_state(hl_main_addr)
-            spot_state = info.spot_user_state(hl_main_addr)
+            hl_combo = get_hl_combined_account_state(info, hl_main_addr)
             meta_and_ctxs = info.meta_and_asset_ctxs()
             break
         except Exception as e:
             last_err = e
             if attempt == 0:
                 time.sleep(0.8)
-    if user_state is None or meta_and_ctxs is None:
+    if hl_combo is None or meta_and_ctxs is None:
         logger.error(f"❌ 无法读取 Hyperliquid 实时账户状态: {last_err}")
         sys.exit(1)
 
-    hl_perp_val = float(user_state["marginSummary"]["accountValue"])
-    hl_spot_usdc = 0.0
-    if spot_state and "balances" in spot_state:
-        for b in spot_state["balances"]:
-            if b.get("coin") == "USDC":
-                hl_spot_usdc = float(b.get("total", 0.0))
-                break
-    hl_account_val = hl_perp_val + hl_spot_usdc
-    hl_withdrawable = float(user_state.get("withdrawable", 0.0)) + hl_spot_usdc
+    user_state = hl_combo["user_state"]
+    spot_state = hl_combo["spot_state"]
+    hl_perp_val = hl_combo["perp_val"]
+    hl_spot_usdc = hl_combo["spot_usdc"]
+    hl_account_val = hl_combo["account_val"]
+    hl_withdrawable = hl_combo["withdrawable"]
 
     universe = meta_and_ctxs[0]["universe"]
     eth_idx = next(i for i, a in enumerate(universe) if a["name"] == "ETH")
@@ -289,9 +285,18 @@ def full_autonomous_allocate() -> None:
         )
         sys.exit(1)
 
-    # 检查 Hyperliquid 保证金是否已就位；若 Spot 有 USDC 而 Perp 保证金不足，自动从 Spot 转入 Perp！
+    # 检查 Hyperliquid 保证金是否已就位；若开启了 Unified Account，Spot 现货自动共享为合约保证金
     min_required_hl_margin = max(12.0, target_hl_margin_usd - 1.5)
-    if hl_perp_val < min_required_hl_margin and hl_spot_usdc > 0:
+    is_unified = False
+    try:
+        abs_state = info.query_user_abstraction_state(hl_main_addr)
+        is_unified = (abs_state == "unifiedAccount")
+    except Exception:
+        pass
+
+    if is_unified:
+        logger.info(f"ℹ️ Hyperliquid 账户已开启 Unified Account (统一账户)，Spot 现货与 Perp 合约共享保证金 (~${hl_account_val:.2f})")
+    elif hl_perp_val < min_required_hl_margin and hl_spot_usdc > 0:
         transfer_amt = min(hl_spot_usdc, target_hl_margin_usd - hl_perp_val)
         if transfer_amt >= 2.0:
             logger.info(f"🔄 检测到 Hyperliquid Spot 账户中有 {hl_spot_usdc:.2f} USDC，正在自动转入 Perp 保证金账户 (${transfer_amt:.2f})...")
@@ -300,16 +305,10 @@ def full_autonomous_allocate() -> None:
                     res = exchange.usd_class_transfer(transfer_amt, to_perp=True)
                     logger.info(f"Spot 转 Perp 回执: {res}")
                     time.sleep(3)
-                    user_state = info.user_state(hl_main_addr)
-                    spot_state = info.spot_user_state(hl_main_addr)
-                    hl_perp_val = float(user_state["marginSummary"]["accountValue"])
-                    hl_spot_usdc = 0.0
-                    if spot_state and "balances" in spot_state:
-                        for b in spot_state["balances"]:
-                            if b.get("coin") == "USDC":
-                                hl_spot_usdc = float(b.get("total", 0.0))
-                                break
-                    hl_account_val = hl_perp_val + hl_spot_usdc
+                    combo = get_hl_combined_account_state(info, hl_main_addr)
+                    hl_perp_val = combo["perp_val"]
+                    hl_spot_usdc = combo["spot_usdc"]
+                    hl_account_val = combo["account_val"]
                 except Exception as class_err:
                     logger.warning(f"⚠️ 自动 Spot 转 Perp 提示: {class_err}")
 
@@ -325,8 +324,8 @@ def full_autonomous_allocate() -> None:
                 logger.info("等待 Hyperliquid 跨链充值入账（约 1~4 分钟）...")
                 for _ in range(60):
                     time.sleep(5)
-                    user_state = info.user_state(hl_main_addr)
-                    hl_account_val = float(user_state["marginSummary"]["accountValue"])
+                    now_combo = get_hl_combined_account_state(info, hl_main_addr)
+                    hl_account_val = now_combo["account_val"]
                     if hl_account_val >= min_required_hl_margin:
                         break
                 if hl_account_val < min_required_hl_margin:
@@ -334,7 +333,7 @@ def full_autonomous_allocate() -> None:
                     sys.exit(1)
                 new_arb_raw, _ = get_erc20_balance(w3, ARB_USDC, arb_account.address)
                 arb_usdc_bal = new_arb_raw / (10 ** usdc_dec)
-                hl_withdrawable = float(user_state.get("withdrawable", 0.0))
+                hl_withdrawable = now_combo["withdrawable"]
                 logger.info(f"✅ Hyperliquid 充值到账！当前 HL 净值=${hl_account_val:.2f} | Arbitrum 剩余 {arb_usdc_bal:.2f} USDC")
         else:
             msg = (

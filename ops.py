@@ -43,6 +43,7 @@ from univ3_helpers import (
     close_and_collect_position,
     update_env_file,
     write_state_atomic,
+    get_hl_combined_account_state,
 )
 from allocate import full_autonomous_allocate
 from bot import AutonomousHedgedLPBot, send_tg
@@ -344,8 +345,9 @@ def unwind_all_to_usdc(emergency: bool = False) -> Dict[str, Any]:
     arb_weth = weth_after_raw / 1e18
     arb_gas = w3.eth.get_balance(arb_account.address) / 1e18
 
-    user_state = info.user_state(hl_main_addr)
-    hl_val = float(user_state["marginSummary"]["accountValue"])
+    hl_combo = get_hl_combined_account_state(info, hl_main_addr)
+    user_state = hl_combo["user_state"]
+    hl_val = hl_combo["account_val"]
 
     idle_total = arb_usdc + arb_usdt + arb_weth * ctx["mark_px"]
     total_portfolio = hl_val + idle_total
@@ -467,9 +469,10 @@ def _topup_existing_positions(
         + (eth_det["amount1"] if eth_det["token0"] == ARB_WETH else eth_det["amount0"])
     )
 
-    user_state = info.user_state(hl_main_addr)
-    hl_val = float(user_state["marginSummary"]["accountValue"])
-    hl_withdrawable = float(user_state.get("withdrawable", 0.0))
+    hl_combo = get_hl_combined_account_state(info, hl_main_addr)
+    user_state = hl_combo["user_state"]
+    hl_val = hl_combo["account_val"]
+    hl_withdrawable = hl_combo["withdrawable"]
     cur_szi = 0.0
     for p in user_state.get("assetPositions", []):
         pos = p.get("position", {})
@@ -571,7 +574,7 @@ def _topup_existing_positions(
                             arb_usdc = cur_r / (10 ** usdc_dec)
                             if arb_usdc >= target_arb:
                                 break
-                        hl_val = float(info.user_state(hl_main_addr)["marginSummary"]["accountValue"])
+                        hl_val = get_hl_combined_account_state(info, hl_main_addr)["account_val"]
                         hl_bridged_in = withdraw_amt
                     else:
                         logger.warning(f"⚠️ 从 Hyperliquid 提现盈余提示: {wres}")
@@ -653,7 +656,7 @@ def _topup_existing_positions(
 
     # 1. 追加 Hyperliquid 保证金（仅当单份 >= $5.5 时跨链；否则保留并检测总保证金）
     if add_hl_usd >= 5.5 and arb_account.address.lower() == hl_main_addr.lower():
-        before_hl = float(info.user_state(hl_main_addr)["marginSummary"]["accountValue"])
+        before_hl = get_hl_combined_account_state(info, hl_main_addr)["account_val"]
         if dry_run:
             deposit_usdc_to_hyperliquid(w3, arb_account, add_hl_usd, dry_run=True)
         else:
@@ -662,7 +665,7 @@ def _topup_existing_positions(
             now_hl = before_hl
             for _ in range(60):
                 time.sleep(5)
-                now_hl = float(info.user_state(hl_main_addr)["marginSummary"]["accountValue"])
+                now_hl = get_hl_combined_account_state(info, hl_main_addr)["account_val"]
                 if now_hl >= before_hl + add_hl_usd * 0.8:
                     break
             logger.info(f"✅ Hyperliquid 追加保证金已到账 (当前净值 ${now_hl:.2f})")
@@ -856,7 +859,7 @@ def _deploy_hl_grid() -> None:
         except Exception as ge:
             logger.warning(f"⚠️ 补充 Gas 提示: {ge}")
 
-    hl_now_val = float(info.user_state(hl_main_addr)["marginSummary"]["accountValue"])
+    hl_now_val = get_hl_combined_account_state(info, hl_main_addr)["account_val"]
     total_grid_cap_est = hl_now_val + arb_usdc
     reserve_cfg = os.getenv("GRID_ARB_RESERVE_USD", "auto").strip() or "auto"
     split = compute_grid_capital_split(total_capital_usd=total_grid_cap_est, reserve_cfg=reserve_cfg)
@@ -875,14 +878,14 @@ def _deploy_hl_grid() -> None:
             deposit_usdc_to_hyperliquid(w3, arb_account, bridge_amt, dry_run=False)
             for _ in range(60):
                 time.sleep(5)
-                now_hl = float(info.user_state(hl_main_addr)["marginSummary"]["accountValue"])
+                now_hl = get_hl_combined_account_state(info, hl_main_addr)["account_val"]
                 if now_hl >= before_hl + bridge_amt * 0.8:
                     break
             logger.info("✅ Hyperliquid 网格保证金划转已到账。")
 
     if not dry_run and not os.getenv("INITIAL_CAPITAL_USD", "").strip():
         usdc_now_r, _ = get_erc20_balance(w3, ARB_USDC, arb_account.address)
-        hl_now = float(info.user_state(hl_main_addr)["marginSummary"]["accountValue"])
+        hl_now = get_hl_combined_account_state(info, hl_main_addr)["account_val"]
         init_est = hl_now + (usdc_now_r / (10 ** usdc_dec))
         update_env_file({"INITIAL_CAPITAL_USD": f"{init_est:.2f}"})
         os.environ["INITIAL_CAPITAL_USD"] = f"{init_est:.2f}"
