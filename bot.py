@@ -72,6 +72,8 @@ from risk_engine import (
     format_hl_px_value,
     compute_maker_alo_limit_px,
     summarize_hl_funding_entries,
+    parse_hl_order_fill_delta,
+    should_tighten_inrange_band,
 )
 
 logging.basicConfig(
@@ -202,6 +204,7 @@ class AutonomousHedgedLPBot:
         self.severe_depeg_streak: int = 0
         self.severe_div_since: Optional[float] = None
         self.last_recenter_ts: float = 0.0
+        self.started_at_ts: float = time.time()
         self.recenter_timestamps_24h = []
         self.last_margin_rescue_ts: float = 0.0
         self.last_gas_topup_ts: float = 0.0
@@ -225,7 +228,11 @@ class AutonomousHedgedLPBot:
 
     def _rotate_rpc_if_needed(self, err: Exception) -> bool:
         err_l = str(err).lower()
-        transient_tokens = ("timeout", "timed out", "429", "502", "503", "504", "connection", "remote", "ssl", "reset", "eof", "json")
+        transient_tokens = (
+            "timeout", "timed out", "403", "429", "500", "502", "503", "504",
+            "520", "521", "522", "524", "connection", "remote", "ssl", "reset",
+            "eof", "json", "rate limit", "too many", "unavailable", "bad gateway", "gateway",
+        )
         if not any(tok in err_l for tok in transient_tokens):
             return False
         try:
@@ -336,7 +343,7 @@ class AutonomousHedgedLPBot:
         self.eth_range_profile = (os.getenv("ETH_RANGE_PROFILE", "turbo").strip() or "turbo").lower()
         self.eth_range_funding_guard = os.getenv("ETH_RANGE_FUNDING_GUARD", "true").lower() == "true"
         self.hl_maker_first = os.getenv("HL_MAKER_FIRST", "true").lower() == "true"
-        self.hl_maker_wait_sec = max(3, min(30, int(float(os.getenv("HL_MAKER_WAIT_SECONDS", "12") or "12"))))
+        self.hl_maker_wait_sec = max(3, min(30, int(float(os.getenv("HL_MAKER_WAIT_SECONDS", "18") or "18"))))
         self.stable_range_pct = max(0.0002, min(0.005, float(os.getenv("STABLE_RANGE_PCT", "0.0004"))))
         self.auto_recenter = os.getenv("AUTO_RECENTER", "true").lower() == "true"
         self.out_of_range_confirm_sec = int(os.getenv("OUT_OF_RANGE_CONFIRM_SECONDS", "600"))
@@ -730,9 +737,10 @@ class AutonomousHedgedLPBot:
             remaining_sz = sz_rounded
             total_maker_filled = 0.0
             weighted_maker_px = 0.0
-            half_wait = max(2.0, min(8.0, self.hl_maker_wait_sec / 2.0))
+            half_wait = max(3.0, min(10.0, self.hl_maker_wait_sec / 2.0))
+            alo_reject_bump = 0
 
-            for chase_round in range(2):
+            for chase_round in range(3):
                 if remaining_sz * mark_px < 10.5:
                     break
                 l2_top = self.fetch_hl_l2_top("ETH")
@@ -743,21 +751,31 @@ class AutonomousHedgedLPBot:
                     best_bid=l2_top[0],
                     best_ask=l2_top[1],
                     sz_decimals=self.eth_sz_decimals,
+                    passive_ticks=alo_reject_bump,
                 )
                 if not maker_px:
                     break
 
                 logger.info(
-                    f"🎯 挂出 Maker ALO 被动单 (第 {chase_round + 1} 轮): {side_str} {remaining_sz} ETH @ ${maker_px} "
+                    f"🎯 挂出 Maker ALO 被动单 (第 {chase_round + 1} 轮, 退让={alo_reject_bump}tick): {side_str} {remaining_sz} ETH @ ${maker_px} "
                     f"(L2盘口 ${l2_top[0]:.2f}/${l2_top[1]:.2f})"
                 )
                 res = self.exchange.order("ETH", is_buy, remaining_sz, maker_px, {"limit": {"tif": "Alo"}}, reduce_only=reduce_only)
                 if res.get("status") != "ok":
+                    logger.warning(f"ℹ️ ALO 请求异常 ({res.get('status')})，结束被动挂单尝试并检查回退 IOC。")
                     break
                 statuses = res.get("response", {}).get("data", {}).get("statuses", [])
                 rejected_err = next((st["error"] for st in statuses if isinstance(st, dict) and "error" in st), None)
                 if rejected_err:
-                    logger.info(f"ℹ️ ALO 被动挂单价格接近盘口被拒 ({rejected_err})，切换回 IOC 立即对齐。")
+                    err_low = str(rejected_err).lower()
+                    if any(tok in err_low for tok in ("post only", "immediately match", "alo")) and chase_round < 2:
+                        alo_reject_bump += 1
+                        logger.info(
+                            f"ℹ️ ALO 被动挂单因盘口跳动被拒 ({rejected_err})，退让 +{alo_reject_bump} tick 重挂 Maker..."
+                        )
+                        time.sleep(0.35)
+                        continue
+                    logger.info(f"ℹ️ ALO 被动挂单被拒 ({rejected_err})，切换回 IOC 立即对齐。")
                     break
 
                 filled_st = next((st.get("filled") for st in statuses if isinstance(st, dict) and isinstance(st.get("filled"), dict)), None)
@@ -776,31 +794,29 @@ class AutonomousHedgedLPBot:
                 oid = int(resting_st["oid"])
                 time.sleep(half_wait)
 
-                # 查询挂单最新状态，若未全成则撤单并检查累计成交
+                # 查询挂单最新状态，若未全成则撤单并检查累计成交（绝不把超时空响应误算为成交）
                 try:
                     self.exchange.cancel("ETH", oid)
                 except Exception as cancel_err:
                     logger.debug(f"撤单 ALO #{oid} 提示（可能已成交）: {cancel_err}")
 
                 st_info = self.query_hl_order_status(oid)
-                ord_body = ((st_info or {}).get("order") or {}).get("order") or {}
-                try:
-                    orig_sz_q = float(ord_body.get("origSz") or remaining_sz)
-                    rem_sz_q = float(ord_body.get("sz") or 0.0)
-                    filled_delta = max(0.0, orig_sz_q - rem_sz_q)
-                    avg_px_q = float(ord_body.get("limitPx") or maker_px)
-                except (TypeError, ValueError):
-                    filled_delta = 0.0
-                    avg_px_q = maker_px
+                if not st_info:
+                    time.sleep(0.25)
+                    st_info = self.query_hl_order_status(oid)
 
-                ord_status_str = str(((st_info or {}).get("order") or {}).get("status") or "").lower()
-                if ord_status_str == "filled" and filled_delta <= 0:
-                    filled_delta = remaining_sz
+                filled_delta, avg_px_q = parse_hl_order_fill_delta(
+                    st_info,
+                    remaining_sz=remaining_sz,
+                    default_px=maker_px,
+                )
 
                 if filled_delta > 0:
                     weighted_maker_px = ((weighted_maker_px * total_maker_filled) + (avg_px_q * filled_delta)) / max(1e-9, total_maker_filled + filled_delta)
                     total_maker_filled += filled_delta
                     remaining_sz = round_sz(max(0.0, sz_rounded - total_maker_filled), self.eth_sz_decimals)
+                else:
+                    alo_reject_bump = max(0, alo_reject_bump - 1)
 
                 if remaining_sz * mark_px < 10.5:
                     break
@@ -1521,18 +1537,24 @@ class AutonomousHedgedLPBot:
                 f"🛡️ [边缘迟滞防抖] 当前仅贴边出圈 {(oor_edge_distance_pct or 0)*100:.2f}% (< 0.30%)，暂缓计时以防临界摩擦误重开。"
             )
 
-        # 3. 持续出圈确认 OR 旧宽区间显著宽于当前集中目标 (>= 1.40x 且 48h 内可回本) 时，全自动重开收窄区间提效
+        # 3. 持续出圈确认 OR 旧宽区间显著宽于当前目标 (>=1.65x 且非高波、运行>=6h 且 48h 内可回本) 时收窄提效
         should_tighten_legacy_band = False
         tighten_econ: Optional[Dict[str, Any]] = None
+        cur_annual_vol = float((self._cached_target_range_bounds or {}).get("annual_vol_pct") or 0.0)
+        since_settle_sec = now_ts - max(self.last_recenter_ts, self.started_at_ts)
         if (
             self.auto_recenter
             and not decision["shock_hold"]
-            and lp["in_range"]
-            and lp_range_width_pct is not None
-            and self._cached_target_range_pct is not None
-            and lp_range_width_pct >= self._cached_target_range_pct * 1.40
+            and should_tighten_inrange_band(
+                lp_in_range=bool(lp["in_range"]),
+                cur_width_pct=lp_range_width_pct,
+                target_width_pct=self._cached_target_range_pct,
+                annual_vol_pct=cur_annual_vol,
+                since_last_recenter_sec=since_settle_sec,
+                min_settle_sec=max(float(self.recenter_cooldown_sec), 21600.0),
+                min_width_ratio=1.65,
+            )
             and price_divergence <= self.max_price_divergence
-            and (self.last_recenter_ts <= 0.0 or (now_ts - self.last_recenter_ts) >= self.recenter_cooldown_sec)
             and len(self.recenter_timestamps_24h) < self.max_daily_recenters
         ):
             tighten_econ = evaluate_recenter_economics(

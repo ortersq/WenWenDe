@@ -21,9 +21,9 @@ ARB_USDC = Web3.to_checksum_address("0xaf88d065e77c8cC2239327C5EDb3A432268e5831"
 ARB_USDT = Web3.to_checksum_address("0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9")  # 6 decimals (Native USDT)
 
 DEFAULT_ARB_RPC_FALLBACKS = [
-    "https://arb1.arbitrum.io/rpc",
     "https://arbitrum-one-rpc.publicnode.com",
     "https://1rpc.io/arb",
+    "https://arb1.arbitrum.io/rpc",
 ]
 
 UNISWAP_V3_FACTORY = Web3.to_checksum_address("0x1F98431c8aD98523631AE4a59f267346ea31F984")

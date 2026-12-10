@@ -4,6 +4,8 @@ dist/
 coverage/
 .DS_Store
 *.log
+*.jsonl
+*.pid
 .env*
 !.env.example
 .dashboard_auth.json

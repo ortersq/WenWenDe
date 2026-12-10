@@ -199,7 +199,9 @@ def compute_asymmetric_eth_range_from_candles(
     trend_bias = "NEUTRAL"
     bias_note = ""
 
-    if len(closes) >= 12:
+    if annual_vol_pct >= 105.0:
+        bias_note = " | 极端风暴维持对称宽区间"
+    elif len(closes) >= 12:
         ema8 = _calc_ema(closes, 8)
         ema24 = _calc_ema(closes, 24)
         cur_close = closes[-1]
@@ -394,9 +396,9 @@ def compute_adaptive_rebalance_threshold(
 
     if lp_range_width_pct is not None and lp_range_width_pct > 0:
         clamped_w = max(0.035, min(0.25, float(lp_range_width_pct)))
-        # 区间越窄 Gamma 越陡，调仓门槛必须同步收紧 (~4.5%~6.6% LP) 防止单边行情滞后扛单放大 LVR；
-        # 区间越宽 Gamma 越平缓，适度放宽至 ~7.0%~8.5% LP 节省换手费率（震荡去噪交给防锯齿滞后与 Maker 挂单）
-        lp_pct_ratio = max(0.045, min(0.085, 0.045 + (clamped_w - 0.05) * 0.35))
+        # 区间越窄 Gamma 越陡，调仓门槛同步收紧 (~5.0%~6.1% LP) 防止单边扛单放大 LVR；
+        # 风暴/宽区间 (±10%~±14%) 适度放宽至 ~7.8%~9.5% LP，过滤极端波动下的低卖高买锯齿磨损
+        lp_pct_ratio = max(0.050, min(0.095, 0.050 + (clamped_w - 0.05) * 0.55))
         has_width = True
     else:
         lp_pct_ratio = 0.085
@@ -413,7 +415,7 @@ def compute_adaptive_rebalance_threshold(
     base_auto = max(10.5 + safe_total * 0.015, safe_lp * lp_pct_ratio * damping * funding_damping)
     if safe_lp > 0:
         if has_width:
-            max_cap_ratio = 0.12 if funding_damping > 1.0 else 0.10
+            max_cap_ratio = 0.13 if funding_damping > 1.0 else 0.11
         else:
             max_cap_ratio = 0.19 if funding_damping > 1.0 else 0.17
         lp_cap = max(11.0, safe_lp * max_cap_ratio)
@@ -775,9 +777,9 @@ def evaluate_autonomous_risk(
     proposed_trade_side: Optional[str] = None,
     last_trade_side: Optional[str] = None,
     pending_hedge_since: Optional[float] = None,
-    reversal_window_sec: int = 14400,
-    reversal_multiplier: float = 1.35,
-    hedge_confirm_sec: int = 90,
+    reversal_window_sec: int = 21600,
+    reversal_multiplier: float = 1.45,
+    hedge_confirm_sec: int = 180,
     auto_recenter_enabled: bool = True,
     auto_black_swan_enabled: bool = True,
     out_of_range_confirm_sec: int = 600,
@@ -1089,8 +1091,9 @@ def compute_maker_alo_limit_px(
     best_bid: float,
     best_ask: float,
     sz_decimals: int = 4,
+    passive_ticks: int = 0,
 ) -> Optional[float]:
-    """根据 L2 盘口最优买卖价计算严格 Post-Only (ALO) 被动挂单价（绝不跨盘成交）"""
+    """根据 L2 盘口最优买卖价计算严格 Post-Only (ALO) 被动挂单价（支持撞单退让 N 个 tick，绝不跨盘成交）"""
     if best_bid <= 0 or best_ask <= 0 or best_ask <= best_bid:
         return None
     decimals = max(0, 6 - sz_decimals)
@@ -1099,18 +1102,25 @@ def compute_maker_alo_limit_px(
     sig_tick = 10 ** (mag - 4)
     tick = max(10 ** (-decimals), sig_tick)
     spread = best_ask - best_bid
+    safe_passive = max(0, int(passive_ticks or 0))
 
     if is_buy:
-        candidate = best_bid + tick if spread >= (tick * 3.0) else best_bid
+        if safe_passive > 0:
+            candidate = best_bid - (tick * safe_passive)
+        else:
+            candidate = best_bid + tick if spread >= (tick * 3.0) else best_bid
         limit_px = format_hl_px_value(candidate, sz_decimals)
         if limit_px >= best_ask:
-            limit_px = format_hl_px_value(best_bid, sz_decimals)
+            limit_px = format_hl_px_value(best_bid - (tick * max(1, safe_passive)), sz_decimals)
         return limit_px if 0 < limit_px < best_ask else None
 
-    candidate = best_ask - tick if spread >= (tick * 3.0) else best_ask
+    if safe_passive > 0:
+        candidate = best_ask + (tick * safe_passive)
+    else:
+        candidate = best_ask - tick if spread >= (tick * 3.0) else best_ask
     limit_px = format_hl_px_value(candidate, sz_decimals)
     if limit_px <= best_bid:
-        limit_px = format_hl_px_value(best_ask, sz_decimals)
+        limit_px = format_hl_px_value(best_ask + (tick * max(1, safe_passive)), sz_decimals)
     return limit_px if limit_px > best_bid else None
 
 
@@ -1149,5 +1159,65 @@ def summarize_hl_funding_entries(
         "funding_window_usd": round(total_window_usd, 4),
         "funding_events_24h": count_24h,
     }
+
+
+def parse_hl_order_fill_delta(
+    st_info: Optional[Dict[str, Any]],
+    *,
+    remaining_sz: float,
+    default_px: float,
+) -> Tuple[float, float]:
+    """安全解析 Hyperliquid orderStatus 响应：若查询失败或缺少有效字段，绝不把 sz 缺省 0 误判为全成"""
+    if not isinstance(st_info, dict):
+        return 0.0, default_px
+    order_wrap = st_info.get("order")
+    if not isinstance(order_wrap, dict):
+        return 0.0, default_px
+    ord_body = order_wrap.get("order")
+    ord_status_str = str(order_wrap.get("status") or "").lower()
+
+    if isinstance(ord_body, dict) and ("sz" in ord_body) and ("origSz" in ord_body):
+        try:
+            orig_sz_q = float(ord_body["origSz"])
+            rem_sz_q = float(ord_body["sz"])
+            filled_delta = round(max(0.0, min(float(remaining_sz), orig_sz_q - rem_sz_q)), 8)
+            avg_px_q = float(ord_body.get("limitPx") or default_px)
+            return filled_delta, avg_px_q
+        except (TypeError, ValueError):
+            pass
+
+    if ord_status_str == "filled":
+        avg_px_q = default_px
+        if isinstance(ord_body, dict) and ord_body.get("limitPx"):
+            try:
+                avg_px_q = float(ord_body["limitPx"])
+            except (TypeError, ValueError):
+                avg_px_q = default_px
+        return max(0.0, float(remaining_sz)), avg_px_q
+
+    return 0.0, default_px
+
+
+def should_tighten_inrange_band(
+    *,
+    lp_in_range: bool,
+    cur_width_pct: Optional[float],
+    target_width_pct: Optional[float],
+    annual_vol_pct: float = 0.0,
+    since_last_recenter_sec: float = 0.0,
+    min_settle_sec: float = 21600.0,
+    min_width_ratio: float = 1.65,
+) -> bool:
+    """仅当旧区间显著宽于当前目标 (>=1.65x)、已稳定运行 >=6h 且当前非高波动 (<75%) 时才允许主动收窄"""
+    if not lp_in_range or cur_width_pct is None or target_width_pct is None:
+        return False
+    if cur_width_pct <= 0 or target_width_pct <= 0:
+        return False
+    if float(annual_vol_pct or 0.0) >= 75.0:
+        return False
+    if float(since_last_recenter_sec or 0.0) < float(min_settle_sec):
+        return False
+    return float(cur_width_pct) >= float(target_width_pct) * float(min_width_ratio)
+
 
 

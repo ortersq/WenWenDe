@@ -481,8 +481,8 @@ class TestRiskEngine(unittest.TestCase):
         th_chop, _ = compute_adaptive_rebalance_threshold(
             total_portfolio_usd=1575.0, lp_val_usd=1050.0, config_value="auto", lp_range_width_pct=0.07, trades_24h=10
         )
-        self.assertAlmostEqual(th_narrow, 50.92, places=1)
-        self.assertAlmostEqual(th_wide, 69.3, places=1)
+        self.assertAlmostEqual(th_narrow, 58.28, places=1)
+        self.assertAlmostEqual(th_wide, 87.15, places=1)
         self.assertLess(th_narrow, th_7pct)
         self.assertLess(th_7pct, th_wide)
         self.assertGreater(th_chop, th_7pct)
@@ -547,7 +547,7 @@ class TestRiskEngine(unittest.TestCase):
             trades_24h_count=2,
         )
 
-        # A. 刚平空买入完 2 小时，出现反向小偏差 ($145，介于 1.0x~1.35x=$175.5 之间) -> 反向防锯齿抑制
+        # A. 刚平空买入完 2 小时，出现反向小偏差 ($145，介于 1.0x~1.45x=$188.5 之间) -> 反向防锯齿抑制
         d_rev = evaluate_autonomous_risk(
             now_ts=10000.0,
             lp_in_range=True,
@@ -560,9 +560,9 @@ class TestRiskEngine(unittest.TestCase):
         )
         self.assertEqual(d_rev["hedge_action"], "NONE")
         self.assertTrue(d_rev["anti_whipsaw_hold"])
-        self.assertAlmostEqual(d_rev["required_threshold_usd"], 175.5, places=1)
+        self.assertAlmostEqual(d_rev["required_threshold_usd"], 188.5, places=1)
 
-        # B. 顺向突破阈值 ($140)，首次触及 -> 进入 90s 插针去噪确认期，不立即抢单
+        # B. 顺向突破阈值 ($140)，首次触及 -> 进入 180s 插针去噪确认期，不立即抢单
         d_first = evaluate_autonomous_risk(
             now_ts=10000.0,
             lp_in_range=True,
@@ -577,9 +577,23 @@ class TestRiskEngine(unittest.TestCase):
         self.assertTrue(d_first["anti_whipsaw_hold"])
         self.assertEqual(d_first["pending_hedge_since"], 10000.0)
 
-        # 持续 95 秒仍存在偏差 -> 确认有效偏离，放行执行 NORMAL 对冲
-        d_confirmed = evaluate_autonomous_risk(
+        # 持续 95 秒仍在 180s 去噪期内 -> 继续按兵不动
+        d_mid = evaluate_autonomous_risk(
             now_ts=10095.0,
+            lp_in_range=True,
+            delta_usd=140.0,
+            last_trade_ts=2800.0,
+            proposed_trade_side="SELL",
+            last_trade_side="SELL",
+            pending_hedge_since=d_first["pending_hedge_since"],
+            **base,
+        )
+        self.assertEqual(d_mid["hedge_action"], "NONE")
+        self.assertTrue(d_mid["anti_whipsaw_hold"])
+
+        # 持续 185 秒仍存在偏差 -> 确认有效偏离，放行执行 NORMAL 对冲
+        d_confirmed = evaluate_autonomous_risk(
+            now_ts=10185.0,
             lp_in_range=True,
             delta_usd=140.0,
             last_trade_ts=2800.0,
@@ -781,9 +795,17 @@ class TestRiskEngine(unittest.TestCase):
         self.assertLessEqual(sell_px, 1500.8)
         self.assertGreater(sell_px, 1500.0)
 
-        # Tight 1-tick spread clamps safely to bid / ask
+        # Tight 1-tick spread clamps safely to bid / ask; passive_ticks backs off cleanly on ALO bounce
         tight_buy = compute_maker_alo_limit_px(is_buy=True, best_bid=1500.0, best_ask=1500.1, sz_decimals=4)
         self.assertEqual(tight_buy, 1500.0)
+        backed_off_sell = compute_maker_alo_limit_px(
+            is_buy=False, best_bid=1483.8, best_ask=1483.9, sz_decimals=4, passive_ticks=1
+        )
+        self.assertEqual(backed_off_sell, 1484.0)
+        backed_off_buy = compute_maker_alo_limit_px(
+            is_buy=True, best_bid=1483.8, best_ask=1483.9, sz_decimals=4, passive_ticks=2
+        )
+        self.assertEqual(backed_off_buy, 1483.6)
 
         # userFunding summary sums last 24h ETH cashflows cleanly
         now_ms = 1_700_100_000_000
@@ -797,6 +819,36 @@ class TestRiskEngine(unittest.TestCase):
         self.assertAlmostEqual(summary["funding_24h_usd"], 0.13)
         self.assertAlmostEqual(summary["funding_window_usd"], 0.63)
         self.assertEqual(summary["funding_events_24h"], 2)
+
+        # Safe orderStatus parsing: timeout/empty orderStatus must NEVER be misread as 100% filled
+        from risk_engine import parse_hl_order_fill_delta, should_tighten_inrange_band
+        self.assertEqual(parse_hl_order_fill_delta(None, remaining_sz=0.05, default_px=1500.0), (0.0, 1500.0))
+        self.assertEqual(parse_hl_order_fill_delta({"order": {"order": {}}}, remaining_sz=0.05, default_px=1500.0), (0.0, 1500.0))
+        self.assertEqual(
+            parse_hl_order_fill_delta(
+                {"order": {"status": "canceled", "order": {"origSz": "0.05", "sz": "0.03", "limitPx": "1501.2"}}},
+                remaining_sz=0.05,
+                default_px=1500.0,
+            ),
+            (0.02, 1501.2),
+        )
+
+        # In-range tightening is blocked during high volatility (>=75%) or fresh position (<6h)
+        self.assertFalse(
+            should_tighten_inrange_band(
+                lp_in_range=True, cur_width_pct=0.10, target_width_pct=0.06, annual_vol_pct=90.0, since_last_recenter_sec=30000
+            )
+        )
+        self.assertFalse(
+            should_tighten_inrange_band(
+                lp_in_range=True, cur_width_pct=0.10, target_width_pct=0.07, annual_vol_pct=50.0, since_last_recenter_sec=30000
+            )
+        )
+        self.assertTrue(
+            should_tighten_inrange_band(
+                lp_in_range=True, cur_width_pct=0.12, target_width_pct=0.06, annual_vol_pct=50.0, since_last_recenter_sec=25000
+            )
+        )
 
     def test_oracle_guarded_min_out_and_asymmetric_ticks(self):
         import sys
@@ -860,11 +912,16 @@ class TestRiskEngine(unittest.TestCase):
         from unittest.mock import patch
         from risk_engine import fetch_adaptive_eth_range_bounds
 
-        # 1. 极端高波动风暴 (>= 105% 年化波动率)：turbo 自动触发 ±10% 风暴护盾
+        # 1. 极端高波动风暴 (>= 105% 年化波动率)：turbo 自动触发 ±10% 风暴护盾且强制保持对称中性区间
         storm_closes = [1500.0 * (1.035 if i % 2 == 0 else 0.965) for i in range(42)]
         pct_storm, reason_storm = compute_adaptive_eth_range_from_candles(_make_candles(storm_closes, 0.025), "auto", profile="turbo")
         self.assertEqual(pct_storm, 0.10)
         self.assertIn("风暴护盾", reason_storm)
+
+        with patch("risk_engine._fetch_eth_candles_with_fallback", return_value=(_make_candles(storm_closes, 0.025), "Test")):
+            storm_bounds = fetch_adaptive_eth_range_bounds("auto", profile="turbo")
+            self.assertEqual(storm_bounds["trend_bias"], "NEUTRAL")
+            self.assertEqual(storm_bounds["lower_pct"], storm_bounds["upper_pct"])
 
         # 2. 高波动 (>=90%) 叠加负资金费率 (-12% <= -10%)：自动切 yield 宽带降低倒贴+重开双杀
         with patch("risk_engine._fetch_eth_candles_with_fallback", return_value=(_make_candles(storm_closes, 0.012), "Test")):
