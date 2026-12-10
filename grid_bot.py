@@ -349,33 +349,58 @@ class AutonomousMakerGridBot:
             except Exception as e:
                 logger.debug(f"撤单 #{o.get('oid')} 提示: {e}")
 
-    def _close_fraction_ioc(self, current_szi: float, mark_px: float, fraction: float, reason: str) -> None:
+    def _close_fraction_ioc(self, current_szi: float, mark_px: float, fraction: float, reason: str) -> bool:
         if abs(current_szi) * mark_px < 10.5 or fraction <= 0:
-            return
+            return True
         target_sz = round_hl_sz(abs(current_szi) * min(1.0, fraction), self.sz_decimals)
         if target_sz * mark_px < 10.5:
             target_sz = round_hl_sz(abs(current_szi), self.sz_decimals)
         is_buy = current_szi < 0
-        slip = 0.015
-        limit_px = format_hl_px_value(mark_px * (1.0 + slip if is_buy else 1.0 - slip), self.sz_decimals)
         if self.dry_run:
+            limit_px = format_hl_px_value(mark_px * (1.015 if is_buy else 0.985), self.sz_decimals)
             logger.info(f"[DRY_RUN · {reason}] 将平仓 {target_sz} {self.coin} @ 限价 ${limit_px}")
-            return
-        logger.warning(f"🛡️ [{reason}] 正在市价减仓/平仓 {target_sz} {self.coin} (限价=${limit_px})...")
-        res = self.exchange.order(
-            self.coin, is_buy, target_sz, limit_px, {"limit": {"tif": "Ioc"}}, reduce_only=True
-        )
-        logger.info(f"✅ 减仓结果: {res}")
-        append_bot_event(
-            {
-                "type": "grid_derisk",
-                "coin": self.coin,
-                "reason": reason,
-                "side": "BUY" if is_buy else "SELL",
-                "sz": target_sz,
-                "mark_px": mark_px,
-            }
-        )
+            return True
+
+        for idx_s, slip in enumerate((0.015, 0.04)):
+            limit_px = format_hl_px_value(mark_px * (1.0 + slip if is_buy else 1.0 - slip), self.sz_decimals)
+            logger.warning(f"🛡️ [{reason}] 正在市价减仓/平仓 {target_sz} {self.coin} (限价=${limit_px}, 滑点 {slip*100:.1f}%)...")
+            try:
+                res = self.exchange.order(
+                    self.coin, is_buy, target_sz, limit_px, {"limit": {"tif": "Ioc"}}, reduce_only=True
+                )
+            except Exception as e:
+                logger.warning(f"⚠️ 减仓请求异常 (滑点 {slip*100:.1f}%): {e}")
+                time.sleep(0.4)
+                continue
+
+            if res.get("status") != "ok":
+                logger.warning(f"⚠️ 减仓返回非 ok: {res}")
+                time.sleep(0.4)
+                continue
+
+            statuses = res.get("response", {}).get("data", {}).get("statuses", [])
+            rejected = next((st["error"] for st in statuses if isinstance(st, dict) and "error" in st), None)
+            if rejected:
+                if idx_s == 0:
+                    logger.warning(f"⚠️ 1.5% IOC 未吃满 ({rejected})，切换 4.0% 极端应急滑点立即重试...")
+                    time.sleep(0.4)
+                    continue
+                logger.error(f"❌ 4.0% 应急平仓仍被拒: {rejected}")
+                return False
+
+            logger.info(f"✅ 减仓成功: {res}")
+            append_bot_event(
+                {
+                    "type": "grid_derisk",
+                    "coin": self.coin,
+                    "reason": reason,
+                    "side": "BUY" if is_buy else "SELL",
+                    "sz": target_sz,
+                    "mark_px": mark_px,
+                }
+            )
+            return True
+        return False
 
     def run_once(self) -> None:
         self.reload_config_from_env()
@@ -459,13 +484,20 @@ class AutonomousMakerGridBot:
             guard_status = "DRAWDOWN_HALTED" if action == "DRAWDOWN_STOP" else "EMERGENCY_EXIT"
             logger.error(f"🚨 [{action}] {risk['reason']}")
             self._cancel_all_coin_orders(hl["open_orders"])
-            self._close_fraction_ioc(hl["szi"], mark_px, 1.0, action)
-            self.halted_reason = risk["reason"]
-            send_tg(
-                f"🚨 <b>动态网格硬止损/避险熔断触发 ({action})</b>\n"
-                f"标的: {self.coin} | 原因: {risk['reason']}\n"
-                f"已撤单并平空/平多归零，机器已安全暂停。"
-            )
+            closed_ok = self._close_fraction_ioc(hl["szi"], mark_px, 1.0, action)
+            if closed_ok:
+                self.halted_reason = risk["reason"]
+                send_tg(
+                    f"🚨 <b>动态网格硬止损/避险熔断触发 ({action})</b>\n"
+                    f"标的: {self.coin} | 原因: {risk['reason']}\n"
+                    f"已撤单并平空/平多归零，机器已安全暂停。"
+                )
+            else:
+                self.rate_limited_alert(
+                    "halt_retry",
+                    f"⚠️ <b>网格触发 {action} 但平仓未完全确认，下轮 20s 继续强制清仓！</b>\n{risk['reason']}",
+                    60,
+                )
         elif action == "BREAKOUT_DERISK":
             guard_status = "BREAKOUT_COOLDOWN"
             logger.warning(f"🛑 [破网风控减仓] {risk['reason']}")

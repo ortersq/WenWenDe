@@ -535,3 +535,34 @@ def evaluate_grid_risk(
         "halt_sell_open": halt_sell_open,
         "shock_hold": shock_hold,
     }
+
+
+def compute_grid_capital_split(
+    *,
+    total_capital_usd: float,
+    reserve_cfg: str = "auto",
+) -> Dict[str, float]:
+    """三层资金分层：自动将约 32% 本金留作 Arbitrum 链上冷备安全垫 (USDC)，约 68% 投入 Hyperliquid 网格"""
+    safe_total = max(0.0, float(total_capital_usd or 0.0))
+    raw = (reserve_cfg or "auto").strip().lower()
+    if raw and raw != "auto":
+        try:
+            manual = max(0.0, float(raw))
+            reserve_usd = round(min(manual, max(0.0, safe_total - 25.0)) if safe_total > 25.0 else 0.0, 2)
+            return {
+                "arb_reserve_usd": reserve_usd,
+                "target_hl_usd": round(max(0.0, safe_total - reserve_usd), 2),
+            }
+        except ValueError:
+            pass
+
+    if safe_total < 80.0:
+        reserve_usd = round(min(10.0, safe_total * 0.20), 2)
+    else:
+        reserve_usd = round(max(15.0, min(600.0, safe_total * 0.32)), 2)
+
+    return {
+        "arb_reserve_usd": reserve_usd,
+        "target_hl_usd": round(max(0.0, safe_total - reserve_usd), 2),
+    }
+

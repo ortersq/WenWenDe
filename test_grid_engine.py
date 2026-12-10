@@ -5,6 +5,7 @@ from grid_engine import (
     analyze_grid_regime,
     build_desired_grid_orders,
     compute_dynamic_grid_params,
+    compute_grid_capital_split,
     evaluate_grid_risk,
     reconcile_grid_orders,
 )
@@ -154,6 +155,14 @@ class TestGridEngine(unittest.TestCase):
             breakout_confirm_sec=180,
         )
         self.assertEqual(d2["action"], "BREAKOUT_DERISK")
+
+    def test_grid_capital_split_1500u(self):
+        sp = compute_grid_capital_split(total_capital_usd=1500.0, reserve_cfg="auto")
+        self.assertEqual(sp["arb_reserve_usd"], 480.0)
+        self.assertEqual(sp["target_hl_usd"], 1020.0)
+        sp_manual = compute_grid_capital_split(total_capital_usd=1500.0, reserve_cfg="10")
+        self.assertEqual(sp_manual["arb_reserve_usd"], 10.0)
+        self.assertEqual(sp_manual["target_hl_usd"], 1490.0)
 
 
 if __name__ == "__main__":

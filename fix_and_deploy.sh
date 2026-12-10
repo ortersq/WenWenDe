@@ -160,6 +160,7 @@ for gk, gv in (
     ("GRID_MAX_DRAWDOWN_PCT", "6.0"),
     ("GRID_BREAKOUT_CONFIRM_SECONDS", "180"),
     ("GRID_POLL_SECONDS", "20"),
+    ("GRID_ARB_RESERVE_USD", "auto"),
 ):
     if not current.get(gk):
         updates[gk] = gv
@@ -169,7 +170,7 @@ if arg_agent:
 if arg_profile in ("turbo", "yield", "conservative"):
     updates["ETH_RANGE_PROFILE"] = arg_profile
 elif not current.get("ETH_RANGE_PROFILE"):
-    updates["ETH_RANGE_PROFILE"] = "turbo"
+    updates["ETH_RANGE_PROFILE"] = "yield"
 if arg_dry_run in ("true", "false"):
     updates["DRY_RUN"] = arg_dry_run
 

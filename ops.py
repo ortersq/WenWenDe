@@ -46,6 +46,7 @@ from univ3_helpers import (
 )
 from allocate import full_autonomous_allocate
 from bot import AutonomousHedgedLPBot, send_tg
+from grid_engine import compute_grid_capital_split
 from risk_engine import (
     fetch_adaptive_eth_range_pct,
     compute_capital_reserves,
@@ -855,14 +856,22 @@ def _deploy_hl_grid() -> None:
         except Exception as ge:
             logger.warning(f"⚠️ 补充 Gas 提示: {ge}")
 
-    reserve_arb = 10.0
+    hl_now_val = float(info.user_state(hl_main_addr)["marginSummary"]["accountValue"])
+    total_grid_cap_est = hl_now_val + arb_usdc
+    reserve_cfg = os.getenv("GRID_ARB_RESERVE_USD", "auto").strip() or "auto"
+    split = compute_grid_capital_split(total_capital_usd=total_grid_cap_est, reserve_cfg=reserve_cfg)
+    reserve_arb = split["arb_reserve_usd"]
     bridge_amt = round(max(0.0, arb_usdc - reserve_arb), 2)
+    logger.info(
+        f"💼 网格三层资金配置: 总资产≈${total_grid_cap_est:.2f} -> 保留 Arbitrum 安全垫 ${reserve_arb:.2f} USDC (+Gas ${gas_usd:.2f}), "
+        f"目标 Hyperliquid 网格资金 ${split['target_hl_usd']:.2f} (本次需跨链 ${bridge_amt:.2f})"
+    )
     if bridge_amt >= 10.0 and arb_account.address.lower() == hl_main_addr.lower():
-        before_hl = float(info.user_state(hl_main_addr)["marginSummary"]["accountValue"])
+        before_hl = hl_now_val
         if dry_run:
-            logger.info(f"[DRY_RUN] 将把 Arbitrum 钱包闲置 ${bridge_amt:.2f} USDC 自动划转至 Hyperliquid 参与动态网格...")
+            logger.info(f"[DRY_RUN] 将把 Arbitrum 钱包超出安全垫的 ${bridge_amt:.2f} USDC 自动划转至 Hyperliquid 参与动态网格...")
         else:
-            logger.info(f"🌉 正在将 Arbitrum 闲置 ${bridge_amt:.2f} USDC 跨链划转至 Hyperliquid 网格保证金账户...")
+            logger.info(f"🌉 正在将 Arbitrum 超出安全垫的 ${bridge_amt:.2f} USDC 跨链划转至 Hyperliquid 网格保证金账户...")
             deposit_usdc_to_hyperliquid(w3, arb_account, bridge_amt, dry_run=False)
             for _ in range(60):
                 time.sleep(5)
