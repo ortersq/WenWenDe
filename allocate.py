@@ -136,11 +136,13 @@ def full_autonomous_allocate() -> None:
     arb_usdc_bal = arb_usdc_raw / (10 ** usdc_dec)
 
     user_state = None
+    spot_state = None
     meta_and_ctxs = None
     last_err = None
     for attempt in range(2):
         try:
             user_state = info.user_state(hl_main_addr)
+            spot_state = info.spot_user_state(hl_main_addr)
             meta_and_ctxs = info.meta_and_asset_ctxs()
             break
         except Exception as e:
@@ -151,8 +153,15 @@ def full_autonomous_allocate() -> None:
         logger.error(f"❌ 无法读取 Hyperliquid 实时账户状态: {last_err}")
         sys.exit(1)
 
-    hl_account_val = float(user_state["marginSummary"]["accountValue"])
-    hl_withdrawable = float(user_state.get("withdrawable", 0.0))
+    hl_perp_val = float(user_state["marginSummary"]["accountValue"])
+    hl_spot_usdc = 0.0
+    if spot_state and "balances" in spot_state:
+        for b in spot_state["balances"]:
+            if b.get("coin") == "USDC":
+                hl_spot_usdc = float(b.get("total", 0.0))
+                break
+    hl_account_val = hl_perp_val + hl_spot_usdc
+    hl_withdrawable = float(user_state.get("withdrawable", 0.0)) + hl_spot_usdc
 
     universe = meta_and_ctxs[0]["universe"]
     eth_idx = next(i for i, a in enumerate(universe) if a["name"] == "ETH")
@@ -280,8 +289,30 @@ def full_autonomous_allocate() -> None:
         )
         sys.exit(1)
 
-    # 检查 Hyperliquid 保证金是否已就位；若同私钥钱包且 Arbitrum 有 USDC，全自动充值进 Hyperliquid！
+    # 检查 Hyperliquid 保证金是否已就位；若 Spot 有 USDC 而 Perp 保证金不足，自动从 Spot 转入 Perp！
     min_required_hl_margin = max(12.0, target_hl_margin_usd - 1.5)
+    if hl_perp_val < min_required_hl_margin and hl_spot_usdc > 0:
+        transfer_amt = min(hl_spot_usdc, target_hl_margin_usd - hl_perp_val)
+        if transfer_amt >= 2.0:
+            logger.info(f"🔄 检测到 Hyperliquid Spot 账户中有 {hl_spot_usdc:.2f} USDC，正在自动转入 Perp 保证金账户 (${transfer_amt:.2f})...")
+            if not dry_run:
+                try:
+                    res = exchange.usd_class_transfer(transfer_amt, to_perp=True)
+                    logger.info(f"Spot 转 Perp 回执: {res}")
+                    time.sleep(3)
+                    user_state = info.user_state(hl_main_addr)
+                    spot_state = info.spot_user_state(hl_main_addr)
+                    hl_perp_val = float(user_state["marginSummary"]["accountValue"])
+                    hl_spot_usdc = 0.0
+                    if spot_state and "balances" in spot_state:
+                        for b in spot_state["balances"]:
+                            if b.get("coin") == "USDC":
+                                hl_spot_usdc = float(b.get("total", 0.0))
+                                break
+                    hl_account_val = hl_perp_val + hl_spot_usdc
+                except Exception as class_err:
+                    logger.warning(f"⚠️ 自动 Spot 转 Perp 提示: {class_err}")
+
     if hl_account_val < min_required_hl_margin:
         deposit_needed = round(max(6.0, target_hl_margin_usd - hl_account_val), 2)
         if arb_account.address.lower() == hl_main_addr.lower() and arb_usdc_bal >= deposit_needed:
