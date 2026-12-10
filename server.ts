@@ -492,6 +492,14 @@ async function createServer() {
           const parsed = Number(raw);
           return Number.isFinite(parsed) && parsed > 0 ? parsed : 40.0;
         })(),
+        strategyMode: (env.STRATEGY_MODE || 'lp_hedge').trim().toLowerCase() === 'hl_grid' ? 'hl_grid' : 'lp_hedge',
+        gridConfig: {
+          coin: (env.GRID_COIN || 'ETH').trim().toUpperCase() || 'ETH',
+          levels: Number(env.GRID_LEVELS) || 4,
+          stepPctCfg: (env.GRID_STEP_PCT || 'auto').trim() || 'auto',
+          maxLeverage: Number(env.GRID_MAX_LEVERAGE) || 1.5,
+          maxDrawdownPct: Number(env.GRID_MAX_DRAWDOWN_PCT) || 6.0,
+        },
       },
       botState,
       botStateUpdatedAt,
@@ -704,9 +712,14 @@ async function createServer() {
         Array<{ markPx: string; funding: string }>,
       ];
 
-      const ethIdx = metaData[0]?.universe?.findIndex((a) => a.name === 'ETH') ?? -1;
+      const activeCoin = ((env.GRID_COIN || 'ETH').trim().toUpperCase()) || 'ETH';
+      const coinIdx = metaData[0]?.universe?.findIndex((a) => a.name === activeCoin) ?? -1;
+      const fallbackEthIdx = metaData[0]?.universe?.findIndex((a) => a.name === 'ETH') ?? -1;
+      const ethIdx = coinIdx >= 0 ? coinIdx : fallbackEthIdx;
       const ethCtx = ethIdx >= 0 ? metaData[1]?.[ethIdx] : undefined;
-      const ethPos = userData.assetPositions?.find((p) => p.position?.coin === 'ETH')?.position;
+      const ethPos =
+        userData.assetPositions?.find((p) => p.position?.coin === activeCoin)?.position ??
+        userData.assetPositions?.find((p) => p.position?.coin === 'ETH')?.position;
 
       const accountValue = Number(userData.marginSummary?.accountValue || 0);
       const marginUsed = Number(userData.marginSummary?.totalMarginUsed || 0);

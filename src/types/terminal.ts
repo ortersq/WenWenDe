@@ -43,10 +43,49 @@ export interface ServerConfigStatus {
   hlMakerFirst?: boolean;
   ethRangeFundingGuard?: boolean;
   hasFallbackRpc?: boolean;
+  strategyMode?: 'lp_hedge' | 'hl_grid';
+  gridConfig?: {
+    coin: string;
+    levels: number;
+    stepPctCfg: string;
+    maxLeverage: number;
+    maxDrawdownPct: number;
+  };
+}
+
+export interface GridOrderSummary {
+  side: string;
+  px: number;
+  sz: number;
+}
+
+export interface GridStatePayload {
+  coin: string;
+  anchor_px: number;
+  band_lower: number;
+  band_upper: number;
+  base_step_pct: number;
+  buy_step_pct: number;
+  sell_step_pct: number;
+  trend_bias: string;
+  annual_vol_pct: number;
+  atr_4h_pct: number;
+  max_leverage: number;
+  max_drawdown_pct: number;
+  peak_equity_usd: number;
+  drawdown_pct: number;
+  open_buy_orders: number;
+  open_sell_orders: number;
+  fills_24h: number;
+  realized_pnl_24h_usd: number;
+  maker_fees_24h_usd: number;
+  status_note?: string;
+  orders?: GridOrderSummary[];
 }
 
 export interface BotStatePayload {
   timestamp?: string;
+  strategy_mode?: 'lp_hedge' | 'hl_grid';
   mode?: string;
   status?: string;
   wallet_address?: string;
@@ -56,6 +95,7 @@ export interface BotStatePayload {
   eth_usdc_nft_id?: number;
   usdc_usdt_nft_id?: number;
   target_short_eth?: number;
+  grid?: GridStatePayload;
   automation?: {
     eth_range_cfg?: string;
     eth_range_profile?: string;
@@ -111,6 +151,7 @@ export interface BotStatePayload {
     eth_lp_fees_usd: number;
     stable_pool_fees_usd: number;
     hl_unrealized_pnl_usd: number;
+    grid_realized_24h_usd?: number;
     arb_gas_eth: number;
     arb_idle_usdc: number;
     arb_idle_usdt?: number;

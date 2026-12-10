@@ -135,6 +135,9 @@ export function MonitorView({
   const pnl = botState?.pnl;
   const uni = botState?.uniswap;
   const stablePool = botState?.stable_pool;
+  const grid = botState?.grid;
+  const isGridMode = botState?.strategy_mode === 'hl_grid' || cfg?.strategyMode === 'hl_grid';
+  const gridCoin = grid?.coin || cfg?.gridConfig?.coin || 'ETH';
   const hlSummary = liveHl?.configured && !liveHl.error ? liveHl : null;
 
   const hlEquity = hlSummary?.accountValue ?? botState?.hyperliquid?.account_val ?? null;
@@ -258,16 +261,24 @@ export function MonitorView({
               : '待配置 HL_MAIN_ADDRESS',
         },
         {
-          label: 'Uniswap V3 LP NFT ID',
-          ok: Boolean(cfg.ethUsdcNftId && cfg.ethUsdcNftId !== '0'),
-          detail: cfg.ethUsdcNftId
-            ? `ETH池 #${cfg.ethUsdcNftId}${cfg.usdcUsdtNftId ? ` · 稳定池 #${cfg.usdcUsdtNftId}` : ''}`
-            : '待建仓或已避险空仓',
+          label: isGridMode ? '当前活跃策略模块' : 'Uniswap V3 LP NFT ID',
+          ok: isGridMode ? Boolean(grid || cfg?.hasHlMainAddress) : Boolean(cfg.ethUsdcNftId && cfg.ethUsdcNftId !== '0'),
+          detail: isGridMode
+            ? `Hyperliquid 纯 Maker 动态网格 (${gridCoin}) · 挂买 ${grid?.open_buy_orders ?? 0} / 挂卖 ${grid?.open_sell_orders ?? 0}`
+            : cfg.ethUsdcNftId
+              ? `ETH池 #${cfg.ethUsdcNftId}${cfg.usdcUsdtNftId ? ` · 稳定池 #${cfg.usdcUsdtNftId}` : ''}`
+              : '待建仓或已避险空仓',
         },
         {
           label: '无人值守全自动护盘',
-          ok: Boolean(cfg.autoRecenter ?? true) && Boolean(cfg.autoBlackSwanExit ?? true),
+          ok: isGridMode ? true : Boolean(cfg.autoRecenter ?? true) && Boolean(cfg.autoBlackSwanExit ?? true),
           detail: (() => {
+            if (isGridMode) {
+              const levCap = grid?.max_leverage ?? cfg?.gridConfig?.maxLeverage ?? 1.5;
+              const ddCap = grid?.max_drawdown_pct ?? cfg?.gridConfig?.maxDrawdownPct ?? 6.0;
+              const stepStr = grid ? `${grid.buy_step_pct.toFixed(2)}%/${grid.sell_step_pct.toFixed(2)}%` : (cfg?.gridConfig?.stepPctCfg || 'auto');
+              return `纯ALO免滑点 · 格距 ${stepStr} · 硬杠杆上限 ${levCap}x · 峰值回撤硬止损 -${ddCap}% · 急涨急跌刹车`;
+            }
             const prof = (cfg.ethRangeProfile || 'turbo').toLowerCase();
             const rangeMode = (cfg.ethRangePct || 'auto').toLowerCase() === 'auto'
               ? prof === 'conservative'
@@ -384,40 +395,147 @@ export function MonitorView({
 
         <div className="rounded-xl border border-slate-800 bg-slate-900 p-5">
           <div className="text-xs text-slate-400">
-            {(cfg?.allocPcts.stable ?? 0) <= 0 && !stablePool?.nft_id
-              ? 'Uniswap V3 持仓 (ETH/USDC 主池)'
-              : 'Uniswap V3 持仓 (ETH/USDC + 稳健池)'}
+            {isGridMode
+              ? `动态网格 24h 已实现 (${gridCoin})`
+              : (cfg?.allocPcts.stable ?? 0) <= 0 && !stablePool?.nft_id
+                ? 'Uniswap V3 持仓 (ETH/USDC 主池)'
+                : 'Uniswap V3 持仓 (ETH/USDC + 稳健池)'}
           </div>
-          <div className="text-2xl font-bold text-slate-50 font-mono tabular-nums mt-2">
-            {lpValUsd !== null || stableValUsd !== null
-              ? `$${((lpValUsd ?? 0) + (stableValUsd ?? 0)).toFixed(2)}`
-              : '--'}
+          <div
+            className={`text-2xl font-bold font-mono tabular-nums mt-2 ${
+              isGridMode
+                ? (grid?.realized_pnl_24h_usd ?? 0) >= 0
+                  ? 'text-emerald-400'
+                  : 'text-rose-400'
+                : 'text-slate-50'
+            }`}
+          >
+            {isGridMode
+              ? grid
+                ? `${grid.realized_pnl_24h_usd >= 0 ? '+' : ''}$${grid.realized_pnl_24h_usd.toFixed(2)}`
+                : '--'
+              : lpValUsd !== null || stableValUsd !== null
+                ? `$${((lpValUsd ?? 0) + (stableValUsd ?? 0)).toFixed(2)}`
+                : '--'}
           </div>
           <div className="text-xs text-slate-400 font-mono tabular-nums mt-2">
-            {uni
-              ? `${uni.eth_amt.toFixed(4)} ETH + ${uni.usdc_amt.toFixed(2)} USDC · ${uni.in_range ? '区间内' : '已出圈'}`
-              : '当前无活跃 LP 持仓'}
+            {isGridMode
+              ? grid
+                ? `成交 ${grid.fills_24h} 笔 · 挂买 ${grid.open_buy_orders} / 挂卖 ${grid.open_sell_orders} · 趋势 ${grid.trend_bias}`
+                : '等待网格状态写入'
+              : uni
+                ? `${uni.eth_amt.toFixed(4)} ETH + ${uni.usdc_amt.toFixed(2)} USDC · ${uni.in_range ? '区间内' : '已出圈'}`
+                : '当前无活跃 LP 持仓'}
           </div>
         </div>
 
         <div className="rounded-xl border border-slate-800 bg-slate-900 p-5">
-          <div className="text-xs text-slate-400">Hyperliquid 净值与 ETH 空单</div>
+          <div className="text-xs text-slate-400">
+            {isGridMode ? `Hyperliquid 净值与 ${gridCoin} 净持仓` : 'Hyperliquid 净值与 ETH 空单'}
+          </div>
           <div className="text-2xl font-bold text-slate-50 font-mono tabular-nums mt-2">
             {hlEquity !== null ? `$${hlEquity.toFixed(2)}` : '--'}
           </div>
           <div className="text-xs text-slate-400 font-mono tabular-nums mt-2">
             {hlShortEth !== null
-              ? `空单 ${hlShortEth.toFixed(4)} ETH · 浮盈 ${hlUnrealizedPnl !== null ? `${hlUnrealizedPnl >= 0 ? '+' : ''}$${hlUnrealizedPnl.toFixed(2)}` : '--'}`
+              ? `持仓 ${hlShortEth.toFixed(4)} ${gridCoin} · 浮盈 ${hlUnrealizedPnl !== null ? `${hlUnrealizedPnl >= 0 ? '+' : ''}$${hlUnrealizedPnl.toFixed(2)}` : '--'}`
               : '等待 Hyperliquid 账户数据'}
           </div>
         </div>
       </div>
 
+      {/* 动态波动网格专享实时监控面板 */}
+      {isGridMode && grid && (
+        <section
+          aria-label="纯 Maker 动态波动网格监控"
+          className="rounded-xl border border-slate-800 bg-slate-900 p-6 space-y-5"
+        >
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b border-slate-800">
+            <div>
+              <h2 className="text-base font-semibold text-slate-100">
+                {grid.coin} 纯 Maker 动态波动网格 · 7 层降损风控监控
+              </h2>
+              <p className="text-xs text-slate-400 mt-1">
+                {grid.status_note || '全 ALO 盘口后方被动挂单，零链上 Gas 磨损'} · 年化波动率 {grid.annual_vol_pct.toFixed(0)}% · 4h ATR {grid.atr_4h_pct.toFixed(2)}%
+              </p>
+            </div>
+            <span className="text-xs font-mono tabular-nums text-emerald-400">
+              锚点 ${grid.anchor_px.toFixed(2)} · 区间 [${grid.band_lower.toFixed(1)}, ${grid.band_upper.toFixed(1)}]
+            </span>
+          </div>
+
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-4 font-mono tabular-nums text-xs">
+            <div className="border-r border-slate-800 pr-3">
+              <div className="text-slate-400 font-sans">自适应非对称格距</div>
+              <div className="text-sm font-semibold text-slate-100 mt-1">
+                买 {grid.buy_step_pct.toFixed(2)}% / 卖 {grid.sell_step_pct.toFixed(2)}%
+              </div>
+              <div className="text-slate-500 mt-0.5">趋势模式：{grid.trend_bias}</div>
+            </div>
+            <div className="border-r border-slate-800 pr-3">
+              <div className="text-slate-400 font-sans">峰值回撤硬止损防线</div>
+              <div className={`text-sm font-semibold mt-1 ${grid.drawdown_pct >= grid.max_drawdown_pct * 0.7 ? 'text-rose-400' : 'text-emerald-400'}`}>
+                -{grid.drawdown_pct.toFixed(2)}% / 上限 -{grid.max_drawdown_pct.toFixed(1)}%
+              </div>
+              <div className="text-slate-500 mt-0.5">净值峰值 ${grid.peak_equity_usd.toFixed(2)}</div>
+            </div>
+            <div className="border-r border-slate-800 pr-3">
+              <div className="text-slate-400 font-sans">硬杠杆封顶保护</div>
+              <div className="text-sm font-semibold text-slate-100 mt-1">
+                {(botState?.hyperliquid?.notional_leverage ?? 0).toFixed(2)}x / 上限 {grid.max_leverage.toFixed(1)}x
+              </div>
+              <div className="text-slate-500 mt-0.5">
+                强平距离 {botState?.hyperliquid?.liq_distance_pct !== null && botState?.hyperliquid?.liq_distance_pct !== undefined ? `${botState.hyperliquid.liq_distance_pct.toFixed(1)}%` : '安全无近强平'}
+              </div>
+            </div>
+            <div>
+              <div className="text-slate-400 font-sans">24h 网格累计战果</div>
+              <div className="text-sm font-semibold text-emerald-400 mt-1">
+                {grid.fills_24h} 笔 · {grid.realized_pnl_24h_usd >= 0 ? '+' : ''}${grid.realized_pnl_24h_usd.toFixed(2)}
+              </div>
+              <div className="text-slate-500 mt-0.5">Maker 费 ${grid.maker_fees_24h_usd.toFixed(3)}</div>
+            </div>
+          </div>
+
+          {Array.isArray(grid.orders) && grid.orders.length > 0 && (
+            <div className="overflow-x-auto pt-2 border-t border-slate-800/80">
+              <table className="w-full text-xs text-left font-mono tabular-nums">
+                <thead>
+                  <tr className="text-slate-400 border-b border-slate-800">
+                    <th className="py-2 pr-4 font-sans">挂单方向 (ALO Maker)</th>
+                    <th className="py-2 pr-4">挂单价 (USD)</th>
+                    <th className="py-2 pr-4">数量 ({grid.coin})</th>
+                    <th className="py-2 text-right">名义价值</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/60">
+                  {grid.orders
+                    .slice()
+                    .sort((a, b) => b.px - a.px)
+                    .map((ord, idx) => (
+                      <tr key={`${ord.side}-${ord.px}-${idx}`}>
+                        <td className={`py-1.5 pr-4 font-sans ${ord.side === 'B' ? 'text-emerald-400' : 'text-rose-400'}`}>
+                          {ord.side === 'B' ? '低吸买单 (Bid)' : '高抛卖单 (Ask)'}
+                        </td>
+                        <td className="py-1.5 pr-4 text-slate-200">${ord.px.toFixed(2)}</td>
+                        <td className="py-1.5 pr-4 text-slate-300">{ord.sz.toFixed(4)}</td>
+                        <td className="py-1.5 text-right text-slate-300">${(ord.px * ord.sz).toFixed(2)}</td>
+                      </tr>
+                    ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+      )}
+
       {/* 过去 7 天每日调仓次数可视化与正常/频繁区间建议 */}
-      <RebalanceFrequencyChart
-        analytics={status?.analytics}
-        onJumpToLogs={() => document.getElementById('logs')?.scrollIntoView({ behavior: 'smooth' })}
-      />
+      {!isGridMode && (
+        <RebalanceFrequencyChart
+          analytics={status?.analytics}
+          onJumpToLogs={() => document.getElementById('logs')?.scrollIntoView({ behavior: 'smooth' })}
+        />
+      )}
 
       {/* 后端日志诊断 · 自动重开频率、Gas/滑点磨损与每日净收益曲线 */}
       <DailyNetReturnChart
@@ -429,11 +547,13 @@ export function MonitorView({
       />
 
       {/* 收益摩擦健康矩阵与区间宽度回本模拟 */}
-      <StrategyHealthMatrix
-        status={status}
-        liveHl={liveHl}
-        logDiagnostics={logDiagnostics ?? null}
-      />
+      {!isGridMode && (
+        <StrategyHealthMatrix
+          status={status}
+          liveHl={liveHl}
+          logDiagnostics={logDiagnostics ?? null}
+        />
+      )}
 
       {/* 一键策略调度与极端行情控制面板 */}
       <section id="actions" className="scroll-mt-20 rounded-xl border border-slate-800 bg-slate-900 p-6 space-y-5">
@@ -647,32 +767,36 @@ export function MonitorView({
                 </tr>
               )}
 
-              <tr>
-                <td className="py-3 pr-4 font-sans text-slate-200">
-                  策略二 · WETH/USDC 做市 LP {uni?.nft_id ? `(#${uni.nft_id})` : ''}
-                </td>
-                <td className="py-3 pr-4 text-slate-300">
-                  {uni
-                    ? `${uni.eth_amt.toFixed(4)} ETH + ${uni.usdc_amt.toFixed(2)} USDC · 区间 [$${uni.price_lower.toFixed(0)}, $${uni.price_upper.toFixed(0)}]`
-                    : '暂无持仓数据'}
-                </td>
-                <td className="py-3 pr-4 text-right text-slate-100">
-                  {lpValUsd !== null ? `$${lpValUsd.toFixed(2)}` : '--'}
-                </td>
-                <td className="py-3 text-right text-emerald-400">
-                  {pnl?.eth_lp_fees_usd !== undefined
-                    ? `+$${pnl.eth_lp_fees_usd.toFixed(4)} 费`
-                    : uni
-                      ? `${uni.unclaimed_fees_eth.toFixed(5)} ETH + $${uni.unclaimed_fees_usdc.toFixed(2)}`
-                      : '--'}
-                </td>
-              </tr>
+              {!isGridMode && (
+                <tr>
+                  <td className="py-3 pr-4 font-sans text-slate-200">
+                    策略二 · WETH/USDC 做市 LP {uni?.nft_id ? `(#${uni.nft_id})` : ''}
+                  </td>
+                  <td className="py-3 pr-4 text-slate-300">
+                    {uni
+                      ? `${uni.eth_amt.toFixed(4)} ETH + ${uni.usdc_amt.toFixed(2)} USDC · 区间 [$${uni.price_lower.toFixed(0)}, $${uni.price_upper.toFixed(0)}]`
+                      : '暂无持仓数据'}
+                  </td>
+                  <td className="py-3 pr-4 text-right text-slate-100">
+                    {lpValUsd !== null ? `$${lpValUsd.toFixed(2)}` : '--'}
+                  </td>
+                  <td className="py-3 text-right text-emerald-400">
+                    {pnl?.eth_lp_fees_usd !== undefined
+                      ? `+$${pnl.eth_lp_fees_usd.toFixed(4)} 费`
+                      : uni
+                        ? `${uni.unclaimed_fees_eth.toFixed(5)} ETH + $${uni.unclaimed_fees_usdc.toFixed(2)}`
+                        : '--'}
+                  </td>
+                </tr>
+              )}
 
               <tr>
-                <td className="py-3 pr-4 font-sans text-slate-200">策略二对冲 · Hyperliquid ETH 空单</td>
+                <td className="py-3 pr-4 font-sans text-slate-200">
+                  {isGridMode ? `纯 Maker 动态网格 · Hyperliquid ${gridCoin}` : '策略二对冲 · Hyperliquid ETH 空单'}
+                </td>
                 <td className="py-3 pr-4 text-slate-300">
                   {hlShortEth !== null
-                    ? `${hlShortEth.toFixed(4)} ETH · 保证金 ${(hlSummary?.marginRatioPct ?? botState?.hyperliquid?.margin_ratio_pct ?? 0).toFixed(1)}%${
+                    ? `${hlShortEth.toFixed(4)} ${gridCoin} · 保证金 ${(hlSummary?.marginRatioPct ?? botState?.hyperliquid?.margin_ratio_pct ?? 0).toFixed(1)}%${
                         botState?.hyperliquid?.notional_leverage !== undefined
                           ? ` · 杠杆 ${botState.hyperliquid.notional_leverage.toFixed(2)}x`
                           : ''
@@ -757,35 +881,50 @@ export function MonitorView({
           </div>
 
           <div className="pt-4 mt-4 border-t border-slate-800 text-xs text-slate-400 font-mono tabular-nums space-y-1">
-            <div>
-              分配比例：{(cfg?.allocPcts.stable ?? 0) > 0
-                ? `${cfg?.allocPcts.stable}% 稳健池(±${((cfg?.stableRangePct ?? 0.0004) * 100).toFixed(2)}%) / `
-                : '0% 稳健池(已关闭集中主池) / '}
-              {cfg?.allocPcts.hedgedLp ?? 68}% ETH LP / {cfg?.allocPcts.hlMargin ?? 32}% HL 保证金 ·{' '}
-              {(cfg?.idleUsdcReserveCfg || 'auto').toLowerCase() === 'auto'
-                ? `追保金自适应 (${
-                    typeof botState?.automation?.adaptive_reserve_usd === 'number'
-                      ? `$${botState.automation.adaptive_reserve_usd.toFixed(0)}`
-                      : '$25~$250'
-                  })`
-                : `固定追保金 $${cfg?.idleUsdcReserveUsd ?? 40}`}
-              {' '}· HL 全仓{' '}
-              {(cfg?.hlCrossLeverageCfg || 'auto').toLowerCase() === 'auto'
-                ? `自适应 (${
-                    botState?.hyperliquid?.cross_leverage_cap !== undefined
-                      ? `${botState.hyperliquid.cross_leverage_cap}x`
-                      : '3x~5x'
-                  })`
-                : `${cfg?.hlCrossLeverageCfg}x`}
-            </div>
-            <div>
-              自动风控：调仓阈值{' '}
-              {(botState?.automation?.rebalance_threshold_cfg || cfg?.rebalanceThresholdCfg || 'auto').toLowerCase() === 'auto'
-                ? `防锯齿自适应${botState?.effective_threshold_usd !== undefined ? ` (顺向 $${botState.effective_threshold_usd.toFixed(2)}${botState?.automation?.required_threshold_usd && botState.automation.required_threshold_usd > botState.effective_threshold_usd ? ` / 反向 $${botState.automation.required_threshold_usd.toFixed(2)}` : ''})` : ''}`
-                : `固定 $${cfg?.rebalanceThresholdUsd ?? botState?.effective_threshold_usd ?? '--'}`}
-              {botState?.automation?.anti_whipsaw_hold ? ` · 🛡️ ${botState.automation.anti_whipsaw_reason || '防锯齿缓冲中'}` : ''}
-              {' '}· 常规上限 {cfg?.maxDailyTrades ?? 36} 次(平空无上限) · 本日重开 {botState?.automation?.recenters_24h ?? 0} 次 · 黑天鹅自动避险 {(cfg?.autoBlackSwanExit ?? true) ? '已启用' : '已关闭'}
-            </div>
+            {isGridMode ? (
+              <>
+                <div>
+                  策略引擎：Hyperliquid 纯 Maker 动态波动网格 ({gridCoin}) · 单边 {cfg?.gridConfig?.levels ?? 4} 档 · 格距{' '}
+                  {grid ? `${grid.buy_step_pct.toFixed(2)}% / ${grid.sell_step_pct.toFixed(2)}%` : (cfg?.gridConfig?.stepPctCfg || 'auto')} ·{' '}
+                  硬杠杆上限 {grid?.max_leverage ?? cfg?.gridConfig?.maxLeverage ?? 1.5}x
+                </div>
+                <div>
+                  7层防损：峰值硬止损 -{grid?.max_drawdown_pct ?? cfg?.gridConfig?.maxDrawdownPct ?? 6.0}% · 破网减仓止损 · 急涨急跌防飞刀刹车 · 资金费率偏置过滤 · 纯 ALO 零滑点
+                </div>
+              </>
+            ) : (
+              <>
+                <div>
+                  分配比例：{(cfg?.allocPcts.stable ?? 0) > 0
+                    ? `${cfg?.allocPcts.stable}% 稳健池(±${((cfg?.stableRangePct ?? 0.0004) * 100).toFixed(2)}%) / `
+                    : '0% 稳健池(已关闭集中主池) / '}
+                  {cfg?.allocPcts.hedgedLp ?? 68}% ETH LP / {cfg?.allocPcts.hlMargin ?? 32}% HL 保证金 ·{' '}
+                  {(cfg?.idleUsdcReserveCfg || 'auto').toLowerCase() === 'auto'
+                    ? `追保金自适应 (${
+                        typeof botState?.automation?.adaptive_reserve_usd === 'number'
+                          ? `$${botState.automation.adaptive_reserve_usd.toFixed(0)}`
+                          : '$25~$250'
+                      })`
+                    : `固定追保金 $${cfg?.idleUsdcReserveUsd ?? 40}`}
+                  {' '}· HL 全仓{' '}
+                  {(cfg?.hlCrossLeverageCfg || 'auto').toLowerCase() === 'auto'
+                    ? `自适应 (${
+                        botState?.hyperliquid?.cross_leverage_cap !== undefined
+                          ? `${botState.hyperliquid.cross_leverage_cap}x`
+                          : '3x~5x'
+                      })`
+                    : `${cfg?.hlCrossLeverageCfg}x`}
+                </div>
+                <div>
+                  自动风控：调仓阈值{' '}
+                  {(botState?.automation?.rebalance_threshold_cfg || cfg?.rebalanceThresholdCfg || 'auto').toLowerCase() === 'auto'
+                    ? `防锯齿自适应${botState?.effective_threshold_usd !== undefined ? ` (顺向 $${botState.effective_threshold_usd.toFixed(2)}${botState?.automation?.required_threshold_usd && botState.automation.required_threshold_usd > botState.effective_threshold_usd ? ` / 反向 $${botState.automation.required_threshold_usd.toFixed(2)}` : ''})` : ''}`
+                    : `固定 $${cfg?.rebalanceThresholdUsd ?? botState?.effective_threshold_usd ?? '--'}`}
+                  {botState?.automation?.anti_whipsaw_hold ? ` · 🛡️ ${botState.automation.anti_whipsaw_reason || '防锯齿缓冲中'}` : ''}
+                  {' '}· 常规上限 {cfg?.maxDailyTrades ?? 36} 次(平空无上限) · 本日重开 {botState?.automation?.recenters_24h ?? 0} 次 · 黑天鹅自动避险 {(cfg?.autoBlackSwanExit ?? true) ? '已启用' : '已关闭'}
+                </div>
+              </>
+            )}
           </div>
         </section>
 

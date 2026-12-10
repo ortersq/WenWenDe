@@ -7,6 +7,8 @@
 #   --rpc="https://arb-mainnet.g.alchemy.com/v2/你的Key"
 #   --agent-key="0x你的Hyperliquid代理下单私钥"
 #   --profile="turbo|yield|conservative"
+#   --strategy="hl_grid|lp_hedge"
+#   --grid-coin="ETH"
 #   --dry-run="true|false"
 #   --skip-build
 # ==============================================================================
@@ -18,6 +20,8 @@ WORK_DIR=""
 ARG_RPC=""
 ARG_AGENT_KEY=""
 ARG_PROFILE=""
+ARG_STRATEGY=""
+ARG_GRID_COIN=""
 ARG_DRY_RUN=""
 SKIP_BUILD="false"
 
@@ -28,11 +32,13 @@ for arg in "$@"; do
     --rpc=*) ARG_RPC="${arg#*=}" ;;
     --agent-key=*) ARG_AGENT_KEY="${arg#*=}" ;;
     --profile=*) ARG_PROFILE="${arg#*=}" ;;
+    --strategy=*) ARG_STRATEGY="${arg#*=}" ;;
+    --grid-coin=*) ARG_GRID_COIN="${arg#*=}" ;;
     --dry-run=*) ARG_DRY_RUN="${arg#*=}" ;;
     --skip-build) SKIP_BUILD="true" ;;
     *)
       echo "未知参数: $arg"
-      echo "可用参数: --repo=... --dir=... --rpc=... --agent-key=... --profile=turbo|yield|conservative --dry-run=true|false --skip-build"
+      echo "可用参数: --repo=... --dir=... --rpc=... --agent-key=... --profile=turbo|yield|conservative --strategy=hl_grid|lp_hedge --grid-coin=ETH --dry-run=true|false --skip-build"
       exit 1
       ;;
   esac
@@ -80,8 +86,8 @@ source venv/bin/activate
 pip install --upgrade pip -q
 pip install -r requirements.txt -q
 
-python3 -m unittest -v test_risk_engine.py
-python3 -m py_compile bot.py risk_engine.py allocate.py ops.py univ3_helpers.py
+python3 -m unittest -v test_risk_engine.py test_grid_engine.py
+python3 -m py_compile bot.py risk_engine.py grid_engine.py grid_bot.py allocate.py ops.py univ3_helpers.py
 
 # 4. 自动备份并安全升级 .env 策略与节点参数
 echo "[3/5] 安全备份并修复 .env（只修策略/节点默认值，不覆盖私钥/NFT/本金）..."
@@ -99,6 +105,8 @@ fi
 ARG_RPC="$ARG_RPC" \
 ARG_AGENT_KEY="$ARG_AGENT_KEY" \
 ARG_PROFILE="$ARG_PROFILE" \
+ARG_STRATEGY="$ARG_STRATEGY" \
+ARG_GRID_COIN="$ARG_GRID_COIN" \
 ARG_DRY_RUN="$ARG_DRY_RUN" \
 python3 - <<'PY'
 import os
@@ -120,6 +128,8 @@ for line in lines:
 arg_rpc = os.environ.get("ARG_RPC", "").strip()
 arg_agent = os.environ.get("ARG_AGENT_KEY", "").strip()
 arg_profile = os.environ.get("ARG_PROFILE", "").strip().lower()
+arg_strategy = os.environ.get("ARG_STRATEGY", "").strip().lower()
+arg_grid_coin = os.environ.get("ARG_GRID_COIN", "").strip().upper()
 arg_dry_run = os.environ.get("ARG_DRY_RUN", "").strip().lower()
 
 # 1) RPC 防 502/504 升级（若未填私有节点，至少把 publicnode 设为主节点 + 多路备用）
@@ -132,7 +142,28 @@ elif (not cur_rpc) or ("arb1.arbitrum.io/rpc" in cur_rpc):
 if not current.get("ARBITRUM_RPC_FALLBACK_URLS"):
     updates["ARBITRUM_RPC_FALLBACK_URLS"] = "https://1rpc.io/arb,https://arb1.arbitrum.io/rpc"
 
-# 2) Agent Key / Profile / Dry-run 可选参数
+# 2) Strategy / Agent Key / Profile / Dry-run 可选参数
+if arg_strategy in ("hl_grid", "lp_hedge"):
+    updates["STRATEGY_MODE"] = arg_strategy
+elif not current.get("STRATEGY_MODE"):
+    updates["STRATEGY_MODE"] = "lp_hedge"
+
+if arg_grid_coin:
+    updates["GRID_COIN"] = arg_grid_coin
+elif not current.get("GRID_COIN"):
+    updates["GRID_COIN"] = "ETH"
+
+for gk, gv in (
+    ("GRID_LEVELS", "4"),
+    ("GRID_STEP_PCT", "auto"),
+    ("GRID_MAX_LEVERAGE", "1.5"),
+    ("GRID_MAX_DRAWDOWN_PCT", "6.0"),
+    ("GRID_BREAKOUT_CONFIRM_SECONDS", "180"),
+    ("GRID_POLL_SECONDS", "20"),
+):
+    if not current.get(gk):
+        updates[gk] = gv
+
 if arg_agent:
     updates["HL_AGENT_PRIVATE_KEY"] = arg_agent
 if arg_profile in ("turbo", "yield", "conservative"):
@@ -210,15 +241,23 @@ if command -v pm2 >/dev/null 2>&1; then
 
   HAS_NFT="$(grep -E '^ETH_USDC_NFT_ID=' .env | cut -d'=' -f2- | tr -d '\"' | xargs || true)"
   HAS_KEY="$(grep -E '^ARBITRUM_PRIVATE_KEY=' .env | cut -d'=' -f2- | tr -d '\"' | xargs || true)"
+  STRAT_MODE="$(grep -E '^STRATEGY_MODE=' .env | cut -d'=' -f2- | tr -d '\"' | xargs || echo lp_hedge)"
 
-  if pm2 describe hedged-lp-bot >/dev/null 2>&1; then
-    pm2 restart hedged-lp-bot
-    echo "✅ 已重启现有 24h 对冲守护进程 (hedged-lp-bot)。"
-  elif [ -n "$HAS_NFT" ] && [ -n "$HAS_KEY" ] && [[ "$HAS_KEY" != *"请填入"* ]]; then
-    pm2 start bot.py -f --interpreter ./venv/bin/python --name "hedged-lp-bot"
-    echo "✅ 检测到活跃持仓 NFT #$HAS_NFT，已自动启动 24h 守护进程 (hedged-lp-bot)。"
+  if [ "$STRAT_MODE" = "hl_grid" ]; then
+    if [ -n "$HAS_KEY" ] && [[ "$HAS_KEY" != *"请填入"* ]]; then
+      echo "🔄 策略已切换为 Hyperliquid 纯 Maker 动态波动网格 (hl_grid)，正在执行安全平滑迁移并启动..."
+      ./venv/bin/python ops.py deploy
+    else
+      echo "ℹ️ 已启用 hl_grid 策略，请先填入 ARBITRUM_PRIVATE_KEY 后运行 python3 ops.py deploy。"
+    fi
   else
-    echo "ℹ️ 尚未检测到实盘 NFT 仓位，暂不自动启动 hedged-lp-bot（请先核对 .env 并运行 python3 ops.py deploy）。"
+    pm2 delete hedged-lp-bot >/dev/null 2>&1 || true
+    if [ -n "$HAS_NFT" ] && [ -n "$HAS_KEY" ] && [[ "$HAS_KEY" != *"请填入"* ]]; then
+      pm2 start bot.py -f --interpreter ./venv/bin/python --name "hedged-lp-bot"
+      echo "✅ 检测到活跃持仓 NFT #$HAS_NFT，已启动 24h LP 对冲守护进程 (bot.py)。"
+    else
+      echo "ℹ️ 尚未检测到实盘 NFT 仓位，暂不自动启动 hedged-lp-bot（请先核对 .env 并运行 python3 ops.py deploy）。"
+    fi
   fi
   pm2 save >/dev/null 2>&1 || true
   pm2 status

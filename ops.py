@@ -85,6 +85,12 @@ def _format_hl_px(px: float, sz_decimals: int) -> float:
     return round(sig_px, max(0, 6 - sz_decimals))
 
 
+def _get_strategy_mode() -> str:
+    load_dotenv(override=True)
+    mode = (os.getenv("STRATEGY_MODE", "lp_hedge").strip() or "lp_hedge").lower()
+    return "hl_grid" if mode == "hl_grid" else "lp_hedge"
+
+
 def stop_daemon_if_running() -> None:
     if not shutil.which("pm2"):
         logger.info("ℹ️ 当前环境未安装 PM2，跳过进程暂停。")
@@ -96,23 +102,24 @@ def stop_daemon_if_running() -> None:
 
 
 def start_daemon_if_available() -> None:
+    strategy_mode = _get_strategy_mode()
+    script_file = "grid_bot.py" if strategy_mode == "hl_grid" else "bot.py"
     if not shutil.which("pm2"):
-        logger.info("ℹ️ 当前环境未安装 PM2，请手动运行 python3 bot.py 启动守护。")
+        logger.info(f"ℹ️ 当前环境未安装 PM2，请手动运行 python3 {script_file} 启动守护。")
         return
-    res = subprocess.run(["pm2", "restart", "hedged-lp-bot"], capture_output=True, text=True, check=False)
-    if res.returncode != 0:
-        logger.info("🚀 首次注册并启动 PM2 守护进程 hedged-lp-bot...")
-        start_res = subprocess.run(
-            ["pm2", "start", "bot.py", "-f", "--interpreter", sys.executable, "--name", "hedged-lp-bot"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if start_res.returncode != 0:
-            logger.warning(f"⚠️ PM2 启动 hedged-lp-bot 返回异常: {start_res.stderr or start_res.stdout}")
-            return
+    subprocess.run(["pm2", "delete", "hedged-lp-bot"], capture_output=True, text=True, check=False)
+    logger.info(f"🚀 注册并启动 PM2 守护进程 hedged-lp-bot ({script_file})...")
+    start_res = subprocess.run(
+        ["pm2", "start", script_file, "-f", "--interpreter", sys.executable, "--name", "hedged-lp-bot"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if start_res.returncode != 0:
+        logger.warning(f"⚠️ PM2 启动 hedged-lp-bot 返回异常: {start_res.stderr or start_res.stdout}")
+        return
     subprocess.run(["pm2", "save"], capture_output=True, text=True, check=False)
-    logger.info("✅ 24 小时守护机器人 (hedged-lp-bot) 已在后台运行并固化。")
+    logger.info(f"✅ 24 小时守护机器人 ({script_file}) 已在后台运行并固化。")
 
 
 def _build_clients() -> Dict[str, Any]:
@@ -172,55 +179,73 @@ def _build_clients() -> Dict[str, Any]:
     }
 
 
-def _close_hl_eth_position(ctx: Dict[str, Any], slippage: float) -> None:
+def _close_hl_coin_position(ctx: Dict[str, Any], coin: str, slippage: float) -> None:
     dry_run = ctx["dry_run"]
     info: Info = ctx["info"]
     exchange: Exchange = ctx["exchange"]
     hl_main_addr: str = ctx["hl_main_addr"]
-    sz_dec: int = ctx["eth_sz_decimals"]
-    mark_px: float = ctx["mark_px"]
+    sym = (coin or "ETH").strip().upper()
+
+    meta_and_ctxs = info.meta_and_asset_ctxs()
+    universe = meta_and_ctxs[0]["universe"]
+    idx = next(i for i, a in enumerate(universe) if a["name"] == sym)
+    sz_dec = int(universe[idx]["szDecimals"])
+    mark_px = float(meta_and_ctxs[1][idx]["markPx"])
+
+    if not dry_run:
+        try:
+            open_orders = info.open_orders(hl_main_addr) or []
+            for o in open_orders:
+                if str(o.get("coin") or "").upper() == sym and o.get("oid"):
+                    exchange.cancel(sym, int(o["oid"]))
+        except Exception as cancel_err:
+            logger.warning(f"⚠️ 清理 {sym} 挂单提示: {cancel_err}")
 
     user_state = info.user_state(hl_main_addr)
-    eth_szi = 0.0
+    coin_szi = 0.0
     for p in user_state.get("assetPositions", []):
         pos = p.get("position", {})
-        if pos.get("coin") == "ETH":
-            eth_szi = float(pos.get("szi", 0.0))
+        if pos.get("coin") == sym:
+            coin_szi = float(pos.get("szi", 0.0))
             break
 
-    if abs(eth_szi) < (10 ** (-sz_dec)):
-        logger.info("ℹ️ Hyperliquid 当前无 ETH 永续持仓，跳过平仓。")
+    if abs(coin_szi) < (10 ** (-sz_dec)) or abs(coin_szi) * mark_px < 10.5:
+        logger.info(f"ℹ️ Hyperliquid 当前无 {sym} 永续持仓，跳过平仓。")
         return
 
-    is_buy = eth_szi < 0
-    sz = _round_sz(abs(eth_szi), sz_dec)
+    is_buy = coin_szi < 0
+    sz = _round_sz(abs(coin_szi), sz_dec)
     slip_candidates = [slippage, max(slippage * 2.0, 0.04)] if slippage >= 0.015 else [slippage]
 
-    for idx, cur_slip in enumerate(slip_candidates):
+    for idx_s, cur_slip in enumerate(slip_candidates):
         raw_px = mark_px * (1 + cur_slip) if is_buy else mark_px * (1 - cur_slip)
         limit_px = _format_hl_px(raw_px, sz_dec)
 
         if dry_run:
-            logger.info(f"[DRY_RUN] 将在 Hyperliquid {'买入平空' if is_buy else '卖出平多'} {sz} ETH (滑点上限 {cur_slip*100:.1f}%, 限价=${limit_px})")
+            logger.info(f"[DRY_RUN] 将在 Hyperliquid {'买入平空' if is_buy else '卖出平多'} {sz} {sym} (滑点上限 {cur_slip*100:.1f}%, 限价=${limit_px})")
             return
 
-        logger.info(f"⚡ 正在市价级滑点平掉 Hyperliquid ETH 仓位: {sz} ETH (限价=${limit_px}, 滑点 {cur_slip*100:.1f}%)...")
-        res = exchange.order("ETH", is_buy, sz, limit_px, {"limit": {"tif": "Ioc"}}, reduce_only=True)
+        logger.info(f"⚡ 正在市价级滑点平掉 Hyperliquid {sym} 仓位: {sz} {sym} (限价=${limit_px}, 滑点 {cur_slip*100:.1f}%)...")
+        res = exchange.order(sym, is_buy, sz, limit_px, {"limit": {"tif": "Ioc"}}, reduce_only=True)
         logger.info(f"✅ Hyperliquid 平仓响应: {res}")
         if res.get("status") != "ok":
-            if idx < len(slip_candidates) - 1:
+            if idx_s < len(slip_candidates) - 1:
                 time.sleep(0.5)
                 continue
-            raise RuntimeError(f"Hyperliquid 平仓失败: {res}")
+            raise RuntimeError(f"Hyperliquid {sym} 平仓失败: {res}")
         statuses = res.get("response", {}).get("data", {}).get("statuses", [])
         rejected = next((st["error"] for st in statuses if isinstance(st, dict) and "error" in st), None)
         if rejected:
-            if idx < len(slip_candidates) - 1:
-                logger.warning(f"⚠️ IOC 平仓未立即吃满 ({rejected})，正在提高紧急滑点至 {slip_candidates[idx+1]*100:.1f}% 重试...")
+            if idx_s < len(slip_candidates) - 1:
+                logger.warning(f"⚠️ IOC 平仓未立即吃满 ({rejected})，正在提高紧急滑点至 {slip_candidates[idx_s+1]*100:.1f}% 重试...")
                 time.sleep(0.5)
                 continue
-            raise RuntimeError(f"Hyperliquid 平仓被拒: {rejected}")
+            raise RuntimeError(f"Hyperliquid {sym} 平仓被拒: {rejected}")
         return
+
+
+def _close_hl_eth_position(ctx: Dict[str, Any], slippage: float) -> None:
+    _close_hl_coin_position(ctx, "ETH", slippage)
 
 
 def unwind_all_to_usdc(emergency: bool = False) -> Dict[str, Any]:
@@ -783,11 +808,92 @@ def _topup_existing_positions(
             logger.info(f"✅ 追加后 HL 空单对齐结果: {res}")
 
 
+def _deploy_hl_grid() -> None:
+    from grid_bot import AutonomousMakerGridBot
+
+    ctx = _build_clients()
+    dry_run = ctx["dry_run"]
+    w3: Web3 = ctx["w3"]
+    arb_account = ctx["arb_account"]
+    info: Info = ctx["info"]
+    hl_main_addr: str = ctx["hl_main_addr"]
+    grid_coin = (os.getenv("GRID_COIN", "ETH").strip() or "ETH").upper()
+
+    eth_id = int(os.getenv("ETH_USDC_NFT_ID", "0") or "0")
+    stable_id = int(os.getenv("USDC_USDT_NFT_ID", "0") or "0")
+    has_lp = False
+    for nid in (eth_id, stable_id):
+        if nid > 0:
+            try:
+                if get_uniswap_position_details(w3, nid)["liquidity"] > 0:
+                    has_lp = True
+                    break
+            except Exception:
+                pass
+
+    if has_lp:
+        logger.info("🔄 检测到旧 Uniswap V3 LP 仍在持仓，先安全平空并撤出全部 LP 换回 USDC，再统一转入 Hyperliquid 网格...")
+        unwind_all_to_usdc(emergency=False)
+        ctx = _build_clients()
+        w3 = ctx["w3"]
+        arb_account = ctx["arb_account"]
+        info = ctx["info"]
+    else:
+        # 若此前遗留与网格无关的旧 ETH 空单而准备换币，或保留归零开局，先核对平掉旧网格残余单
+        _close_hl_coin_position(ctx, grid_coin, slippage=0.01)
+
+    usdc_raw, usdc_dec = get_erc20_balance(w3, ARB_USDC, arb_account.address)
+    arb_usdc = usdc_raw / (10 ** usdc_dec)
+    gas_eth = w3.eth.get_balance(arb_account.address) / 1e18
+    gas_usd = gas_eth * ctx["mark_px"]
+    if gas_usd < 4.5 and arb_usdc >= 12.0:
+        try:
+            ensure_arbitrum_gas_eth(w3, arb_account, ctx["mark_px"], gas_min_usd=4.5, gas_target_usd=7.0, min_keep_usdc=8.0, dry_run=dry_run)
+            if not dry_run:
+                usdc_raw, _ = get_erc20_balance(w3, ARB_USDC, arb_account.address)
+                arb_usdc = usdc_raw / (10 ** usdc_dec)
+        except Exception as ge:
+            logger.warning(f"⚠️ 补充 Gas 提示: {ge}")
+
+    reserve_arb = 10.0
+    bridge_amt = round(max(0.0, arb_usdc - reserve_arb), 2)
+    if bridge_amt >= 10.0 and arb_account.address.lower() == hl_main_addr.lower():
+        before_hl = float(info.user_state(hl_main_addr)["marginSummary"]["accountValue"])
+        if dry_run:
+            logger.info(f"[DRY_RUN] 将把 Arbitrum 钱包闲置 ${bridge_amt:.2f} USDC 自动划转至 Hyperliquid 参与动态网格...")
+        else:
+            logger.info(f"🌉 正在将 Arbitrum 闲置 ${bridge_amt:.2f} USDC 跨链划转至 Hyperliquid 网格保证金账户...")
+            deposit_usdc_to_hyperliquid(w3, arb_account, bridge_amt, dry_run=False)
+            for _ in range(60):
+                time.sleep(5)
+                now_hl = float(info.user_state(hl_main_addr)["marginSummary"]["accountValue"])
+                if now_hl >= before_hl + bridge_amt * 0.8:
+                    break
+            logger.info("✅ Hyperliquid 网格保证金划转已到账。")
+
+    if not dry_run and not os.getenv("INITIAL_CAPITAL_USD", "").strip():
+        usdc_now_r, _ = get_erc20_balance(w3, ARB_USDC, arb_account.address)
+        hl_now = float(info.user_state(hl_main_addr)["marginSummary"]["accountValue"])
+        init_est = hl_now + (usdc_now_r / (10 ** usdc_dec))
+        update_env_file({"INITIAL_CAPITAL_USD": f"{init_est:.2f}"})
+        os.environ["INITIAL_CAPITAL_USD"] = f"{init_est:.2f}"
+
+    AutonomousMakerGridBot().run_once()
+
+
 def action_deploy() -> None:
+    strategy_mode = _get_strategy_mode()
     logger.info("==========================================================")
-    logger.info("🚀 执行模式 1：【一键智能建仓 / 追加投入并启动守护】")
+    logger.info(f"🚀 执行模式 1：【一键智能建仓 / 启动守护 ({strategy_mode})】")
     logger.info("==========================================================")
     stop_daemon_if_running()
+
+    if strategy_mode == "hl_grid":
+        _deploy_hl_grid()
+        start_daemon_if_available()
+        logger.info("🎉 纯 Maker 动态波动网格部署与 24h 守护已全部完成！")
+        return
+
     ctx = _build_clients()
 
     stable_id = int(os.getenv("USDC_USDT_NFT_ID", "0") or "0")
@@ -830,17 +936,22 @@ def action_deploy() -> None:
 
 
 def action_emergency() -> None:
+    strategy_mode = _get_strategy_mode()
     logger.info("==========================================================")
-    logger.info("🚨 执行模式 2：【黑天鹅 / 极端行情一键避险平仓】")
+    logger.info(f"🚨 执行模式 2：【黑天鹅 / 极端行情一键避险平仓 ({strategy_mode})】")
     logger.info("==========================================================")
     stop_daemon_if_running()
+    if strategy_mode == "hl_grid":
+        ctx = _build_clients()
+        grid_coin = (os.getenv("GRID_COIN", "ETH").strip() or "ETH").upper()
+        _close_hl_coin_position(ctx, grid_coin, slippage=0.02)
     summary = unwind_all_to_usdc(emergency=True)
     msg = (
         f"🚨 <b>黑天鹅一键避险平仓完成</b>\n"
         f"模式: {'模拟 DRY_RUN' if summary['dry_run'] else '实盘已执行'}\n"
         f"Arbitrum 安全 USDC: ${summary['arb_usdc']:.2f}\n"
         f"Hyperliquid 现金净值: ${summary['hl_val']:.2f}\n"
-        f"当前无任何 LP 与合约敞口，24h 守护已自动暂停。"
+        f"当前无任何敞口，24h 守护已自动暂停。"
     )
     send_tg(msg)
     logger.info(
@@ -850,10 +961,29 @@ def action_emergency() -> None:
 
 
 def action_restart() -> None:
+    strategy_mode = _get_strategy_mode()
     logger.info("==========================================================")
-    logger.info("🔄 执行模式 3：【一键重新开始（安全清仓 + 重建新仓）】")
+    logger.info(f"🔄 执行模式 3：【一键重新开始（安全清仓 + 重建新仓: {strategy_mode}）】")
     logger.info("==========================================================")
     stop_daemon_if_running()
+
+    if strategy_mode == "hl_grid":
+        ctx = _build_clients()
+        grid_coin = (os.getenv("GRID_COIN", "ETH").strip() or "ETH").upper()
+        _close_hl_coin_position(ctx, grid_coin, slippage=0.015)
+        if not ctx["dry_run"]:
+            update_env_file({"INITIAL_CAPITAL_USD": ""})
+            os.environ["INITIAL_CAPITAL_USD"] = ""
+            if os.path.exists("bot_state.json"):
+                try:
+                    os.remove("bot_state.json")
+                except OSError:
+                    pass
+        _deploy_hl_grid()
+        start_daemon_if_available()
+        logger.info("🎉 动态波动网格一键重新开始全部执行完成！")
+        return
+
     unwind_all_to_usdc(emergency=False)
 
     load_dotenv(override=True)
