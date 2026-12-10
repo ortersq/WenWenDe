@@ -285,14 +285,9 @@ def full_autonomous_allocate() -> None:
         )
         sys.exit(1)
 
-    # 检查 Hyperliquid 保证金是否已就位；若开启了 Unified Account，Spot 现货自动共享为合约保证金
+    # 检查 Hyperliquid 保证金是否已就位；若开启了 Unified Account / Portfolio Margin，Spot 现货自动共享为合约保证金
     min_required_hl_margin = max(12.0, target_hl_margin_usd - 1.5)
-    is_unified = False
-    try:
-        abs_state = info.query_user_abstraction_state(hl_main_addr)
-        is_unified = (abs_state == "unifiedAccount")
-    except Exception:
-        pass
+    is_unified = bool(hl_combo.get("is_unified"))
 
     if is_unified:
         logger.info(f"ℹ️ Hyperliquid 账户已开启 Unified Account (统一账户)，Spot 现货与 Perp 合约共享保证金 (~${hl_account_val:.2f})")

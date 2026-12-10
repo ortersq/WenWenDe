@@ -1220,4 +1220,69 @@ def should_tighten_inrange_band(
     return float(cur_width_pct) >= float(target_width_pct) * float(min_width_ratio)
 
 
+def compute_hl_combined_equity(
+    user_state: Optional[Dict[str, Any]],
+    spot_state: Optional[Dict[str, Any]] = None,
+    abstraction: Optional[str] = None,
+) -> Dict[str, Any]:
+    """统一计算 Hyperliquid 账户总净值、占保率与可提现余额，防止 Unified Account 双重计入 Perp 净值"""
+    us = user_state if isinstance(user_state, dict) else {}
+    ss = spot_state if isinstance(spot_state, dict) else {}
+    margin_summary = us.get("marginSummary") if isinstance(us.get("marginSummary"), dict) else {}
+
+    perp_val = max(0.0, float(margin_summary.get("accountValue", 0.0) or 0.0))
+    margin_used = max(0.0, float(margin_summary.get("totalMarginUsed", 0.0) or 0.0))
+    perp_withdrawable = max(0.0, float(us.get("withdrawable", 0.0) or 0.0))
+
+    spot_usdc = 0.0
+    spot_hold = 0.0
+    for b in ss.get("balances") or []:
+        if isinstance(b, dict) and b.get("coin") == "USDC":
+            try:
+                spot_usdc += max(0.0, float(b.get("total", 0.0) or 0.0))
+                spot_hold += max(0.0, float(b.get("hold", 0.0) or 0.0))
+            except (TypeError, ValueError):
+                continue
+
+    abs_mode = str(abstraction or "").strip()
+    if abs_mode in {"unifiedAccount", "portfolioMargin"}:
+        is_unified = True
+    elif abs_mode in {"disabled", "default", "dexAbstraction"}:
+        is_unified = False
+    else:
+        has_unified_field = "tokenToAvailableAfterMaintenance" in ss
+        inferred_unified_hold = (
+            perp_withdrawable <= 0.0
+            and perp_val > 0.0
+            and spot_hold > 0.0
+            and spot_usdc >= perp_val
+        )
+        is_unified = bool(has_unified_field or inferred_unified_hold)
+
+    if is_unified:
+        # Unified Account 下 spotClearinghouseState.USDC.total 已包含 Perp 保证金与浮盈亏，不可与 perp_val 重复累加
+        total_account_val = max(spot_usdc, perp_val)
+        margin_ratio = (margin_used / total_account_val) if total_account_val > 0 else 0.0
+        locked_margin = max(spot_hold, margin_used)
+        withdrawable = max(perp_withdrawable, max(0.0, spot_usdc - locked_margin))
+    else:
+        total_account_val = perp_val + spot_usdc
+        margin_base = perp_val if perp_val > 0 else total_account_val
+        margin_ratio = (margin_used / margin_base) if margin_base > 0 else 0.0
+        withdrawable = perp_withdrawable + max(0.0, spot_usdc - spot_hold)
+
+    return {
+        "is_unified": is_unified,
+        "abstraction": abs_mode or ("unifiedAccount" if is_unified else "default"),
+        "perp_val": round(perp_val, 6),
+        "spot_usdc": round(spot_usdc, 6),
+        "spot_hold": round(spot_hold, 6),
+        "account_val": round(total_account_val, 6),
+        "margin_used": round(margin_used, 6),
+        "margin_ratio": margin_ratio,
+        "withdrawable": round(withdrawable, 6),
+    }
+
+
+
 

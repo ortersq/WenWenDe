@@ -1009,6 +1009,100 @@ class TestRiskEngine(unittest.TestCase):
         self.assertFalse(d_oor_large["pre_recenter_hold"])
         self.assertEqual(d_oor_large["hedge_action"], "NORMAL")
 
+    def test_hl_unified_vs_segregated_equity(self):
+        import importlib
+        import sys
+        import types
+        from risk_engine import compute_hl_combined_equity
+
+        # 1. Unified Account 实盘持仓场景：spot.total (375.93972) 已包含 perp_val (176.423016) 与浮盈亏，绝不叠加
+        user_open = {
+            "marginSummary": {"accountValue": "176.423016", "totalMarginUsed": "178.89415"},
+            "withdrawable": "0.0",
+        }
+        spot_open = {
+            "balances": [{"coin": "USDC", "total": "375.93972", "hold": "178.924733"}],
+            "tokenToAvailableAfterMaintenance": [[0, "365.24167"]],
+        }
+        eq_unified = compute_hl_combined_equity(user_open, spot_open, abstraction="unifiedAccount")
+        self.assertTrue(eq_unified["is_unified"])
+        self.assertAlmostEqual(eq_unified["account_val"], 375.93972, places=4)
+        self.assertAlmostEqual(eq_unified["margin_ratio"], 178.89415 / 375.93972, places=5)
+        self.assertAlmostEqual(eq_unified["withdrawable"], 375.93972 - 178.924733, places=4)
+
+        # 2. Unified Account 空仓场景：仅 Spot 余额 $488.08
+        eq_idle = compute_hl_combined_equity(
+            {"marginSummary": {"accountValue": "0.0", "totalMarginUsed": "0.0"}, "withdrawable": "0.0"},
+            {"balances": [{"coin": "USDC", "total": "488.08", "hold": "0.0"}], "tokenToAvailableAfterMaintenance": [[0, "488.08"]]},
+            abstraction="unifiedAccount",
+        )
+        self.assertTrue(eq_idle["is_unified"])
+        self.assertAlmostEqual(eq_idle["account_val"], 488.08, places=4)
+        self.assertEqual(eq_idle["margin_ratio"], 0.0)
+        self.assertAlmostEqual(eq_idle["withdrawable"], 488.08, places=4)
+
+        # 3. Portfolio Margin 与 abstraction 缺省时的自动推断
+        eq_pm = compute_hl_combined_equity(user_open, spot_open, abstraction="portfolioMargin")
+        self.assertTrue(eq_pm["is_unified"])
+        self.assertAlmostEqual(eq_pm["account_val"], 375.93972, places=4)
+
+        eq_inferred = compute_hl_combined_equity(user_open, spot_open, abstraction=None)
+        self.assertTrue(eq_inferred["is_unified"])
+        self.assertAlmostEqual(eq_inferred["account_val"], 375.93972, places=4)
+
+        # 4. 传统分仓模式 (disabled)：Perp 与 Spot 资金独立累加，占保率按 Perp 净值计算
+        eq_seg = compute_hl_combined_equity(
+            {"marginSummary": {"accountValue": "300.0", "totalMarginUsed": "150.0"}, "withdrawable": "120.0"},
+            {"balances": [{"coin": "USDC", "total": "100.0", "hold": "0.0"}]},
+            abstraction="disabled",
+        )
+        self.assertFalse(eq_seg["is_unified"])
+        self.assertAlmostEqual(eq_seg["account_val"], 400.0, places=4)
+        self.assertAlmostEqual(eq_seg["margin_ratio"], 0.5, places=5)
+        self.assertAlmostEqual(eq_seg["withdrawable"], 220.0, places=4)
+
+        # 5. get_hl_combined_account_state 集成缓存与 query_user_abstraction_state 调用
+        injected_stub = False
+        if "web3" not in sys.modules:
+            fake_web3_mod = types.ModuleType("web3")
+
+            class _FakeWeb3:
+                @staticmethod
+                def to_checksum_address(addr):
+                    return addr
+
+            fake_web3_mod.Web3 = _FakeWeb3
+            sys.modules["web3"] = fake_web3_mod
+            injected_stub = True
+
+        try:
+            univ3 = importlib.import_module("univ3_helpers")
+            univ3._HL_ABSTRACTION_CACHE.clear()
+
+            class _FakeInfo:
+                def __init__(self):
+                    self.abs_calls = 0
+
+                def user_state(self, _addr):
+                    return user_open
+
+                def spot_user_state(self, _addr):
+                    return spot_open
+
+                def query_user_abstraction_state(self, _addr):
+                    self.abs_calls += 1
+                    return "unifiedAccount"
+
+            fake_info = _FakeInfo()
+            res1 = univ3.get_hl_combined_account_state(fake_info, "0x5e916C9B12694dA2098cD4F1dd7A97318Dd07cF3")
+            res2 = univ3.get_hl_combined_account_state(fake_info, "0x5e916C9B12694dA2098cD4F1dd7A97318Dd07cF3")
+            self.assertEqual(fake_info.abs_calls, 1)
+            self.assertAlmostEqual(res1["account_val"], 375.93972, places=4)
+            self.assertAlmostEqual(res2["account_val"], 375.93972, places=4)
+        finally:
+            if injected_stub:
+                sys.modules.pop("web3", None)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -36,6 +36,7 @@ from univ3_helpers import (
     ARB_WETH,
     build_resilient_arbitrum_web3,
     get_erc20_balance,
+    get_hl_combined_account_state,
     write_state_atomic,
 )
 
@@ -228,7 +229,8 @@ class AutonomousMakerGridBot:
         return None
 
     def _fetch_hl_state(self) -> Dict[str, Any]:
-        user_state = self.info.user_state(self.hl_main_addr)
+        hl_combo = get_hl_combined_account_state(self.info, self.hl_main_addr)
+        user_state = hl_combo["user_state"]
         meta_and_ctxs = self.info.meta_and_asset_ctxs()
         universe = meta_and_ctxs[0]["universe"]
         idx = next(i for i, a in enumerate(universe) if a["name"] == self.coin)
@@ -238,10 +240,9 @@ class AutonomousMakerGridBot:
         hourly_funding = float(ctx.get("funding", 0.0) or 0.0)
         annual_funding_pct = hourly_funding * 24.0 * 365.0 * 100.0
 
-        margin = user_state["marginSummary"]
-        account_val = float(margin["accountValue"])
-        margin_used = float(margin["totalMarginUsed"])
-        margin_ratio = (margin_used / account_val) if account_val > 0 else 0.0
+        account_val = hl_combo["account_val"]
+        margin_used = hl_combo["margin_used"]
+        margin_ratio = hl_combo["margin_ratio"]
 
         szi = 0.0
         entry_px = 0.0
