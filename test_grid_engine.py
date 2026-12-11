@@ -2,10 +2,12 @@
 import unittest
 
 from grid_engine import (
+    advance_active_rung_offset,
     analyze_grid_regime,
     build_desired_grid_orders,
     compute_dynamic_grid_params,
     compute_grid_capital_split,
+    compute_grid_rung_price,
     evaluate_grid_risk,
     reconcile_grid_orders,
 )
@@ -163,6 +165,78 @@ class TestGridEngine(unittest.TestCase):
         sp_manual = compute_grid_capital_split(total_capital_usd=1500.0, reserve_cfg="10")
         self.assertEqual(sp_manual["arb_reserve_usd"], 10.0)
         self.assertEqual(sp_manual["target_hl_usd"], 1490.0)
+
+    def test_rung_stepping_prevents_rebuy_and_places_one_step_take_profit(self):
+        params = compute_dynamic_grid_params(
+            anchor_px=1500.0,
+            regime={"trend_bias": "NEUTRAL", "step_pct": 0.010},
+            levels_each_side=4,
+            annual_funding_pct=0.0,
+        )
+        rung_minus1_px = compute_grid_rung_price(
+            1500.0, -1, params["buy_step_pct"], params["sell_step_pct"]
+        )
+        # 价格跌到 -1 档 ($1485) 成交后推进中心档位至 -1
+        next_offset = advance_active_rung_offset(
+            prev_offset=0,
+            anchor_px=1500.0,
+            buy_step_pct=params["buy_step_pct"],
+            sell_step_pct=params["sell_step_pct"],
+            mark_px=rung_minus1_px,
+            prev_szi=0.0,
+            current_szi=0.18,
+        )
+        self.assertEqual(next_offset, -1)
+
+        # 价格小幅回弹到 $1492（未到 $1500 止盈位）：既不重买 -1 档，又在 rung 0 ($1500) 挂出 +1 档止盈卖单
+        orders = build_desired_grid_orders(
+            account_val_usd=1065.0,
+            mark_px=1492.0,
+            best_bid=1491.8,
+            best_ask=1492.2,
+            current_szi=0.18,
+            grid_params=params,
+            sz_decimals=4,
+            max_leverage=1.5,
+            active_rung_offset=next_offset,
+        )
+        buys = [o for o in orders if o["is_buy"]]
+        sells = [o for o in orders if not o["is_buy"]]
+        self.assertTrue(all(o["rung_idx"] <= -2 for o in buys))
+        self.assertTrue(all(o["px"] < rung_minus1_px - 5.0 for o in buys))
+        self.assertEqual(sells[0]["rung_idx"], 0)
+        self.assertAlmostEqual(sells[0]["px"], 1500.0, delta=0.5)
+
+    def test_wick_fill_advances_offset_via_szi_delta_even_if_price_reverted(self):
+        params = compute_dynamic_grid_params(
+            anchor_px=1500.0,
+            regime={"trend_bias": "NEUTRAL", "step_pct": 0.010},
+            levels_each_side=4,
+            annual_funding_pct=0.0,
+        )
+        # 轮询间隙插针打穿 $1485 成交买单并迅速弹回 $1494
+        offset_after_buy_wick = advance_active_rung_offset(
+            prev_offset=0,
+            anchor_px=1500.0,
+            buy_step_pct=params["buy_step_pct"],
+            sell_step_pct=params["sell_step_pct"],
+            mark_px=1494.0,
+            prev_szi=0.0,
+            current_szi=0.18,
+        )
+        self.assertEqual(offset_after_buy_wick, -1)
+
+        # 随后向上插针触发 rung 0 止盈平仓后回到空仓，档位恢复为 0
+        offset_after_tp_wick = advance_active_rung_offset(
+            prev_offset=-1,
+            anchor_px=1500.0,
+            buy_step_pct=params["buy_step_pct"],
+            sell_step_pct=params["sell_step_pct"],
+            mark_px=1494.0,
+            prev_szi=0.18,
+            current_szi=0.0,
+        )
+        self.assertEqual(offset_after_tp_wick, 0)
 
 
 if __name__ == "__main__":

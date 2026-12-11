@@ -34,6 +34,7 @@ from hyperliquid.utils import constants
 
 from univ3_helpers import (
     ARB_CHAIN_ID,
+    ARB_WBTC,
     ARB_WETH,
     ARB_USDC,
     ARB_USDT,
@@ -51,11 +52,14 @@ from univ3_helpers import (
     close_and_collect_position,
     compound_v3_position_fees,
     sweep_idle_surplus_to_lp,
+    extract_lp_pool_metrics,
+    extract_hl_market_ctx_map,
     update_env_file,
     write_state_atomic,
     get_hl_combined_account_state,
 )
 from risk_engine import (
+    get_lp_pool_spec,
     fetch_adaptive_eth_range_pct,
     fetch_adaptive_eth_range_bounds,
     evaluate_recenter_economics,
@@ -75,6 +79,14 @@ from risk_engine import (
     summarize_hl_funding_entries,
     parse_hl_order_fill_delta,
     should_tighten_inrange_band,
+)
+from barbell_engine import (
+    compute_barbell_capital_split,
+    compute_barbell_indicators,
+    evaluate_barbell_signal,
+    fetch_barbell_candles_with_fallback,
+    normalize_barbell_coin,
+    round_barbell_sz,
 )
 
 logging.basicConfig(
@@ -180,13 +192,17 @@ class AutonomousHedgedLPBot:
             self.exchange = Exchange(agent_account, constants.MAINNET_API_URL, account_address=self.hl_main_addr)
 
         self.eth_sz_decimals = 4
+        self.coin_sz_decimals: Dict[str, int] = {"ETH": 4, "BTC": 5}
         for attempt in range(2):
             try:
                 meta = self.info.meta()
-                self.eth_sz_decimals = int(next((a["szDecimals"] for a in meta["universe"] if a["name"] == "ETH"), 4))
+                for sym, fallback_dec in (("ETH", 4), ("BTC", 5)):
+                    dec = int(next((a["szDecimals"] for a in meta["universe"] if a["name"] == sym), fallback_dec))
+                    self.coin_sz_decimals[sym] = dec
+                self.eth_sz_decimals = self.coin_sz_decimals["ETH"]
                 break
             except Exception as e:
-                logger.warning(f"Hyperliquid 初始化读取 meta 第 {attempt + 1} 次失败，回退安全精度 szDecimals=4: {e}")
+                logger.warning(f"Hyperliquid 初始化读取 meta 第 {attempt + 1} 次失败，回退安全精度: {e}")
                 if attempt == 0:
                     time.sleep(1.0)
 
@@ -223,9 +239,35 @@ class AutonomousHedgedLPBot:
         self._cached_target_range_ts: float = 0.0
         self._cached_target_range_reason: str = ""
         self._last_user_funding_fetch_ts: float = 0.0
+        self._last_user_funding_filter: Optional[str] = None
         self._cached_funding_24h_usd: Optional[float] = None
         self.funding_samples_24h: List[Tuple[float, float]] = []
         self.hl_order_exec_24h: List[Tuple[float, str, float]] = []
+
+        # 高收益杠铃进攻腿状态追踪器（支持跨重启断点恢复止损线与冷却期）
+        self.barbell_stop_px: float = 0.0
+        self.barbell_peak_px: float = 0.0
+        self.barbell_trough_px: float = 0.0
+        self.barbell_cooldown_until_ts: float = 0.0
+        self.barbell_last_action: str = "IDLE"
+        self.barbell_last_reason: str = ""
+        self._cached_barbell_indicators: Dict[str, Any] = {"ready": False}
+        self._cached_barbell_ind_ts: float = 0.0
+        self._cached_barbell_coin: str = ""
+        self._barbell_lev_synced: bool = False
+        self._barbell_lev_sync_ts: float = 0.0
+        try:
+            if os.path.exists("bot_state.json"):
+                with open("bot_state.json", "r", encoding="utf-8") as bf:
+                    prev_st = json.load(bf)
+                    bb = prev_st.get("barbell") if isinstance(prev_st, dict) else None
+                    if isinstance(bb, dict) and normalize_barbell_coin(str(bb.get("coin") or "")) == self.barbell_coin:
+                        self.barbell_stop_px = float(bb.get("stop_px") or 0.0)
+                        self.barbell_peak_px = float(bb.get("peak_px") or 0.0)
+                        self.barbell_trough_px = float(bb.get("trough_px") or 0.0)
+                        self.barbell_cooldown_until_ts = float(bb.get("cooldown_until_ts") or 0.0)
+        except Exception:
+            pass
 
     def _rotate_rpc_if_needed(self, err: Exception) -> bool:
         err_l = str(err).lower()
@@ -265,11 +307,45 @@ class AutonomousHedgedLPBot:
             getattr(self, "alloc_hl_margin_pct", None),
         )
         prev_init = getattr(self, "initial_capital_usd", None)
+        prev_pool = getattr(self, "lp_pool_pair", None)
+        prev_eff = getattr(self, "lp_capital_efficiency", None)
+        prev_barbell_cfg = (
+            getattr(self, "barbell_enabled", None),
+            getattr(self, "barbell_alloc_pct", None),
+            getattr(self, "barbell_coin", None),
+            getattr(self, "barbell_leverage", None),
+        )
 
         self.dry_run = os.getenv("DRY_RUN", "true").lower() == "true"
         self.poll_interval = int(os.getenv("POLL_INTERVAL_SECONDS", "30"))
         self.eth_usdc_nft_id = int(os.getenv("ETH_USDC_NFT_ID", "0") or "0")
         self.stable_nft_id = int(os.getenv("USDC_USDT_NFT_ID", "0") or "0")
+
+        raw_pool = (os.getenv("LP_POOL_PAIR", "ETH_USDC").strip() or "ETH_USDC").upper()
+        self.lp_pool_spec = get_lp_pool_spec(raw_pool)
+        self.lp_pool_pair = str(self.lp_pool_spec["pair_id"])
+        raw_eff = (os.getenv("LP_CAPITAL_EFFICIENCY", "standard").strip() or "standard").lower()
+        self.lp_capital_efficiency = "high" if raw_eff == "high" else "standard"
+        self.down_oor_confirm_sec = max(600, int(float(os.getenv("DOWN_OOR_CONFIRM_SECONDS", "7200") or "7200")))
+
+        self.barbell_enabled = os.getenv("BARBELL_ENABLED", "false").lower() == "true"
+        self.barbell_alloc_pct = max(5.0, min(35.0, float(os.getenv("BARBELL_ALLOC_PCT", "20") or "20")))
+        self.barbell_coin = normalize_barbell_coin(os.getenv("BARBELL_COIN", "SOL"))
+        self.barbell_leverage = max(2, min(8, int(float(os.getenv("BARBELL_LEVERAGE", "5") or "5"))))
+        self.barbell_lookback = max(6, min(48, int(float(os.getenv("BARBELL_LOOKBACK", "20") or "20"))))
+        self.barbell_stop_atr = max(1.0, min(4.0, float(os.getenv("BARBELL_STOP_ATR", "1.8") or "1.8")))
+        self.barbell_trail_atr = max(1.2, min(5.0, float(os.getenv("BARBELL_TRAIL_ATR", "2.2") or "2.2")))
+        self.barbell_max_loss_pct = max(15.0, min(60.0, float(os.getenv("BARBELL_MAX_LOSS_PCT", "35") or "35")))
+        if getattr(self, "_cached_barbell_coin", "") and self._cached_barbell_coin != self.barbell_coin:
+            self._cached_barbell_ind_ts = 0.0
+            self._cached_barbell_indicators = {"ready": False}
+            self.barbell_stop_px = 0.0
+            self.barbell_peak_px = 0.0
+            self.barbell_trough_px = 0.0
+            self.barbell_cooldown_until_ts = 0.0
+            self._barbell_lev_synced = False
+        elif prev_barbell_cfg[3] is not None and prev_barbell_cfg[3] != self.barbell_leverage:
+            self._barbell_lev_synced = False
 
         init_cap_raw = os.getenv("INITIAL_CAPITAL_USD", "").strip()
         self.initial_capital_usd = float(init_cap_raw) if init_cap_raw else 0.0
@@ -294,10 +370,20 @@ class AutonomousHedgedLPBot:
             os.getenv("ALLOC_STABLE_PCT"),
             os.getenv("ALLOC_HEDGED_LP_PCT"),
             os.getenv("ALLOC_HL_MARGIN_PCT"),
+            efficiency_mode=self.lp_capital_efficiency,
+            pool_pair=self.lp_pool_pair,
         )
-        st_pct, lp_pct, hl_pct, alloc_safety_note = validate_and_balance_alloc_pcts(raw_st, raw_lp, raw_hl)
+        st_pct, lp_pct, hl_pct, alloc_safety_note = validate_and_balance_alloc_pcts(
+            raw_st,
+            raw_lp,
+            raw_hl,
+            efficiency_mode=self.lp_capital_efficiency,
+            pool_pair=self.lp_pool_pair,
+        )
         if alloc_migrated:
-            logger.info("ℹ️ 检测到旧版分配比例（含稳健池），已自动升级 .env 为集中高收益配比 0/68/32")
+            logger.info(
+                f"ℹ️ 检测到旧版分配比例（含稳健池），已自动升级 .env 为 {st_pct:g}/{lp_pct:g}/{hl_pct:g}"
+            )
         if alloc_safety_note:
             logger.warning(f"🛡️ [比例安全自适应] {alloc_safety_note}")
         if alloc_migrated or alloc_safety_note:
@@ -315,7 +401,10 @@ class AutonomousHedgedLPBot:
 
         self.hl_cross_leverage_cfg = os.getenv("HL_CROSS_LEVERAGE", "auto").strip() or "auto"
         new_lev, _ = compute_adaptive_hl_cross_leverage(
-            self.hl_cross_leverage_cfg, hedged_pct=lp_pct, margin_pct=hl_pct
+            self.hl_cross_leverage_cfg,
+            hedged_pct=lp_pct,
+            margin_pct=hl_pct,
+            is_dual_volatile=bool(self.lp_pool_spec["is_dual_volatile"]),
         )
         if getattr(self, "hl_cross_leverage", None) != new_lev:
             self._hl_lev_synced = False
@@ -369,11 +458,19 @@ class AutonomousHedgedLPBot:
 
         self._env_mtime = cur_mtime
         if not force:
-            if prev_alloc != (st_pct, lp_pct, hl_pct) or prev_init != self.initial_capital_usd:
+            if (
+                prev_alloc != (st_pct, lp_pct, hl_pct)
+                or prev_init != self.initial_capital_usd
+                or prev_pool != self.lp_pool_pair
+                or prev_eff != self.lp_capital_efficiency
+                or prev_barbell_cfg != (self.barbell_enabled, self.barbell_alloc_pct, self.barbell_coin, self.barbell_leverage)
+            ):
+                bb_desc = f"开启 ({self.barbell_alloc_pct:g}% {self.barbell_coin} {self.barbell_leverage}x)" if self.barbell_enabled else "关闭"
                 logger.info(
                     f"♻️ 检测到 .env 配置更新，已免重启热加载自适应参数: "
-                    f"比例={st_pct:g}/{lp_pct:g}/{hl_pct:g}, 基准本金=${self.initial_capital_usd:.2f}, "
-                    f"HL杠杆={self.hl_cross_leverage_cfg}, 阈值={self.rebalance_threshold_cfg}, 备用金={self.idle_reserve_cfg}"
+                    f"主池={self.lp_pool_pair} ({self.lp_capital_efficiency}), "
+                    f"比例={st_pct:g}/{lp_pct:g}/{hl_pct:g}, 杠铃={bb_desc}, 基准本金=${self.initial_capital_usd:.2f}, "
+                    f"HL杠杆={self.hl_cross_leverage_cfg}, 阈值={self.rebalance_threshold_cfg}, 下破滞留={self.down_oor_confirm_sec}s"
                 )
             else:
                 logger.info("♻️ 检测到 .env 变动，已热加载最新运行参数。")
@@ -385,7 +482,7 @@ class AutonomousHedgedLPBot:
             send_tg(msg)
             self.last_alert_ts[key] = now
 
-    def get_hl_eth_state(self) -> Dict[str, Any]:
+    def get_hl_eth_state(self, funding_coin: Optional[str] = None) -> Dict[str, Any]:
         last_err: Optional[Exception] = None
         hl_combo: Dict[str, Any] = {}
         meta_and_ctxs: Any = None
@@ -408,43 +505,89 @@ class AutonomousHedgedLPBot:
         margin_ratio = hl_combo["margin_ratio"]
         withdrawable = hl_combo["withdrawable"]
 
-        eth_szi = 0.0
-        unrealized_pnl = 0.0
-        entry_px = 0.0
-        liquidation_px = None
-        eth_lev_type = ""
-        eth_lev_val = 0
-        cum_funding_since_open: Optional[float] = None
-        cum_funding_all_time: Optional[float] = None
+        barbell_sym = self.barbell_coin
+        req_coins = tuple(dict.fromkeys(("ETH", "BTC", barbell_sym)))
+        mkt_map = extract_hl_market_ctx_map(meta_and_ctxs, coins=req_coins)
+        for sym, ctx_info in mkt_map.items():
+            self.coin_sz_decimals[sym] = int(ctx_info["sz_decimals"])
+        self.eth_sz_decimals = self.coin_sz_decimals.get("ETH", self.eth_sz_decimals)
+
+        raw_pos_map: Dict[str, Dict[str, Any]] = {}
         for p in user_state.get("assetPositions", []):
             pos = p.get("position", {})
-            if pos.get("coin") == "ETH":
-                eth_szi = float(pos.get("szi", 0.0))
-                unrealized_pnl = float(pos.get("unrealizedPnl", 0.0))
-                entry_px = float(pos.get("entryPx") or 0.0)
-                liquidation_px = float(pos["liquidationPx"]) if pos.get("liquidationPx") else None
-                lev_info = pos.get("leverage") or {}
-                eth_lev_type = str(lev_info.get("type") or "")
-                try:
-                    eth_lev_val = int(round(float(lev_info.get("value") or 0)))
-                except (TypeError, ValueError):
-                    eth_lev_val = 0
-                cf = pos.get("cumFunding") or {}
-                try:
-                    if cf.get("sinceOpen") is not None:
-                        cum_funding_since_open = float(cf["sinceOpen"])
-                    if cf.get("allTime") is not None:
-                        cum_funding_all_time = float(cf["allTime"])
-                except (TypeError, ValueError):
-                    pass
-                break
+            c_name = str(pos.get("coin") or "").upper()
+            if c_name in req_coins:
+                raw_pos_map[c_name] = pos
 
-        universe = meta_and_ctxs[0]["universe"]
-        ctxs = meta_and_ctxs[1]
-        eth_idx = next(i for i, a in enumerate(universe) if a["name"] == "ETH")
-        mark_px = float(ctxs[eth_idx]["markPx"])
-        hourly_funding = float(ctxs[eth_idx]["funding"])
-        annual_funding = hourly_funding * 24.0 * 365.0
+        positions: Dict[str, Dict[str, Any]] = {}
+        for sym in req_coins:
+            pos = raw_pos_map.get(sym, {})
+            ctx_info = mkt_map.get(sym, {})
+            m_px = float(ctx_info.get("mark_px", 0.0) or 0.0)
+            szi = float(pos.get("szi", 0.0) or 0.0)
+            upnl = float(pos.get("unrealizedPnl", 0.0) or 0.0)
+            epx = float(pos.get("entryPx") or 0.0)
+            liq_px = float(pos["liquidationPx"]) if pos.get("liquidationPx") else None
+            lev_info = pos.get("leverage") or {}
+            l_type = str(lev_info.get("type") or "")
+            try:
+                l_val = int(round(float(lev_info.get("value") or 0)))
+            except (TypeError, ValueError):
+                l_val = 0
+            cf = pos.get("cumFunding") or {}
+            cf_open: Optional[float] = None
+            cf_all: Optional[float] = None
+            try:
+                if cf.get("sinceOpen") is not None:
+                    cf_open = float(cf["sinceOpen"])
+                if cf.get("allTime") is not None:
+                    cf_all = float(cf["allTime"])
+            except (TypeError, ValueError):
+                pass
+            liq_dist: Optional[float] = None
+            if liq_px is not None and liq_px > 0 and m_px > 0:
+                if szi < 0:
+                    liq_dist = max(0.0, (liq_px - m_px) / m_px)
+                elif szi > 0:
+                    liq_dist = max(0.0, (m_px - liq_px) / m_px)
+
+            positions[sym] = {
+                "coin": sym,
+                "szi": szi,
+                "entry_px": epx,
+                "mark_px": m_px,
+                "unrealized_pnl": upnl,
+                "liquidation_px": liq_px,
+                "liq_distance_pct": liq_dist,
+                "lev_type": l_type,
+                "lev_val": l_val,
+                "hourly_funding": float(ctx_info.get("hourly_funding", 0.0) or 0.0),
+                "annual_funding": float(ctx_info.get("annual_funding", 0.0) or 0.0),
+                "notional_usd": abs(szi) * m_px,
+                "cum_funding_since_open": cf_open,
+                "cum_funding_all_time": cf_all,
+                "sz_decimals": self.coin_sz_decimals.get(sym, 4 if sym != "BTC" else 5),
+            }
+
+        eth_p = positions["ETH"]
+        btc_p = positions["BTC"]
+        hedge_coins = tuple(self.lp_pool_spec.get("hedge_coins") or ("ETH",))
+        if funding_coin is not None:
+            fund_filter = funding_coin
+        elif len(hedge_coins) > 1:
+            fund_filter = ""
+        else:
+            fund_filter = hedge_coins[0]
+
+        if len(hedge_coins) > 1:
+            hourly_funding = (eth_p["hourly_funding"] + btc_p["hourly_funding"]) / 2.0
+            annual_funding = (eth_p["annual_funding"] + btc_p["annual_funding"]) / 2.0
+        elif hedge_coins[0] == "BTC":
+            hourly_funding = btc_p["hourly_funding"]
+            annual_funding = btc_p["annual_funding"]
+        else:
+            hourly_funding = eth_p["hourly_funding"]
+            annual_funding = eth_p["annual_funding"]
 
         now_ts = time.time()
         self.funding_samples_24h = [(ts, ann) for (ts, ann) in self.funding_samples_24h if (now_ts - ts) <= 86400]
@@ -455,9 +598,14 @@ class AutonomousHedgedLPBot:
             else annual_funding * 100.0
         )
 
-        # 每 120s 拉取 Hyperliquid 实收/实付 userFunding 流水，用于真实净收益率归因
-        if (now_ts - self._last_user_funding_fetch_ts) >= 120 or self._cached_funding_24h_usd is None:
+        # 每 120s 拉取 Hyperliquid 实收/实付 userFunding 流水，支持单币或双币合计净收益率归因
+        if (
+            (now_ts - self._last_user_funding_fetch_ts) >= 120
+            or self._cached_funding_24h_usd is None
+            or self._last_user_funding_filter != fund_filter
+        ):
             self._last_user_funding_fetch_ts = now_ts
+            self._last_user_funding_filter = fund_filter
             try:
                 now_ms = int(now_ts * 1000)
                 uf_res = requests.post(
@@ -468,18 +616,28 @@ class AutonomousHedgedLPBot:
                 if uf_res.ok:
                     uf_rows = uf_res.json()
                     if isinstance(uf_rows, list):
-                        f_sum = summarize_hl_funding_entries(uf_rows, now_ms=now_ms, coin="ETH")
+                        f_sum = summarize_hl_funding_entries(uf_rows, now_ms=now_ms, coin=fund_filter)
                         self._cached_funding_24h_usd = float(f_sum["funding_24h_usd"])
             except Exception as uf_err:
                 logger.debug(f"读取 userFunding 流水忽略非致命异常: {uf_err}")
 
-        notional_leverage = (abs(eth_szi) * mark_px / account_val) if (account_val > 0 and mark_px > 0) else 0.0
-        liq_distance_pct: Optional[float] = None
-        if liquidation_px is not None and liquidation_px > 0 and mark_px > 0:
-            if eth_szi < 0:
-                liq_distance_pct = max(0.0, (liquidation_px - mark_px) / mark_px)
-            elif eth_szi > 0:
-                liq_distance_pct = max(0.0, (mark_px - liquidation_px) / mark_px)
+        # 区分 LP 对冲仓位名义价值与独立杠铃逐仓仓位名义价值，防止高倍逐仓杠铃腿误触发 LP 黑天鹅杠杆强平
+        lp_notional = 0.0
+        for sym in ("ETH", "BTC"):
+            if sym in hedge_coins or not (self.barbell_enabled and sym == barbell_sym):
+                lp_notional += positions[sym]["notional_usd"]
+        notional_leverage = (lp_notional / account_val) if account_val > 0 else 0.0
+        total_unrealized_pnl = sum(positions[sym]["unrealized_pnl"] for sym in positions)
+        active_dists = [
+            positions[sym]["liq_distance_pct"]
+            for sym in ("ETH", "BTC")
+            if positions[sym]["liq_distance_pct"] is not None and (sym in hedge_coins or not (self.barbell_enabled and sym == barbell_sym))
+        ]
+        min_liq_dist = min(active_dists) if active_dists else None
+
+        primary_p = btc_p if (len(hedge_coins) == 1 and hedge_coins[0] == "BTC") else eth_p
+        cf_open_vals = [p["cum_funding_since_open"] for p in (eth_p, btc_p) if p["cum_funding_since_open"] is not None]
+        cf_all_vals = [p["cum_funding_all_time"] for p in (eth_p, btc_p) if p["cum_funding_all_time"] is not None]
 
         return {
             "account_val": account_val,
@@ -487,63 +645,89 @@ class AutonomousHedgedLPBot:
             "margin_used": margin_used,
             "margin_ratio": margin_ratio,
             "notional_leverage": notional_leverage,
-            "liq_distance_pct": liq_distance_pct,
-            "eth_szi": eth_szi,
-            "unrealized_pnl": unrealized_pnl,
-            "entry_px": entry_px,
-            "liquidation_px": liquidation_px,
-            "mark_px": mark_px,
+            "liq_distance_pct": min_liq_dist,
+            "eth_szi": eth_p["szi"],
+            "btc_szi": btc_p["szi"],
+            "positions": positions,
+            "unrealized_pnl": total_unrealized_pnl,
+            "entry_px": primary_p["entry_px"],
+            "liquidation_px": primary_p["liquidation_px"],
+            "mark_px": eth_p["mark_px"],
+            "btc_mark_px": btc_p["mark_px"],
+            "btc_entry_px": btc_p["entry_px"],
+            "btc_unrealized_pnl": btc_p["unrealized_pnl"],
+            "btc_liquidation_px": btc_p["liquidation_px"],
+            "btc_annual_funding": btc_p["annual_funding"],
             "hourly_funding": hourly_funding,
             "annual_funding": annual_funding,
             "avg_funding_24h_pct": avg_funding_24h_pct,
             "funding_24h_usd": self._cached_funding_24h_usd,
-            "cum_funding_since_open": cum_funding_since_open,
-            "cum_funding_all_time": cum_funding_all_time,
-            "eth_lev_type": eth_lev_type,
-            "eth_lev_val": eth_lev_val,
+            "cum_funding_since_open": (round(sum(cf_open_vals), 6) if cf_open_vals else None),
+            "cum_funding_all_time": (round(sum(cf_all_vals), 6) if cf_all_vals else None),
+            "eth_lev_type": primary_p["lev_type"],
+            "eth_lev_val": primary_p["lev_val"],
         }
 
-    def ensure_hl_cross_leverage(self, hl_state: Dict[str, Any]) -> bool:
-        """确保 Hyperliquid ETH 全仓杠杆上限已同步至目标倍数（默认 3x），释放冗余初始保证金占用而不改变强平价"""
+    def ensure_hl_cross_leverage(
+        self, hl_state: Dict[str, Any], coins: Optional[Tuple[str, ...]] = None
+    ) -> bool:
+        """确保 Hyperliquid 全部活跃对冲币种的全仓杠杆上限已同步至目标倍数 (3x~5x)"""
         if self.dry_run:
             return False
-        has_pos = abs(hl_state.get("eth_szi", 0.0)) > 0
-        cur_type = hl_state.get("eth_lev_type", "")
-        cur_val = int(hl_state.get("eth_lev_val", 0) or 0)
-        needs_sync = (not self._hl_lev_synced) or (
-            has_pos and (cur_type != "cross" or cur_val != self.hl_cross_leverage)
-        )
+        target_coins = tuple(coins or self.lp_pool_spec.get("hedge_coins") or ("ETH",))
+        positions = hl_state.get("positions") or {}
+        needs_sync = not self._hl_lev_synced
+        if not needs_sync:
+            for sym in target_coins:
+                p = positions.get(sym) or {}
+                has_pos = abs(float(p.get("szi", 0.0) or 0.0)) > 0
+                cur_type = str(p.get("lev_type") or "")
+                cur_val = int(p.get("lev_val") or 0)
+                if has_pos and (cur_type != "cross" or cur_val != self.hl_cross_leverage):
+                    needs_sync = True
+                    break
         if not needs_sync:
             return False
         now_ts = time.time()
         if (now_ts - self._hl_lev_sync_ts) < 300:
             return False
         self._hl_lev_sync_ts = now_ts
-        try:
-            self.exchange.update_leverage(self.hl_cross_leverage, "ETH", is_cross=True)
+        synced_any = False
+        for sym in target_coins:
+            try:
+                self.exchange.update_leverage(self.hl_cross_leverage, sym, is_cross=True)
+                synced_any = True
+            except Exception as e:
+                logger.warning(f"⚠️ 同步 Hyperliquid {sym} 全仓 {self.hl_cross_leverage}x 杠杆提示: {e}")
+        if synced_any:
             self._hl_lev_synced = True
             logger.info(
-                f"⚙️ 已同步 Hyperliquid ETH 全仓杠杆上限为 {self.hl_cross_leverage}x"
+                f"⚙️ 已同步 Hyperliquid {'/'.join(target_coins)} 全仓杠杆上限为 {self.hl_cross_leverage}x"
                 f"（不改变强平价与真实敞口，消除虚高保证金占用并对齐风控阈值）"
             )
-            return True
-        except Exception as e:
-            logger.warning(f"⚠️ 同步 Hyperliquid ETH 全仓 {self.hl_cross_leverage}x 杠杆提示: {e}")
-            return False
+        return synced_any
 
-    def check_circuit_breakers(self, uni_eth_px: float, hl_state: Dict[str, Any], is_reducing_short: bool = False) -> str:
-        div = abs(uni_eth_px - hl_state["mark_px"]) / hl_state["mark_px"]
+    def check_circuit_breakers(
+        self,
+        uni_eth_px: float,
+        hl_state: Dict[str, Any],
+        is_reducing_short: bool = False,
+        ref_disp_px: Optional[float] = None,
+        warn_lev_cap: float = 2.2,
+    ) -> str:
+        ref_px = ref_disp_px if (ref_disp_px is not None and ref_disp_px > 0) else hl_state["mark_px"]
+        div = abs(uni_eth_px - ref_px) / ref_px if ref_px > 0 else 0.0
         if div > self.max_price_divergence and not is_reducing_short:
             msg = (
                 f"🚨 <b>价差预警提示</b>\n"
-                f"Uniswap ETH: ${uni_eth_px:.2f} | Hyperliquid Mark: ${hl_state['mark_px']:.2f}\n"
+                f"Uniswap 标价: {uni_eth_px:.5g} | 外部 Mark 参考: {ref_px:.5g}\n"
                 f"偏差: {div*100:.2f}% > {self.max_price_divergence*100:.2f}%"
             )
             logger.warning(msg)
             self.rate_limited_alert("price_div", msg, 600)
             return "PRICE_DIVERGENCE_HALT"
 
-        if hl_state["margin_ratio"] > self.margin_usage_alert or hl_state.get("notional_leverage", 0.0) >= 2.2:
+        if hl_state["margin_ratio"] > self.margin_usage_alert or hl_state.get("notional_leverage", 0.0) >= warn_lev_cap:
             msg = (
                 f"⚠️ <b>Hyperliquid 保证金/杠杆预警</b>\n"
                 f"保证金占用: {hl_state['margin_ratio']*100:.1f}% | 真实杠杆: {hl_state.get('notional_leverage', 0.0):.2f}x | "
@@ -627,7 +811,9 @@ class AutonomousHedgedLPBot:
         fee_rate: float,
         saved_vs_taker_usd: float = 0.0,
         notify_tg: bool = True,
+        coin: str = "ETH",
     ) -> None:
+        sym = (coin or "ETH").upper()
         side_str = "买入平空 (Reduce)" if is_buy else "卖出加空 (Short)"
         fill_notional = fill_sz * fill_px
         slip_component = 0.0 if exec_mode == "MAKER_ALO" else abs(fill_px - mark_px) * fill_sz
@@ -638,21 +824,26 @@ class AutonomousHedgedLPBot:
         self.pending_hedge_since = None
         self.trade_timestamps_24h.append(now_ts)
         self.hl_order_exec_24h.append((now_ts, exec_mode, round(saved_vs_taker_usd, 4)))
-        append_bot_event({
+        sz_fmt = f"{fill_sz:.5f}" if sym == "BTC" else f"{fill_sz:.4f}"
+        evt = {
             "type": "hl_order",
+            "coin": sym,
             "side": self.last_trade_side,
             "exec_mode": exec_mode,
             "fee_rate": fee_rate,
-            "sz_eth": round(fill_sz, 5),
+            "sz": round(fill_sz, 6),
             "mark_px": round(mark_px, 2),
             "fill_px": round(fill_px, 2),
             "notional_usd": round(fill_notional, 2),
             "est_fee_slip_usd": round(est_cost, 4),
             "saved_vs_taker_usd": round(saved_vs_taker_usd, 4),
-        })
+        }
+        if sym == "ETH":
+            evt["sz_eth"] = round(fill_sz, 5)
+        append_bot_event(evt)
         if exec_mode == "MAKER_ALO":
             logger.info(
-                f"🎯 Maker ALO 成交: {side_str} {fill_sz:.4f} ETH (~${fill_notional:.2f}), "
+                f"🎯 Maker ALO 成交 [{sym}]: {side_str} {sz_fmt} {sym} (~${fill_notional:.2f}), "
                 f"成交价=${fill_px:.2f} | 省费 +${saved_vs_taker_usd:.4f}"
             )
         if notify_tg:
@@ -660,7 +851,7 @@ class AutonomousHedgedLPBot:
             save_note = f"\n费率节约: +${saved_vs_taker_usd:.3f}" if saved_vs_taker_usd > 0 else ""
             send_tg(
                 f"🤖 <b>自动对冲执行成功 ({mode_tag})</b>\n"
-                f"操作: {side_str}\n数量: <code>{fill_sz:.4f} ETH</code> (~${fill_notional:.2f}){save_note}"
+                f"操作: {side_str}\n数量: <code>{sz_fmt} {sym}</code> (~${fill_notional:.2f}){save_note}"
             )
 
     def _execute_ioc_hl_order(
@@ -672,23 +863,26 @@ class AutonomousHedgedLPBot:
         reduce_only: bool,
         slip: float,
         exec_mode: str,
+        coin: str = "ETH",
     ) -> None:
+        sym = (coin or "ETH").upper()
+        sz_dec = self.coin_sz_decimals.get(sym, 5 if sym == "BTC" else 4)
         notional = sz_rounded * mark_px
         if notional < 10.5 or sz_rounded <= 0:
             return
         raw_limit_px = mark_px * (1 + slip) if is_buy else mark_px * (1 - slip)
-        limit_px = format_hl_px(raw_limit_px, self.eth_sz_decimals)
+        limit_px = format_hl_px(raw_limit_px, sz_dec)
         side_str = "买入平空 (Reduce)" if is_buy else "卖出加空 (Short)"
         logger.info(
-            f"⚡ 发送真实订单 [{exec_mode}]: {side_str} {sz_rounded} ETH (~${notional:.2f}), 限价=${limit_px} (滑点上限 {slip*100:.2f}%)"
+            f"⚡ 发送真实订单 [{exec_mode} · {sym}]: {side_str} {sz_rounded} {sym} (~${notional:.2f}), 限价=${limit_px} (滑点上限 {slip*100:.2f}%)"
         )
-        res = self.exchange.order("ETH", is_buy, sz_rounded, limit_px, {"limit": {"tif": "Ioc"}}, reduce_only=reduce_only)
+        res = self.exchange.order(sym, is_buy, sz_rounded, limit_px, {"limit": {"tif": "Ioc"}}, reduce_only=reduce_only)
         if res.get("status") == "ok":
             statuses = res.get("response", {}).get("data", {}).get("statuses", [])
             rejected_err = next((st["error"] for st in statuses if isinstance(st, dict) and "error" in st), None)
             if rejected_err:
-                logger.error(f"❌ 订单被撮合拒绝: {rejected_err}")
-                send_tg(f"⚠️ <b>Hyperliquid 订单未成交</b>: <code>{rejected_err}</code>")
+                logger.error(f"❌ {sym} 订单被撮合拒绝: {rejected_err}")
+                send_tg(f"⚠️ <b>Hyperliquid {sym} 订单未成交</b>: <code>{rejected_err}</code>")
                 return
             filled_info = next((st.get("filled") for st in statuses if isinstance(st, dict) and isinstance(st.get("filled"), dict)), None)
             fill_px = float(filled_info["avgPx"]) if filled_info and filled_info.get("avgPx") else mark_px
@@ -701,10 +895,11 @@ class AutonomousHedgedLPBot:
                 exec_mode=exec_mode,
                 fee_rate=0.00045,
                 saved_vs_taker_usd=0.0,
+                coin=sym,
             )
         else:
-            logger.error(f"❌ 下单失败: {res}")
-            send_tg(f"❌ <b>Hyperliquid 下单报错</b>: <code>{res}</code>")
+            logger.error(f"❌ {sym} 下单失败: {res}")
+            send_tg(f"❌ <b>Hyperliquid {sym} 下单报错</b>: <code>{res}</code>")
 
     def execute_hl_order(
         self,
@@ -715,11 +910,14 @@ class AutonomousHedgedLPBot:
         slippage_override: Optional[float] = None,
         prefer_maker: Optional[bool] = None,
         exec_reason: str = "NORMAL",
+        coin: str = "ETH",
     ) -> None:
-        sz_rounded = round_sz(sz, self.eth_sz_decimals)
+        sym = (coin or "ETH").upper()
+        sz_dec = self.coin_sz_decimals.get(sym, 5 if sym == "BTC" else 4)
+        sz_rounded = round_sz(sz, sz_dec)
         notional = sz_rounded * mark_px
         if notional < 10.5:
-            logger.info(f"下单金额 ${notional:.2f} 低于 Hyperliquid $10.5 安全门槛，跳过。")
+            logger.info(f"[{sym}] 下单金额 ${notional:.2f} 低于 Hyperliquid $10.5 安全门槛，跳过。")
             return
 
         slip = slippage_override if slippage_override is not None else self.max_slippage
@@ -732,7 +930,7 @@ class AutonomousHedgedLPBot:
 
         if self.dry_run:
             mode_lbl = "Maker ALO 优先" if use_maker else "IOC"
-            logger.info(f"[模拟 DRY_RUN · {mode_lbl}] 计划执行 {side_str}: {sz_rounded} ETH (~${notional:.2f})")
+            logger.info(f"[模拟 DRY_RUN · {mode_lbl}] 计划执行 {side_str}: {sz_rounded} {sym} (~${notional:.2f})")
             return
 
         if use_maker:
@@ -745,26 +943,26 @@ class AutonomousHedgedLPBot:
             for chase_round in range(3):
                 if remaining_sz * mark_px < 10.5:
                     break
-                l2_top = self.fetch_hl_l2_top("ETH")
+                l2_top = self.fetch_hl_l2_top(sym)
                 if not l2_top:
                     break
                 maker_px = compute_maker_alo_limit_px(
                     is_buy=is_buy,
                     best_bid=l2_top[0],
                     best_ask=l2_top[1],
-                    sz_decimals=self.eth_sz_decimals,
+                    sz_decimals=sz_dec,
                     passive_ticks=alo_reject_bump,
                 )
                 if not maker_px:
                     break
 
                 logger.info(
-                    f"🎯 挂出 Maker ALO 被动单 (第 {chase_round + 1} 轮, 退让={alo_reject_bump}tick): {side_str} {remaining_sz} ETH @ ${maker_px} "
+                    f"🎯 挂出 {sym} Maker ALO 被动单 (第 {chase_round + 1} 轮, 退让={alo_reject_bump}tick): {side_str} {remaining_sz} {sym} @ ${maker_px} "
                     f"(L2盘口 ${l2_top[0]:.2f}/${l2_top[1]:.2f})"
                 )
-                res = self.exchange.order("ETH", is_buy, remaining_sz, maker_px, {"limit": {"tif": "Alo"}}, reduce_only=reduce_only)
+                res = self.exchange.order(sym, is_buy, remaining_sz, maker_px, {"limit": {"tif": "Alo"}}, reduce_only=reduce_only)
                 if res.get("status") != "ok":
-                    logger.warning(f"ℹ️ ALO 请求异常 ({res.get('status')})，结束被动挂单尝试并检查回退 IOC。")
+                    logger.warning(f"ℹ️ {sym} ALO 请求异常 ({res.get('status')})，结束被动挂单尝试并检查回退 IOC。")
                     break
                 statuses = res.get("response", {}).get("data", {}).get("statuses", [])
                 rejected_err = next((st["error"] for st in statuses if isinstance(st, dict) and "error" in st), None)
@@ -773,11 +971,11 @@ class AutonomousHedgedLPBot:
                     if any(tok in err_low for tok in ("post only", "immediately match", "alo")) and chase_round < 2:
                         alo_reject_bump += 1
                         logger.info(
-                            f"ℹ️ ALO 被动挂单因盘口跳动被拒 ({rejected_err})，退让 +{alo_reject_bump} tick 重挂 Maker..."
+                            f"ℹ️ {sym} ALO 被动挂单因盘口跳动被拒 ({rejected_err})，退让 +{alo_reject_bump} tick 重挂 Maker..."
                         )
                         time.sleep(0.35)
                         continue
-                    logger.info(f"ℹ️ ALO 被动挂单被拒 ({rejected_err})，切换回 IOC 立即对齐。")
+                    logger.info(f"ℹ️ {sym} ALO 被动挂单被拒 ({rejected_err})，切换回 IOC 立即对齐。")
                     break
 
                 filled_st = next((st.get("filled") for st in statuses if isinstance(st, dict) and isinstance(st.get("filled"), dict)), None)
@@ -786,7 +984,7 @@ class AutonomousHedgedLPBot:
                     f_px = float(filled_st.get("avgPx") or maker_px)
                     weighted_maker_px = ((weighted_maker_px * total_maker_filled) + (f_px * f_sz)) / max(1e-9, total_maker_filled + f_sz)
                     total_maker_filled += f_sz
-                    remaining_sz = round_sz(max(0.0, sz_rounded - total_maker_filled), self.eth_sz_decimals)
+                    remaining_sz = round_sz(max(0.0, sz_rounded - total_maker_filled), sz_dec)
                     break
 
                 resting_st = next((st.get("resting") for st in statuses if isinstance(st, dict) and isinstance(st.get("resting"), dict)), None)
@@ -796,11 +994,10 @@ class AutonomousHedgedLPBot:
                 oid = int(resting_st["oid"])
                 time.sleep(half_wait)
 
-                # 查询挂单最新状态，若未全成则撤单并检查累计成交（绝不把超时空响应误算为成交）
                 try:
-                    self.exchange.cancel("ETH", oid)
+                    self.exchange.cancel(sym, oid)
                 except Exception as cancel_err:
-                    logger.debug(f"撤单 ALO #{oid} 提示（可能已成交）: {cancel_err}")
+                    logger.debug(f"撤单 {sym} ALO #{oid} 提示（可能已成交）: {cancel_err}")
 
                 st_info = self.query_hl_order_status(oid)
                 if not st_info:
@@ -816,7 +1013,7 @@ class AutonomousHedgedLPBot:
                 if filled_delta > 0:
                     weighted_maker_px = ((weighted_maker_px * total_maker_filled) + (avg_px_q * filled_delta)) / max(1e-9, total_maker_filled + filled_delta)
                     total_maker_filled += filled_delta
-                    remaining_sz = round_sz(max(0.0, sz_rounded - total_maker_filled), self.eth_sz_decimals)
+                    remaining_sz = round_sz(max(0.0, sz_rounded - total_maker_filled), sz_dec)
                 else:
                     alo_reject_bump = max(0, alo_reject_bump - 1)
 
@@ -825,7 +1022,6 @@ class AutonomousHedgedLPBot:
 
             if total_maker_filled > 0:
                 maker_notional = total_maker_filled * weighted_maker_px
-                # Hyperliquid ALO (0.015% Maker vs 0.045% Taker) 至少节省 0.030% 费率 + 半点差
                 saved_usd = maker_notional * 0.00030
                 self._record_hl_fill(
                     is_buy=is_buy,
@@ -835,6 +1031,7 @@ class AutonomousHedgedLPBot:
                     exec_mode="MAKER_ALO",
                     fee_rate=0.00015,
                     saved_vs_taker_usd=saved_usd,
+                    coin=sym,
                 )
 
             if remaining_sz * mark_px >= 10.5:
@@ -845,6 +1042,7 @@ class AutonomousHedgedLPBot:
                     reduce_only=reduce_only,
                     slip=slip,
                     exec_mode="IOC_FALLBACK",
+                    coin=sym,
                 )
             return
 
@@ -855,6 +1053,7 @@ class AutonomousHedgedLPBot:
             reduce_only=reduce_only,
             slip=slip,
             exec_mode=exec_reason if exec_reason in ("EMERGENCY_FAST", "RECENTER_ALIGN") else "IOC_TIF",
+            coin=sym,
         )
 
     def inspect_stable_pool(self) -> Dict[str, Any]:
@@ -887,19 +1086,6 @@ class AutonomousHedgedLPBot:
 
     def recenter_range(self, trigger_source: str = "自动巡检触发") -> None:
         """全自动重置到新台阶：撤出旧 LP -> 外部预言机护航换币 -> 按波动率+趋势偏度+资金费率护栏重开新区间 -> 更新 .env -> 对齐 HL 空单"""
-        hl = self.get_hl_eth_state()
-        range_bounds = fetch_adaptive_eth_range_bounds(
-            self.eth_range_cfg,
-            profile=self.eth_range_profile,
-            annual_funding_pct=hl["annual_funding"] * 100.0,
-            funding_guard_enabled=self.eth_range_funding_guard,
-        )
-        eth_range_pct = float(range_bounds["sym_pct"])
-        lower_pct = float(range_bounds["lower_pct"])
-        upper_pct = float(range_bounds["upper_pct"])
-        eth_range_reason = str(range_bounds["reason"])
-        trend_bias = str(range_bounds.get("trend_bias") or "NEUTRAL")
-        logger.info(f"🔄 正在执行【ETH LP 重置到新台阶】({trigger_source} | {eth_range_reason})...")
         if self.eth_usdc_nft_id <= 0:
             raise RuntimeError("未配置 ETH_USDC_NFT_ID，无法重置")
         if not self.arb_account and not self.dry_run:
@@ -907,52 +1093,96 @@ class AutonomousHedgedLPBot:
 
         old_nft_id = self.eth_usdc_nft_id
         old_lp = get_uniswap_position_details(self.w3, old_nft_id)
-        old_eth_amt = old_lp["amount0"] if old_lp["token0"] == ARB_WETH else old_lp["amount1"]
-        old_usdc_amt = old_lp["amount1"] if old_lp["token0"] == ARB_WETH else old_lp["amount0"]
-        old_fees_eth = old_lp["unclaimed_fees0"] if old_lp["token0"] == ARB_WETH else old_lp["unclaimed_fees1"]
-        old_fees_usdc = old_lp["unclaimed_fees1"] if old_lp["token0"] == ARB_WETH else old_lp["unclaimed_fees0"]
-        collected_fees_usd = old_fees_eth * hl["mark_px"] + old_fees_usdc
-        old_val_usd = old_eth_amt * hl["mark_px"] + old_usdc_amt
+        hl = self.get_hl_eth_state()
+        eth_mark = float(hl["mark_px"])
+        btc_mark = float(hl.get("btc_mark_px", 0.0) or 0.0)
+        old_m = extract_lp_pool_metrics(old_lp, eth_mark_px=eth_mark, btc_mark_px=btc_mark)
+        active_pair_id = str(old_m["pair_id"])
+        pool_spec = get_lp_pool_spec(active_pair_id)
+        is_dual = bool(pool_spec["is_dual_volatile"])
+        base_coin = str(pool_spec["base_coin"])
+
+        pos_map = hl.get("positions") or {}
+        if is_dual:
+            ann_fund_pct = (
+                float(pos_map.get("BTC", {}).get("annual_funding", 0.0))
+                + float(pos_map.get("ETH", {}).get("annual_funding", 0.0))
+            ) * 50.0
+        else:
+            ann_fund_pct = float(pos_map.get(base_coin, {}).get("annual_funding", hl["annual_funding"])) * 100.0
+
+        range_bounds = fetch_adaptive_eth_range_bounds(
+            self.eth_range_cfg,
+            profile=self.eth_range_profile,
+            annual_funding_pct=ann_fund_pct,
+            funding_guard_enabled=self.eth_range_funding_guard,
+            pool_pair=active_pair_id,
+        )
+        eth_range_pct = float(range_bounds["sym_pct"])
+        lower_pct = float(range_bounds["lower_pct"])
+        upper_pct = float(range_bounds["upper_pct"])
+        eth_range_reason = str(range_bounds["reason"])
+        trend_bias = str(range_bounds.get("trend_bias") or "NEUTRAL")
+        logger.info(f"🔄 正在执行【{pool_spec['label']} LP 重置到新台阶】({trigger_source} | {eth_range_reason})...")
+
+        collected_fees_usd = float(old_m["fees_usd"])
+        old_val_usd = float(old_m["lp_value_usd"])
         arb_eth_before = (
             self.w3.eth.get_balance(self.arb_account.address) / 1e18
             if (self.arb_account and not self.dry_run)
             else 0.0
         )
 
-        if self.arb_account and not self.dry_run:
-            weth_before, _ = get_erc20_balance(self.w3, ARB_WETH, self.arb_account.address)
-            usdc_before, _ = get_erc20_balance(self.w3, ARB_USDC, self.arb_account.address)
-            close_and_collect_position(self.w3, self.arb_account, old_nft_id, dry_run=False)
-            weth_after, _ = get_erc20_balance(self.w3, ARB_WETH, self.arb_account.address)
-            usdc_after, _ = get_erc20_balance(self.w3, ARB_USDC, self.arb_account.address)
-            pos_weth_raw = max(0, weth_after - weth_before)
-            pos_usdc_raw = max(0, usdc_after - usdc_before)
-        else:
-            pos_weth_raw = 0
-            pos_usdc_raw = 0
-
-        pool = get_pool_state(self.w3, ARB_WETH, ARB_USDC, 500)
+        token_a = ARB_WBTC if base_coin == "BTC" else ARB_WETH
+        token_b = ARB_WETH if is_dual else ARB_USDC
+        pool = get_pool_state(self.w3, token_a, token_b, 500)
         tick_l, tick_u = compute_ticks_for_asymmetric_range(pool["current_tick"], pool["tick_spacing"], lower_pct, upper_pct)
-        frac_weth = compute_optimal_token0_value_fraction(pool["sqrt_p"], tick_l, tick_u)
+        frac_0 = compute_optimal_token0_value_fraction(pool["sqrt_p"], tick_l, tick_u)
+
+        base_usd_px = btc_mark if base_coin == "BTC" else eth_mark
+        quote_usd_px = eth_mark if is_dual else 1.0
+
+        if self.arb_account and not self.dry_run:
+            t0_before, _ = get_erc20_balance(self.w3, pool["token0"], self.arb_account.address)
+            t1_before, _ = get_erc20_balance(self.w3, pool["token1"], self.arb_account.address)
+            close_and_collect_position(self.w3, self.arb_account, old_nft_id, dry_run=False)
+            t0_after, _ = get_erc20_balance(self.w3, pool["token0"], self.arb_account.address)
+            t1_after, _ = get_erc20_balance(self.w3, pool["token1"], self.arb_account.address)
+            pos_0_raw = max(0, t0_after - t0_before)
+            pos_1_raw = max(0, t1_after - t1_before)
+        else:
+            pos_0_raw = 0
+            pos_1_raw = 0
 
         swap_notional_usd = 0.0
         swap_slippage_usd = 0.0
         gas_used_eth = 0.0
         gas_cost_usd = 0.0
+        new_targets: Dict[str, float] = {"BTC": 0.0, "ETH": 0.0}
 
         if self.dry_run:
             logger.info(
-                f"[DRY_RUN] 将以当前市价 ${pool['price_1_per_0']:.2f} 重置 -{lower_pct*100:.1f}%/+{upper_pct*100:.1f}% ({trend_bias}) 区间 [{tick_l}, {tick_u}]，目标 WETH 比例 {frac_weth*100:.1f}%"
+                f"[DRY_RUN] 将以当前池价 {pool['price_1_per_0']:.4g} 重置 {pool_spec['label']} -{lower_pct*100:.1f}%/+{upper_pct*100:.1f}% ({trend_bias}) 区间 [{tick_l}, {tick_u}]，目标 token0 比例 {frac_0*100:.1f}%"
             )
             new_nft_id = old_nft_id
-            new_eth_amt = (old_val_usd * frac_weth) / pool["price_1_per_0"]
+            val0_usd = old_val_usd * frac_0
+            val1_usd = old_val_usd * (1.0 - frac_0)
+            if is_dual:
+                new_targets = {
+                    "BTC": (val0_usd / btc_mark) if btc_mark > 0 else 0.0,
+                    "ETH": (val1_usd / eth_mark) if eth_mark > 0 else 0.0,
+                }
+            elif base_coin == "BTC":
+                new_targets = {"BTC": (val0_usd / btc_mark) if btc_mark > 0 else 0.0, "ETH": 0.0}
+            else:
+                new_targets = {"BTC": 0.0, "ETH": (val0_usd / eth_mark) if eth_mark > 0 else 0.0}
             new_px_low = pool["price_1_per_0"] * (1 - lower_pct)
             new_px_high = pool["price_1_per_0"] * (1 + upper_pct)
         else:
-            weth_val_usd = (pos_weth_raw / 1e18) * pool["price_1_per_0"]
-            usdc_val_usd = pos_usdc_raw / 1e6
-            total_usd = weth_val_usd + usdc_val_usd
-            target_weth_usd = total_usd * frac_weth
+            v0_usd = (pos_0_raw / (10 ** pool["dec0"])) * base_usd_px
+            v1_usd = (pos_1_raw / (10 ** pool["dec1"])) * quote_usd_px
+            total_usd = v0_usd + v1_usd
+            target_0_usd = total_usd * frac_0
 
             def _swap_with_emergency_slip(token_in: str, token_out: str, amt_raw: int) -> int:
                 try:
@@ -965,7 +1195,8 @@ class AutonomousHedgedLPBot:
                         amt_raw,
                         self.max_slippage,
                         dry_run=False,
-                        external_ref_eth_usd=hl["mark_px"],
+                        external_ref_eth_usd=eth_mark,
+                        external_ref_btc_usd=btc_mark,
                     )
                 except Exception as first_err:
                     emergency_slip = min(0.025, max(self.max_slippage * 3.0, 0.015))
@@ -979,31 +1210,32 @@ class AutonomousHedgedLPBot:
                         amt_raw,
                         emergency_slip,
                         dry_run=False,
-                        external_ref_eth_usd=hl["mark_px"],
+                        external_ref_eth_usd=eth_mark,
+                        external_ref_btc_usd=btc_mark,
                     )
 
             try:
-                if weth_val_usd < target_weth_usd - 2.0:
-                    swap_usdc_raw = min(pos_usdc_raw, int((target_weth_usd - weth_val_usd) * 1e6))
-                    swap_notional_usd = swap_usdc_raw / 1e6
-                    got_weth = _swap_with_emergency_slip(ARB_USDC, ARB_WETH, swap_usdc_raw)
-                    post_swap_pool = get_pool_state(self.w3, ARB_WETH, ARB_USDC, 500)
-                    got_weth_usd = (got_weth / 1e18) * post_swap_pool["price_1_per_0"]
-                    swap_slippage_usd = max(swap_notional_usd * 0.0005, swap_notional_usd - got_weth_usd)
-                    pos_usdc_raw -= swap_usdc_raw
-                    pos_weth_raw += got_weth
-                elif weth_val_usd > target_weth_usd + 2.0:
-                    swap_weth_raw = min(pos_weth_raw, int(((weth_val_usd - target_weth_usd) / pool["price_1_per_0"]) * 1e18))
-                    swap_notional_usd = (swap_weth_raw / 1e18) * pool["price_1_per_0"]
-                    got_usdc = _swap_with_emergency_slip(ARB_WETH, ARB_USDC, swap_weth_raw)
-                    post_swap_pool = get_pool_state(self.w3, ARB_WETH, ARB_USDC, 500)
-                    swap_in_post_usd = (swap_weth_raw / 1e18) * post_swap_pool["price_1_per_0"]
-                    swap_slippage_usd = max(swap_notional_usd * 0.0005, swap_in_post_usd - (got_usdc / 1e6))
-                    pos_weth_raw -= swap_weth_raw
-                    pos_usdc_raw += got_usdc
+                if v0_usd < target_0_usd - 2.0 and quote_usd_px > 0:
+                    need_1_usd = target_0_usd - v0_usd
+                    sw1_raw = min(pos_1_raw, int((need_1_usd / quote_usd_px) * (10 ** pool["dec1"])))
+                    swap_notional_usd = (sw1_raw / (10 ** pool["dec1"])) * quote_usd_px
+                    got0 = _swap_with_emergency_slip(pool["token1"], pool["token0"], sw1_raw)
+                    got0_usd = (got0 / (10 ** pool["dec0"])) * base_usd_px
+                    swap_slippage_usd = max(swap_notional_usd * 0.0005, swap_notional_usd - got0_usd)
+                    pos_1_raw -= sw1_raw
+                    pos_0_raw += got0
+                elif v0_usd > target_0_usd + 2.0 and base_usd_px > 0:
+                    need_0_usd = v0_usd - target_0_usd
+                    sw0_raw = min(pos_0_raw, int((need_0_usd / base_usd_px) * (10 ** pool["dec0"])))
+                    swap_notional_usd = (sw0_raw / (10 ** pool["dec0"])) * base_usd_px
+                    got1 = _swap_with_emergency_slip(pool["token0"], pool["token1"], sw0_raw)
+                    got1_usd = (got1 / (10 ** pool["dec1"])) * quote_usd_px
+                    swap_slippage_usd = max(swap_notional_usd * 0.0005, swap_notional_usd - got1_usd)
+                    pos_0_raw -= sw0_raw
+                    pos_1_raw += got1
 
                 new_nft_id = mint_v3_position(
-                    self.w3, self.arb_account, pool["token0"], pool["token1"], 500, tick_l, tick_u, pos_weth_raw, pos_usdc_raw, dry_run=False
+                    self.w3, self.arb_account, pool["token0"], pool["token1"], 500, tick_l, tick_u, pos_0_raw, pos_1_raw, dry_run=False
                 )
             except Exception as recenter_err:
                 try:
@@ -1012,17 +1244,21 @@ class AutonomousHedgedLPBot:
                         logger.error("🚨 检测到旧 LP 已撤出但新池重铸中断！正在自动清零旧 NFT 记录并平掉 HL 空单防裸风险...")
                         update_env_file({"ETH_USDC_NFT_ID": ""})
                         self.eth_usdc_nft_id = 0
-                        if abs(hl["eth_szi"]) * hl["mark_px"] >= 10.5:
-                            is_buy_orphan = hl["eth_szi"] < 0
-                            self.execute_hl_order(
-                                is_buy_orphan,
-                                abs(hl["eth_szi"]),
-                                hl["mark_px"],
-                                reduce_only=True,
-                                slippage_override=0.02,
-                                prefer_maker=False,
-                                exec_reason="ORPHAN_CLEANUP",
-                            )
+                        for sym in ("BTC", "ETH"):
+                            sym_p = pos_map.get(sym) or {}
+                            sym_szi = float(sym_p.get("szi", 0.0) or 0.0)
+                            sym_px = float(sym_p.get("mark_px", 0.0) or (btc_mark if sym == "BTC" else eth_mark))
+                            if abs(sym_szi) * sym_px >= 10.5:
+                                self.execute_hl_order(
+                                    sym_szi < 0,
+                                    abs(sym_szi),
+                                    sym_px,
+                                    reduce_only=True,
+                                    slippage_override=0.02,
+                                    prefer_maker=False,
+                                    exec_reason="ORPHAN_CLEANUP",
+                                    coin=sym,
+                                )
                         send_tg(
                             f"🚨 <b>重开区间中断应急保护已触发</b>\n"
                             f"旧 LP 已撤出且重铸异常: <code>{str(recenter_err)[:160]}</code>\n"
@@ -1035,47 +1271,54 @@ class AutonomousHedgedLPBot:
             update_env_file({"ETH_USDC_NFT_ID": str(new_nft_id)})
             self.eth_usdc_nft_id = new_nft_id
             new_lp = get_uniswap_position_details(self.w3, new_nft_id)
-            new_eth_amt = new_lp["amount0"] if new_lp["token0"] == ARB_WETH else new_lp["amount1"]
-            new_px_low = new_lp["price_lower"]
-            new_px_high = new_lp["price_upper"]
+            new_m = extract_lp_pool_metrics(new_lp, eth_mark_px=eth_mark, btc_mark_px=btc_mark)
+            new_targets = new_m["target_shorts"]
+            new_px_low = float(new_m["price_lower"])
+            new_px_high = float(new_m["price_upper"])
             arb_eth_after = self.w3.eth.get_balance(self.arb_account.address) / 1e18
             gas_used_eth = max(0.0, arb_eth_before - arb_eth_after)
-            gas_cost_usd = gas_used_eth * hl["mark_px"]
+            gas_cost_usd = gas_used_eth * eth_mark
 
-        try:
-            if not self.dry_run:
-                self.exchange.update_leverage(self.hl_cross_leverage, "ETH", is_cross=True)
-        except Exception:
-            pass
+        self.ensure_hl_cross_leverage(hl, coins=tuple(pool_spec["hedge_coins"]))
 
-        delta_eth = (-new_eth_amt) - hl["eth_szi"]
         hl_align_notional = 0.0
         hl_align_slip = 0.0
-        if abs(delta_eth) * hl["mark_px"] >= 10.5:
-            hl_align_notional = abs(delta_eth) * hl["mark_px"]
-            hl_align_slip = hl_align_notional * 0.00045
-            is_buy = delta_eth > 0
-            self.execute_hl_order(
-                is_buy,
-                abs(delta_eth),
-                hl["mark_px"],
-                reduce_only=is_buy,
-                slippage_override=0.012,
-                prefer_maker=False,
-                exec_reason="RECENTER_ALIGN",
-            )
+        for sym in ("BTC", "ETH"):
+            target_amt = float(new_targets.get(sym, 0.0) or 0.0)
+            cur_szi = float((pos_map.get(sym) or {}).get("szi", 0.0) or 0.0)
+            sym_px = float((pos_map.get(sym) or {}).get("mark_px", 0.0) or (btc_mark if sym == "BTC" else eth_mark))
+            delta_sym = (-target_amt) - cur_szi
+            leg_usd = abs(delta_sym) * sym_px
+            if leg_usd >= 10.5:
+                hl_align_notional += leg_usd
+                hl_align_slip += leg_usd * 0.00045
+                is_buy = delta_sym > 0
+                reduce_only = (cur_szi < 0) if is_buy else False
+                trade_sz = min(delta_sym, abs(cur_szi)) if (is_buy and reduce_only) else abs(delta_sym)
+                self.execute_hl_order(
+                    is_buy,
+                    trade_sz,
+                    sym_px,
+                    reduce_only=reduce_only,
+                    slippage_override=0.012,
+                    prefer_maker=False,
+                    exec_reason="RECENTER_ALIGN",
+                    coin=sym,
+                )
 
         total_slippage_usd = swap_slippage_usd + hl_align_slip
         total_wear_usd = gas_cost_usd + total_slippage_usd
+        px_decimals = 2 if is_dual else 0
         if not self.dry_run:
             logger.info(
-                f"📊 [重开结算] NFT #{old_nft_id}->#{new_nft_id} | 领取手续费=${collected_fees_usd:.4f} | "
+                f"📊 [重开结算 · {pool_spec['label']}] NFT #{old_nft_id}->#{new_nft_id} | 领取手续费=${collected_fees_usd:.4f} | "
                 f"换币规模=${swap_notional_usd:.2f} | 滑点与池费磨损=${total_slippage_usd:.4f} | "
                 f"Gas磨损=${gas_cost_usd:.4f} ({gas_used_eth:.6f} ETH) | 合计磨损=${total_wear_usd:.4f} | "
-                f"新区间=[${new_px_low:.0f}, ${new_px_high:.0f}] ({trend_bias})"
+                f"新区间=[{new_px_low:.{px_decimals}f}, {new_px_high:.{px_decimals}f}] ({trend_bias})"
             )
             append_bot_event({
                 "type": "eth_recenter",
+                "pool_pair": active_pair_id,
                 "trigger_source": trigger_source,
                 "old_nft_id": old_nft_id,
                 "new_nft_id": new_nft_id,
@@ -1086,8 +1329,8 @@ class AutonomousHedgedLPBot:
                 "gas_eth": round(gas_used_eth, 6),
                 "gas_usd": round(gas_cost_usd, 4),
                 "total_wear_usd": round(total_wear_usd, 4),
-                "price_lower": round(new_px_low, 2),
-                "price_upper": round(new_px_high, 2),
+                "price_lower": round(new_px_low, 4 if is_dual else 2),
+                "price_upper": round(new_px_high, 4 if is_dual else 2),
                 "lower_pct": round(lower_pct * 100, 2),
                 "upper_pct": round(upper_pct * 100, 2),
                 "trend_bias": trend_bias,
@@ -1105,10 +1348,10 @@ class AutonomousHedgedLPBot:
         self.was_in_range = True
 
         send_tg(
-            f"✅ <b>ETH LP 已全自动重开新区间</b> ({trigger_source})\n"
+            f"✅ <b>{pool_spec['label']} LP 已全自动重开新区间</b> ({trigger_source})\n"
             f"新 NFT ID: <code>{new_nft_id}</code>\n"
             f"区间策略: {eth_range_reason}\n"
-            f"新价格范围: [${new_px_low:.0f}, ${new_px_high:.0f}] (现价 ${pool['price_1_per_0']:.2f})\n"
+            f"新区间范围: [{new_px_low:.{px_decimals}f}, {new_px_high:.{px_decimals}f}] (现价 {pool['price_1_per_0']:.4g})\n"
             f"本次领取手续费: ${collected_fees_usd:.2f} | 预估综合磨损: ${total_wear_usd:.2f} (Gas ${gas_cost_usd:.2f})"
         )
 
@@ -1253,67 +1496,109 @@ class AutonomousHedgedLPBot:
         if lp["liquidity"] == 0:
             try:
                 hl_orphan = self.get_hl_eth_state()
-                if abs(hl_orphan["eth_szi"]) * hl_orphan["mark_px"] >= 10.5:
-                    is_buy_orphan = hl_orphan["eth_szi"] < 0
-                    logger.warning(
-                        f"🚨 检测到 LP #{self.eth_usdc_nft_id} 流动性已为 0 但 Hyperliquid 仍残留仓位 {hl_orphan['eth_szi']:.4f} ETH，自动平仓清零！"
-                    )
-                    self.execute_hl_order(
-                        is_buy_orphan,
-                        abs(hl_orphan["eth_szi"]),
-                        hl_orphan["mark_px"],
-                        reduce_only=True,
-                        slippage_override=0.02,
-                        prefer_maker=False,
-                        exec_reason="ORPHAN_CLEANUP",
-                    )
+                pos_map_o = hl_orphan.get("positions") or {}
+                for sym in ("BTC", "ETH"):
+                    szi_o = float((pos_map_o.get(sym) or {}).get("szi", 0.0) or 0.0)
+                    px_o = float((pos_map_o.get(sym) or {}).get("mark_px", 0.0) or (hl_orphan.get("btc_mark_px") if sym == "BTC" else hl_orphan["mark_px"]))
+                    if abs(szi_o) * px_o >= 10.5:
+                        logger.warning(
+                            f"🚨 检测到 LP #{self.eth_usdc_nft_id} 流动性已为 0 但 Hyperliquid 仍残留仓位 {szi_o:.5f} {sym}，自动平仓清零！"
+                        )
+                        self.execute_hl_order(
+                            szi_o < 0,
+                            abs(szi_o),
+                            px_o,
+                            reduce_only=True,
+                            slippage_override=0.02,
+                            prefer_maker=False,
+                            exec_reason="ORPHAN_CLEANUP",
+                            coin=sym,
+                        )
             except Exception as orphan_err:
                 logger.warning(f"检查/清理残留 HL 仓位时提示: {orphan_err}")
-            self.rate_limited_alert("lp_empty", "ℹ️ 检测到 ETH/USDC LP 流动性为 0（已撤池），对冲停止。", 3600)
+            self.rate_limited_alert("lp_empty", "ℹ️ 检测到主策略 LP 流动性为 0（已撤池），对冲停止。", 3600)
             return
 
-        if lp["token0"] == ARB_WETH:
-            lp_eth_amt = lp["amount0"]
-            lp_usdc_amt = lp["amount1"]
-            uni_eth_px = lp["price_1_per_0"]
-            price_lower = lp["price_lower"]
-            price_upper = lp["price_upper"]
-            fees_eth = lp["unclaimed_fees0"]
-            fees_usdc = lp["unclaimed_fees1"]
-        elif lp["token1"] == ARB_WETH:
-            lp_eth_amt = lp["amount1"]
-            lp_usdc_amt = lp["amount0"]
-            uni_eth_px = 1.0 / lp["price_1_per_0"]
-            price_lower = 1.0 / lp["price_upper"]
-            price_upper = 1.0 / lp["price_lower"]
-            fees_eth = lp["unclaimed_fees1"]
-            fees_usdc = lp["unclaimed_fees0"]
-        else:
-            raise RuntimeError("指定的 NFT Token ID 不是 ETH 交易对！")
-
         hl = self.get_hl_eth_state()
+        eth_mark = float(hl["mark_px"])
+        btc_mark = float(hl.get("btc_mark_px", 0.0) or 0.0)
+        lp_m = extract_lp_pool_metrics(lp, eth_mark_px=eth_mark, btc_mark_px=btc_mark)
+        active_pair_id = str(lp_m["pair_id"])
+        pool_spec = get_lp_pool_spec(active_pair_id)
+        is_dual = bool(lp_m["is_dual_volatile"])
+        hedge_coins = tuple(lp_m["hedge_coins"])
+        is_high_eff = (self.lp_capital_efficiency == "high") or is_dual
+        max_lev_cap = 3.6 if is_high_eff else 2.6
+        warn_lev_cap = 3.1 if is_high_eff else 2.2
+
+        expected_fund_filter = "" if is_dual else hedge_coins[0]
+        if self._last_user_funding_filter != expected_fund_filter:
+            self._last_user_funding_fetch_ts = 0.0
+            hl = self.get_hl_eth_state(funding_coin=expected_fund_filter)
         target_cross_lev, hl_lev_reason = compute_adaptive_hl_cross_leverage(
             self.hl_cross_leverage_cfg,
             hedged_pct=self.alloc_hedged_pct,
             margin_pct=self.alloc_hl_margin_pct,
             notional_leverage=float(hl["notional_leverage"]),
+            is_dual_volatile=is_dual,
         )
         if target_cross_lev != self.hl_cross_leverage:
             self.hl_cross_leverage = target_cross_lev
             self._hl_lev_synced = False
-        if self.ensure_hl_cross_leverage(hl):
-            hl = self.get_hl_eth_state()
-        target_szi = -lp_eth_amt
-        current_szi = hl["eth_szi"]
-        delta_eth = target_szi - current_szi
-        delta_usd = abs(delta_eth) * hl["mark_px"]
-        lp_val = lp_eth_amt * hl["mark_px"] + lp_usdc_amt
-        eth_lp_fees_usd = fees_eth * hl["mark_px"] + fees_usdc
+        if self.ensure_hl_cross_leverage(hl, coins=hedge_coins):
+            hl = self.get_hl_eth_state(funding_coin="" if is_dual else hedge_coins[0])
+            eth_mark = float(hl["mark_px"])
+            btc_mark = float(hl.get("btc_mark_px", 0.0) or 0.0)
+            lp_m = extract_lp_pool_metrics(lp, eth_mark_px=eth_mark, btc_mark_px=btc_mark)
+
+        lp_btc_amt = float(lp_m["btc_amt"])
+        lp_eth_amt = float(lp_m["eth_amt"])
+        lp_usdc_amt = float(lp_m["usdc_amt"])
+        uni_disp_px = float(lp_m["uni_price_display"])
+        ext_ref_disp = float(lp_m["ext_ref_display"])
+        price_lower = float(lp_m["price_lower"])
+        price_upper = float(lp_m["price_upper"])
+        fees_btc = float(lp_m["fees_btc"])
+        fees_eth = float(lp_m["fees_eth"])
+        fees_usdc = float(lp_m["fees_usdc"])
+        lp_val = float(lp_m["lp_value_usd"])
+        eth_lp_fees_usd = float(lp_m["fees_usd"])
+        target_shorts = lp_m["target_shorts"]
+
+        pos_map = hl["positions"]
+        cur_eth_szi = float(pos_map["ETH"]["szi"])
+        cur_btc_szi = float(pos_map["BTC"]["szi"])
+        delta_eth = (-float(target_shorts.get("ETH", 0.0))) - cur_eth_szi
+        delta_btc = (-float(target_shorts.get("BTC", 0.0))) - cur_btc_szi
+        delta_eth_usd = abs(delta_eth) * eth_mark
+        delta_btc_usd = abs(delta_btc) * btc_mark
+
+        # 若杠铃进攻腿恰好复用当前 LP 对冲币种（通常推荐使用 SOL/PAXG/HYPE），避免被现金牛误认作零星孤儿仓
+        bb_coin = self.barbell_coin
+        bb_shares_lp = self.barbell_enabled and (bb_coin in hedge_coins)
+
+        if is_dual:
+            delta_usd = delta_btc_usd + delta_eth_usd
+            active_leg_specs = [
+                ("BTC", delta_btc, cur_btc_szi, btc_mark),
+                ("ETH", delta_eth, cur_eth_szi, eth_mark),
+            ]
+        elif pool_spec["base_coin"] == "BTC":
+            delta_usd = delta_btc_usd
+            active_leg_specs = [("BTC", delta_btc, cur_btc_szi, btc_mark)]
+            if abs(cur_eth_szi) * eth_mark >= 10.5 and not (self.barbell_enabled and bb_coin == "ETH"):
+                active_leg_specs.append(("ETH", delta_eth, cur_eth_szi, eth_mark))
+        else:
+            delta_usd = delta_eth_usd
+            active_leg_specs = [("ETH", delta_eth, cur_eth_szi, eth_mark)]
+            if abs(cur_btc_szi) * btc_mark >= 10.5 and not (self.barbell_enabled and bb_coin == "BTC"):
+                active_leg_specs.append(("BTC", delta_btc, cur_btc_szi, btc_mark))
 
         arb_gas_eth = 0.0
         arb_idle_usdc = 0.0
         arb_idle_usdt = 0.0
         arb_idle_weth = 0.0
+        arb_idle_wbtc = 0.0
         if self.arb_account:
             arb_gas_eth = self.w3.eth.get_balance(self.arb_account.address) / 1e18
             idle_usdc_raw, usdc_dec = get_erc20_balance(self.w3, ARB_USDC, self.arb_account.address)
@@ -1322,7 +1607,9 @@ class AutonomousHedgedLPBot:
             arb_idle_usdt = idle_usdt_raw / (10 ** usdt_dec)
             idle_weth_raw, weth_dec = get_erc20_balance(self.w3, ARB_WETH, self.arb_account.address)
             arb_idle_weth = idle_weth_raw / (10 ** weth_dec)
-            arb_gas_usd = arb_gas_eth * hl["mark_px"]
+            idle_wbtc_raw, wbtc_dec = get_erc20_balance(self.w3, ARB_WBTC, self.arb_account.address)
+            arb_idle_wbtc = idle_wbtc_raw / (10 ** wbtc_dec)
+            arb_gas_usd = arb_gas_eth * eth_mark
             if self.auto_gas_topup and not self.dry_run and arb_gas_eth >= 0.00008 and arb_gas_usd < self.gas_min_usd:
                 now_gas_ts = time.time()
                 if (now_gas_ts - self.last_gas_topup_ts) >= 3600 and (hl["margin_ratio"] < 0.65 or arb_gas_usd < 2.5) and arb_idle_usdc >= 12.0:
@@ -1330,7 +1617,7 @@ class AutonomousHedgedLPBot:
                         spent_usdc = ensure_arbitrum_gas_eth(
                             self.w3,
                             self.arb_account,
-                            hl["mark_px"],
+                            eth_mark,
                             gas_min_usd=self.gas_min_usd,
                             gas_target_usd=self.gas_target_usd,
                             min_keep_usdc=8.0,
@@ -1346,7 +1633,7 @@ class AutonomousHedgedLPBot:
                                 update_env_file({"INITIAL_CAPITAL_USD": f"{self.initial_capital_usd:.2f}"})
                             send_tg(
                                 f"⛽ <b>Arbitrum ETH Gas 已全自动补充</b>\n"
-                                f"自动将 <code>${spent_usdc:.2f} USDC</code> 换为原生 ETH，当前 Gas 余额约 ${arb_gas_eth * hl['mark_px']:.2f}"
+                                f"自动将 <code>${spent_usdc:.2f} USDC</code> 换为原生 ETH，当前 Gas 余额约 ${arb_gas_eth * eth_mark:.2f}"
                             )
                     except Exception as gas_err:
                         logger.warning(f"⚠️ 24h 自动补充 Gas 异常: {gas_err}")
@@ -1357,7 +1644,7 @@ class AutonomousHedgedLPBot:
                     14400,
                 )
 
-        arb_idle_total_usd = arb_idle_usdc + arb_idle_usdt + arb_idle_weth * hl["mark_px"]
+        arb_idle_total_usd = arb_idle_usdc + arb_idle_usdt + arb_idle_weth * eth_mark + arb_idle_wbtc * btc_mark
         stable_state = self.inspect_stable_pool()
         stable_val_usd = float(stable_state.get("value_usd", 0.0))
         stable_fees_usd = float(stable_state.get("unclaimed_fees_usd", 0.0))
@@ -1387,25 +1674,52 @@ class AutonomousHedgedLPBot:
             annual_funding_pct=hl["annual_funding"] * 100.0,
         )
 
+        if is_dual:
+            lp_desc = f"{lp_btc_amt:.5f} BTC + {lp_eth_amt:.4f} ETH"
+            range_desc = f"[{price_lower:.3f}, {price_upper:.3f}] BTC/ETH"
+            short_desc = f"{cur_btc_szi:.5f} BTC / {cur_eth_szi:.4f} ETH"
+            bias_desc = f"{delta_btc:+.5f} BTC / {delta_eth:+.4f} ETH (${delta_usd:.2f}"
+        elif pool_spec["base_coin"] == "BTC":
+            lp_desc = f"{lp_btc_amt:.5f} BTC + {lp_usdc_amt:.2f} USDC"
+            range_desc = f"[${price_lower:.0f}, ${price_upper:.0f}]"
+            short_desc = f"{cur_btc_szi:.5f} BTC"
+            bias_desc = f"{delta_btc:+.5f} BTC (${delta_usd:.2f}"
+        else:
+            lp_desc = f"{lp_eth_amt:.4f} ETH + {lp_usdc_amt:.2f} USDC"
+            range_desc = f"[${price_lower:.0f}, ${price_upper:.0f}]"
+            short_desc = f"{cur_eth_szi:.4f} ETH"
+            bias_desc = f"{delta_eth:+.4f} ETH (${delta_usd:.2f}"
+
         logger.info(
-            f"[巡检] 总资产=${total_portfolio_usd:.2f} (净盈亏 {net_pnl_usd:+.2f} / {net_pnl_pct:+.2f}%) | "
-            f"LP={lp_eth_amt:.4f} ETH + {lp_usdc_amt:.2f} USDC (InRange={lp['in_range']}, "
-            f"区间=[${price_lower:.0f}, ${price_upper:.0f}]) | "
-            f"HL空单={current_szi:.4f} ETH (净值=${hl['account_val']:.2f}, 保证金={hl['margin_ratio']*100:.1f}%) | "
-            f"偏差={delta_eth:+.4f} ETH (${delta_usd:.2f}, 阈值=${effective_threshold:.2f})"
+            f"[巡检 · {pool_spec['label']}] 总资产=${total_portfolio_usd:.2f} (净盈亏 {net_pnl_usd:+.2f} / {net_pnl_pct:+.2f}%) | "
+            f"LP={lp_desc} (InRange={lp['in_range']}, 区间={range_desc}) | "
+            f"HL空单={short_desc} (净值=${hl['account_val']:.2f}, 保证金={hl['margin_ratio']*100:.1f}%) | "
+            f"偏差={bias_desc}, 阈值=${effective_threshold:.2f})"
         )
 
+        oor_direction: Optional[str] = None
+        if not lp["in_range"] and price_upper > price_lower > 0 and uni_disp_px > 0 and not is_dual:
+            if uni_disp_px < price_lower:
+                oor_direction = "DOWN"
+            elif uni_disp_px > price_upper:
+                oor_direction = "UP"
+
         if self.was_in_range and not lp["in_range"]:
-            direction = "上涨突破上限（已全部变为 USDC）" if lp_eth_amt < 1e-6 else "下跌跌破下限（已全部变为 ETH，空单将保持 1:1 对冲保护）"
+            if is_dual:
+                direction = f"BTC/ETH 汇率超出区间 ([{price_lower:.3f}, {price_upper:.3f}]，当前 {uni_disp_px:.3f})"
+            elif oor_direction == "UP":
+                direction = f"上涨突破上限（已全部变为 USDC，等待 {self.out_of_range_confirm_sec // 60} 分钟快速重开恢复收租）"
+            else:
+                direction = f"下跌跌破下限（已全部变为现货并由 HL 空单 1:1 零无常锁死，延后 {self.down_oor_confirm_sec // 60} 分钟确认再重开防磨损）"
             auto_hint = (
-                f"系统已开启无人值守自动重开（持续出圈 {self.out_of_range_confirm_sec // 60} 分钟后将自动按市场波动率重开新区间）。"
+                "已启用无人值守自适应防磨损重开保护。"
                 if self.auto_recenter
                 else "若需重新锚定新价格区间，可在服务器运行: <code>python3 bot.py --recenter</code>"
             )
             send_tg(
-                f"🔔 <b>ETH/USDC 池子已出圈！</b>\n"
+                f"🔔 <b>{pool_spec['label']} 池子已出圈！</b>\n"
                 f"方向: {direction}\n"
-                f"当前价格: ${uni_eth_px:.2f}\n"
+                f"当前标价: {uni_disp_px:.4g}\n"
                 f"{auto_hint}"
             )
         self.was_in_range = lp["in_range"]
@@ -1414,16 +1728,29 @@ class AutonomousHedgedLPBot:
         if today != self.last_heartbeat_date:
             send_tg(
                 f"📊 <b>每日运行心跳 ({today})</b>\n"
+                f"主策略池: {pool_spec['label']} ({self.lp_capital_efficiency})\n"
                 f"模式: {'模拟 DRY_RUN' if self.dry_run else '实盘 LIVE'}\n"
                 f"总资产估值: ${total_portfolio_usd:.2f} (净盈亏 {net_pnl_usd:+.2f} / {net_pnl_pct:+.2f}%)\n"
                 f"LP 价值: ${lp_val:.2f} (InRange={lp['in_range']})\n"
-                f"HL 净值: ${hl['account_val']:.2f} | 空单: {current_szi:.4f} ETH\n"
+                f"HL 净值: ${hl['account_val']:.2f} | 空单: {short_desc}\n"
                 f"资金费率(年化): {hl['annual_funding']*100:+.2f}%"
             )
             self.last_heartbeat_date = today
 
-        is_reducing_short = delta_eth > 0 and current_szi < 0
-        guard_status = self.check_circuit_breakers(uni_eth_px, hl, is_reducing_short=is_reducing_short)
+        is_reducing_short = any((d > 0 and s < 0 and abs(d) * px >= 10.5) for (_, d, s, px) in active_leg_specs)
+        if not is_reducing_short:
+            if pool_spec["base_coin"] == "BTC":
+                is_reducing_short = delta_btc > 0 and cur_btc_szi < 0
+            else:
+                is_reducing_short = delta_eth > 0 and cur_eth_szi < 0
+
+        guard_status = self.check_circuit_breakers(
+            uni_disp_px,
+            hl,
+            is_reducing_short=is_reducing_short,
+            ref_disp_px=ext_ref_disp,
+            warn_lev_cap=warn_lev_cap,
+        )
 
         now_ts = time.time()
         if (now_ts - self._cached_target_range_ts) >= 900 or self._cached_target_range_pct is None:
@@ -1433,6 +1760,7 @@ class AutonomousHedgedLPBot:
                     profile=self.eth_range_profile,
                     annual_funding_pct=hl["annual_funding"] * 100.0,
                     funding_guard_enabled=self.eth_range_funding_guard,
+                    pool_pair=active_pair_id,
                 )
                 self._cached_target_range_bounds = t_bounds
                 self._cached_target_range_pct = float(t_bounds["sym_pct"])
@@ -1444,7 +1772,7 @@ class AutonomousHedgedLPBot:
         self.recenter_timestamps_24h = [t for t in self.recenter_timestamps_24h if now_ts - t < 86400]
         self.hl_order_exec_24h = [(ts, m, sv) for (ts, m, sv) in self.hl_order_exec_24h if (now_ts - ts) < 86400]
         self.price_history = [(ts, px) for (ts, px) in self.price_history if now_ts - ts <= 7200]
-        self.price_history.append((now_ts, float(hl["mark_px"])))
+        self.price_history.append((now_ts, float(ext_ref_disp if ext_ref_disp > 0 else eth_mark)))
         recent_30m = [px for (ts, px) in self.price_history if now_ts - ts <= 1800]
         if len(recent_30m) >= 2:
             min_30m = min(recent_30m)
@@ -1459,16 +1787,18 @@ class AutonomousHedgedLPBot:
         else:
             price_move_2h_pct = 0.0
 
-        price_divergence = abs(uni_eth_px - hl["mark_px"]) / hl["mark_px"]
-        proposed_trade_side = "BUY" if delta_eth > 0 else "SELL"
+        price_divergence = abs(uni_disp_px - ext_ref_disp) / ext_ref_disp if ext_ref_disp > 0 else 0.0
+        primary_delta = delta_btc if (pool_spec["base_coin"] == "BTC" and not is_dual) else delta_eth
+        proposed_trade_side = "BUY" if primary_delta > 0 else "SELL"
 
         oor_edge_distance_pct: Optional[float] = None
-        if not lp["in_range"] and price_upper > price_lower > 0 and uni_eth_px > 0:
-            if uni_eth_px < price_lower:
-                oor_edge_distance_pct = max(0.0, (price_lower - uni_eth_px) / price_lower)
-            elif uni_eth_px > price_upper:
-                oor_edge_distance_pct = max(0.0, (uni_eth_px - price_upper) / price_upper)
+        if not lp["in_range"] and price_upper > price_lower > 0 and uni_disp_px > 0:
+            if uni_disp_px < price_lower:
+                oor_edge_distance_pct = max(0.0, (price_lower - uni_disp_px) / price_lower)
+            elif uni_disp_px > price_upper:
+                oor_edge_distance_pct = max(0.0, (uni_disp_px - price_upper) / price_upper)
 
+        downside_hold_sec = None if is_dual else self.down_oor_confirm_sec
         decision = evaluate_autonomous_risk(
             now_ts=now_ts,
             lp_in_range=bool(lp["in_range"]),
@@ -1510,6 +1840,9 @@ class AutonomousHedgedLPBot:
             margin_rescue_ratio=self.auto_margin_rescue_ratio,
             margin_emergency_ratio=self.auto_margin_emergency_ratio,
             oor_edge_distance_pct=oor_edge_distance_pct,
+            oor_direction=oor_direction,
+            downside_oor_confirm_sec=downside_hold_sec,
+            max_notional_leverage=max_lev_cap,
         )
 
         self.out_of_range_since = decision["out_of_range_since"]
@@ -1517,6 +1850,7 @@ class AutonomousHedgedLPBot:
         self.severe_depeg_streak = decision["severe_depeg_streak"]
         self.severe_div_since = decision["severe_div_since"]
         self.pending_hedge_since = decision["pending_hedge_since"]
+        effective_oor_sec = int(decision.get("effective_oor_confirm_sec") or self.out_of_range_confirm_sec)
 
         # 1. 黑天鹅最高优先级全自动避险撤离
         if decision["emergency_reason"]:
@@ -1537,6 +1871,11 @@ class AutonomousHedgedLPBot:
         if decision.get("oor_hysteresis_hold") and not lp["in_range"]:
             logger.info(
                 f"🛡️ [边缘迟滞防抖] 当前仅贴边出圈 {(oor_edge_distance_pct or 0)*100:.2f}% (< 0.30%)，暂缓计时以防临界摩擦误重开。"
+            )
+        if decision.get("downside_lock_hold") and not lp["in_range"]:
+            elapsed_s = int(now_ts - self.out_of_range_since) if self.out_of_range_since else 0
+            logger.info(
+                f"🔒 [下破零IL锁死护持] 价格跌破区间下沿，现货由空单 1:1 锁住收益无穿损，下破重开延至 {effective_oor_sec // 60} 分钟 ({elapsed_s}s/{effective_oor_sec}s)"
             )
 
         # 3. 持续出圈确认 OR 旧宽区间显著宽于当前目标 (>=1.65x 且非高波、运行>=6h 且 48h 内可回本) 时收窄提效
@@ -1571,7 +1910,7 @@ class AutonomousHedgedLPBot:
 
         if (decision["recenter_eth"] or should_tighten_legacy_band) and not _reentered:
             reason_txt = (
-                f"持续出圈 {self.out_of_range_confirm_sec // 60} 分钟自动重开"
+                f"持续出圈 {effective_oor_sec // 60} 分钟自动重开"
                 if decision["recenter_eth"]
                 else f"区间收窄集中提效 (±{lp_range_width_pct*100:.1f}% -> ±{self._cached_target_range_pct*100:.1f}% | {tighten_econ['reason'] if tighten_econ else ''})"
             )
@@ -1580,8 +1919,8 @@ class AutonomousHedgedLPBot:
                 self.run_once(_reentered=True)
                 return
             except Exception as e:
-                logger.exception(f"自动重开 ETH LP 区间失败: {e}")
-                self.rate_limited_alert("auto_recenter_err", f"⚠️ <b>自动重开 ETH LP 失败</b>: <code>{str(e)[:180]}</code>", 1800)
+                logger.exception(f"自动重开 {pool_spec['label']} LP 区间失败: {e}")
+                self.rate_limited_alert("auto_recenter_err", f"⚠️ <b>自动重开 {pool_spec['label']} LP 失败</b>: <code>{str(e)[:180]}</code>", 1800)
 
         # 4. 稳健池：若已取消稳健池配比 (0%) 且链上仍有存量稳健池，自动撤池换回 USDC 集中资金；否则正常自愈偏离
         if self.alloc_stable_pct <= 0 and self.stable_nft_id > 0:
@@ -1599,7 +1938,7 @@ class AutonomousHedgedLPBot:
                         arb_idle_usdc = idle_usdc_raw / (10 ** usdc_dec)
                         idle_usdt_raw, usdt_dec = get_erc20_balance(self.w3, ARB_USDT, self.arb_account.address)
                         arb_idle_usdt = idle_usdt_raw / (10 ** usdt_dec)
-                        arb_idle_total_usd = arb_idle_usdc + arb_idle_usdt + arb_idle_weth * hl["mark_px"]
+                        arb_idle_total_usd = arb_idle_usdc + arb_idle_usdt + arb_idle_weth * eth_mark + arb_idle_wbtc * btc_mark
                         stable_state = {}
                         stable_val_usd = 0.0
                         stable_fees_usd = 0.0
@@ -1611,25 +1950,33 @@ class AutonomousHedgedLPBot:
             except Exception as e:
                 logger.warning(f"⚠️ 自动重铸稳定币底池提示: {e}")
 
-        # 5. 震荡防锯齿缓冲 + 对冲调仓（常规冷却 vs 突发大偏差快速纠偏通道）
+        # 5. 震荡防锯齿缓冲 + 对冲调仓（支持单腿与 BTC+ETH 双腿动态对齐）
         if decision["hedge_action"] in ("NORMAL", "EMERGENCY_FAST"):
             is_emergency = decision["hedge_action"] == "EMERGENCY_FAST"
             if is_emergency:
                 logger.warning(f"⚡ [突发大偏差快速对冲] 偏差 ${delta_usd:.2f} 触发紧急通道（跳过常规冷却与缓冲）")
-            is_buy = delta_eth > 0
-            reduce_only = (current_szi < 0) if is_buy else False
-            trade_sz = min(delta_eth, abs(current_szi)) if (is_buy and reduce_only) else abs(delta_eth)
-            urgent_slip = max(self.max_slippage, 0.012) if (is_emergency or is_reducing_short) else None
-            use_maker_now = self.hl_maker_first and not is_emergency and not (is_reducing_short and hl["margin_ratio"] >= 0.65)
-            self.execute_hl_order(
-                is_buy,
-                trade_sz,
-                hl["mark_px"],
-                reduce_only,
-                slippage_override=urgent_slip,
-                prefer_maker=use_maker_now,
-                exec_reason="EMERGENCY_FAST" if is_emergency else "NORMAL",
-            )
+            for sym, d_coin, cur_szi_coin, mark_coin in active_leg_specs:
+                if bb_shares_lp and sym == bb_coin:
+                    # 复用同币种时跳过直接覆盖，统一在下方杠铃状态机合并净仓位
+                    continue
+                if abs(d_coin) * mark_coin < 10.5:
+                    continue
+                leg_is_buy = d_coin > 0
+                leg_reduce_only = (cur_szi_coin < 0) if leg_is_buy else False
+                leg_trade_sz = min(d_coin, abs(cur_szi_coin)) if (leg_is_buy and leg_reduce_only) else abs(d_coin)
+                leg_is_reducing = leg_is_buy and leg_reduce_only
+                urgent_slip = max(self.max_slippage, 0.012) if (is_emergency or leg_is_reducing) else None
+                use_maker_now = self.hl_maker_first and not is_emergency and not (leg_is_reducing and hl["margin_ratio"] >= 0.65)
+                self.execute_hl_order(
+                    leg_is_buy,
+                    leg_trade_sz,
+                    mark_coin,
+                    leg_reduce_only,
+                    slippage_override=urgent_slip,
+                    prefer_maker=use_maker_now,
+                    exec_reason="EMERGENCY_FAST" if is_emergency else "NORMAL",
+                    coin=sym,
+                )
         elif decision.get("anti_whipsaw_hold"):
             logger.info(
                 f"🛡️ [震荡防锯齿缓冲] {decision.get('anti_whipsaw_reason', '缓冲过滤中')} | "
@@ -1638,7 +1985,7 @@ class AutonomousHedgedLPBot:
         elif guard_status == "OK" and delta_usd >= effective_threshold:
             logger.info(f"偏差 ${delta_usd:.2f} >= ${effective_threshold:.2f}，等待冷却或限额保护。")
 
-        # 6. 双池独立自动利滚利复投（区间内且累计待领手续费 >= $3 且各自满足 3 小时冷却即复投，绝不挪用 $40 备用金）
+        # 6. 双池独立自动利滚利复投（区间内且累计待领手续费 >= 门槛且各自满足冷却即复投，绝不挪用追保备用金）
         if (
             self.auto_compound
             and not _reentered
@@ -1659,20 +2006,21 @@ class AutonomousHedgedLPBot:
                         self.w3,
                         self.arb_account,
                         self.eth_usdc_nft_id,
-                        eth_price_usd=hl["mark_px"],
+                        eth_price_usd=eth_mark,
                         min_compound_usd=self.auto_compound_min_usd,
                         dry_run=self.dry_run,
+                        btc_price_usd=btc_mark,
                     )
                     if comp_usd > 0:
                         self.last_eth_compound_ts = now_ts
                         if not self.dry_run:
                             append_bot_event({
                                 "type": "compound",
-                                "pool": "eth_usdc",
+                                "pool": active_pair_id.lower(),
                                 "nft_id": self.eth_usdc_nft_id,
                                 "fees_usd": round(comp_usd, 4),
                             })
-                        send_tg(f"🌾 <b>ETH/USDC 手续费自动复投完成</b>\n已将 <code>${comp_usd:.2f}</code> 待领手续费原池复投利滚利。")
+                        send_tg(f"🌾 <b>{pool_spec['label']} 手续费自动复投完成</b>\n已将 <code>${comp_usd:.2f}</code> 待领手续费原池复投利滚利。")
                 if (
                     stable_state.get("nft_id")
                     and stable_state.get("in_range")
@@ -1683,9 +2031,10 @@ class AutonomousHedgedLPBot:
                         self.w3,
                         self.arb_account,
                         int(stable_state["nft_id"]),
-                        eth_price_usd=hl["mark_px"],
+                        eth_price_usd=eth_mark,
                         min_compound_usd=self.auto_compound_min_usd,
                         dry_run=self.dry_run,
+                        btc_price_usd=btc_mark,
                     )
                     if comp_usd > 0:
                         self.last_stable_compound_ts = now_ts
@@ -1701,11 +2050,20 @@ class AutonomousHedgedLPBot:
                 logger.warning(f"⚠️ 手续费自动复投提示: {comp_err}")
 
         # 7. 大额新增本金 / 比例失衡全自动按比例补投 vs 真正小额零钱归集生息
-        #    注意：严禁把用户新转入的本金 (>= $35) 当成零钱全塞进 ETH LP；应按目标 ALLOC_* 缺口优先分投并更新 INITIAL_CAPITAL_USD！
+        split_now = compute_barbell_capital_split(
+            total_capital_usd=max(0.0, total_portfolio_usd - adaptive_reserve_usd),
+            barbell_enabled=self.barbell_enabled,
+            barbell_alloc_pct=self.barbell_alloc_pct,
+            cash_cow_stable_pct=self.alloc_stable_pct,
+            cash_cow_hedged_pct=self.alloc_hedged_pct,
+            cash_cow_hl_pct=self.alloc_hl_margin_pct,
+        )
+        barbell_budget_usd = float(split_now["barbell_budget_usd"])
         deployable_arb_surplus = max(0.0, arb_idle_usdc - adaptive_reserve_usd)
+        total_short_notional_now = abs(cur_eth_szi) * eth_mark + abs(cur_btc_szi) * btc_mark
         target_hl_margin_now = max(
-            (total_portfolio_usd - adaptive_reserve_usd) * (self.alloc_hl_margin_pct / 100.0),
-            abs(current_szi) * hl["mark_px"] * 0.70,
+            (total_portfolio_usd - adaptive_reserve_usd) * (split_now["effective_total_hl_pct"] / 100.0),
+            total_short_notional_now * 0.70 + barbell_budget_usd,
         )
         hl_excess_usd = hl["account_val"] - target_hl_margin_now
         hl_can_bridge = (
@@ -1734,7 +2092,7 @@ class AutonomousHedgedLPBot:
                 from ops import _build_clients, _topup_existing_positions
                 logger.info(
                     f"💰 [全自动本金/比例自适应] 检测到可分配新资金/HL盈余 (Arb可配=${deployable_arb_surplus:.2f}, HL可调=${max(0.0, hl_excess_usd):.2f})，"
-                    f"自动按 {self.alloc_stable_pct:g}/{self.alloc_hedged_pct:g}/{self.alloc_hl_margin_pct:g} 缺口补投并更新本金基准..."
+                    f"自动按 现金牛 {split_now['effective_stable_pct']:g}/{split_now['effective_hedged_lp_pct']:g}/{split_now['effective_cash_cow_hl_pct']:g} + 杠铃 {split_now['barbell_alloc_pct']:g}% 缺口补投并更新本金基准..."
                 )
                 ctx = _build_clients()
                 _topup_existing_positions(
@@ -1748,7 +2106,7 @@ class AutonomousHedgedLPBot:
                 self.reload_config_from_env(force=True)
                 send_tg(
                     f"💰 <b>检测到本金/比例变化并已完成全自动自适应补投</b>\n"
-                    f"目标比例: {self.alloc_stable_pct:g}% 稳健 / {self.alloc_hedged_pct:g}% ETH LP / {self.alloc_hl_margin_pct:g}% HL\n"
+                    f"现金牛比例: {self.alloc_stable_pct:g}/{self.alloc_hedged_pct:g}/{self.alloc_hl_margin_pct:g} | 杠铃进攻: {split_now['barbell_alloc_pct']:g}%\n"
                     f"最新本金基准: <code>${self.initial_capital_usd:.2f}</code>"
                 )
                 self.run_once(_reentered=True)
@@ -1773,51 +2131,166 @@ class AutonomousHedgedLPBot:
                     arb_idle_usdc=arb_idle_usdc,
                     arb_idle_usdt=arb_idle_usdt,
                     arb_idle_weth=arb_idle_weth,
-                    eth_mark_px=hl["mark_px"],
+                    eth_mark_px=eth_mark,
                     idle_usdc_reserve_target=adaptive_reserve_usd,
                     min_sweep_usd=10.0,
+                    arb_idle_wbtc=arb_idle_wbtc,
+                    btc_mark_px=btc_mark,
                 )
                 if lp["in_range"] and 10.0 <= sweep_plan["eth_lp_sweep_usd"] < 35.0:
                     swept_eth_usd = sweep_idle_surplus_to_lp(
                         self.w3,
                         self.arb_account,
                         self.eth_usdc_nft_id,
-                        eth_price_usd=hl["mark_px"],
+                        eth_price_usd=eth_mark,
                         reserve_usdc_usd=adaptive_reserve_usd,
                         min_sweep_usd=10.0,
                         dry_run=self.dry_run,
+                        btc_price_usd=btc_mark,
                     )
                     if swept_eth_usd > 0:
                         self.last_sweep_ts = now_ts
-                        send_tg(f"🧲 <b>闲置零钱已自动归集生息</b>\n已将超出 ${adaptive_reserve_usd:.0f} 追保金的 <code>${swept_eth_usd:.2f}</code> 自动投入 ETH/USDC LP。")
+                        send_tg(f"🧲 <b>闲置零钱已自动归集生息</b>\n已将超出 ${adaptive_reserve_usd:.0f} 追保金的 <code>${swept_eth_usd:.2f}</code> 自动投入 {pool_spec['label']} LP。")
                 elif stable_state.get("nft_id") and stable_state.get("in_range") and sweep_plan["stable_lp_sweep_usd"] >= 5.0:
                     swept_st_usd = sweep_idle_surplus_to_lp(
                         self.w3,
                         self.arb_account,
                         int(stable_state["nft_id"]),
-                        eth_price_usd=hl["mark_px"],
+                        eth_price_usd=eth_mark,
                         reserve_usdc_usd=adaptive_reserve_usd,
                         min_sweep_usd=5.0,
                         dry_run=self.dry_run,
+                        btc_price_usd=btc_mark,
                     )
                     if swept_st_usd > 0:
                         self.last_sweep_ts = now_ts
             except Exception as sweep_err:
                 logger.warning(f"⚠️ 零钱自动归集生息提示: {sweep_err}")
 
+        # 9. 高收益杠铃策略突破进攻腿（20% 逐仓预算：4h 唐奇安突破 + ATR 硬止损 + 吊灯移动止盈 + 单笔亏35%封顶）
+        bb_pos = pos_map.get(bb_coin) or {
+            "coin": bb_coin,
+            "szi": 0.0,
+            "entry_px": 0.0,
+            "mark_px": 0.0,
+            "unrealized_pnl": 0.0,
+            "notional_usd": 0.0,
+            "sz_decimals": self.coin_sz_decimals.get(bb_coin, 2),
+        }
+        bb_mark = float(bb_pos.get("mark_px") or 0.0)
+        bb_sz_dec = int(bb_pos.get("sz_decimals") or 2)
+        bb_raw_szi = float(bb_pos.get("szi") or 0.0)
+        bb_lp_target_szi = -float(target_shorts.get(bb_coin, 0.0) or 0.0) if bb_shares_lp else 0.0
+        bb_eval_szi = (bb_raw_szi - bb_lp_target_szi) if bb_shares_lp else bb_raw_szi
+        bb_upnl = float(bb_pos.get("unrealized_pnl") or 0.0)
+        if bb_shares_lp and abs(bb_raw_szi) > 1e-9:
+            bb_upnl = bb_upnl * (abs(bb_eval_szi) / abs(bb_raw_szi)) if abs(bb_eval_szi) > 1e-9 else 0.0
+
+        if (
+            self.barbell_enabled
+            and (
+                (now_ts - self._cached_barbell_ind_ts) >= 900
+                or not self._cached_barbell_indicators.get("ready")
+                or self._cached_barbell_coin != bb_coin
+            )
+        ):
+            try:
+                bb_candles, _ = fetch_barbell_candles_with_fallback(bb_coin)
+                if bb_candles:
+                    self._cached_barbell_indicators = compute_barbell_indicators(
+                        bb_candles, lookback=self.barbell_lookback, atr_period=14
+                    )
+                    self._cached_barbell_coin = bb_coin
+                    self._cached_barbell_ind_ts = now_ts
+            except Exception as bb_err:
+                logger.warning(f"⚠️ 获取杠铃标的 {bb_coin} 4h 突破通道异常: {bb_err}")
+
+        bb_sig = evaluate_barbell_signal(
+            enabled=self.barbell_enabled,
+            now_ts=now_ts,
+            mark_px=bb_mark,
+            indicators=self._cached_barbell_indicators,
+            budget_usd=barbell_budget_usd,
+            leverage=self.barbell_leverage,
+            current_szi=bb_eval_szi,
+            entry_px=float(bb_pos.get("entry_px") or 0.0),
+            unrealized_pnl_usd=bb_upnl,
+            peak_px=self.barbell_peak_px,
+            trough_px=self.barbell_trough_px,
+            stop_px=self.barbell_stop_px,
+            cooldown_until_ts=self.barbell_cooldown_until_ts,
+            stop_atr_mult=self.barbell_stop_atr,
+            trail_atr_mult=self.barbell_trail_atr,
+            max_budget_loss_pct=self.barbell_max_loss_pct,
+            sz_decimals=bb_sz_dec,
+        )
+        self.barbell_stop_px = float(bb_sig["stop_px"])
+        self.barbell_peak_px = float(bb_sig["peak_px"])
+        self.barbell_trough_px = float(bb_sig["trough_px"])
+        self.barbell_cooldown_until_ts = float(bb_sig["cooldown_until_ts"])
+        self.barbell_last_action = str(bb_sig["action"])
+        self.barbell_last_reason = str(bb_sig["reason"])
+
+        if not _reentered and bb_mark > 0:
+            desired_net_szi = (bb_lp_target_szi + float(bb_sig["target_szi"])) if bb_shares_lp else float(bb_sig["target_szi"])
+            order_delta = desired_net_szi - bb_raw_szi
+            if bb_sig["action"] in ("OPEN_LONG", "OPEN_SHORT", "CLOSE_TRAIL", "CLOSE_STOP", "CLOSE_BUDGET_CAP", "CLOSE_DISABLED") or (
+                bb_shares_lp and abs(order_delta) * bb_mark >= max(12.0, effective_threshold)
+            ):
+                if not bb_shares_lp and not self.dry_run and bb_sig["action"] in ("OPEN_LONG", "OPEN_SHORT"):
+                    if not self._barbell_lev_synced or (now_ts - self._barbell_lev_sync_ts) >= 1800:
+                        try:
+                            self.exchange.update_leverage(self.barbell_leverage, bb_coin, is_cross=False)
+                            self._barbell_lev_synced = True
+                            self._barbell_lev_sync_ts = now_ts
+                        except Exception as lerr:
+                            logger.warning(f"⚠️ 杠铃 {bb_coin} 逐仓杠杆设置提示: {lerr}")
+                if abs(order_delta) * bb_mark >= 11.0:
+                    bb_is_buy = order_delta > 0
+                    bb_is_closing = bb_sig["action"].startswith("CLOSE_")
+                    bb_sz = round_barbell_sz(abs(order_delta), bb_sz_dec)
+                    if bb_sz * bb_mark >= 10.5:
+                        logger.info(f"⚔️ [杠铃突破腿 · {bb_coin}] {bb_sig['action']}: {bb_sig['reason']}")
+                        self.execute_hl_order(
+                            bb_is_buy,
+                            bb_sz,
+                            bb_mark,
+                            reduce_only=(bb_is_closing and not bb_shares_lp),
+                            slippage_override=max(self.max_slippage, 0.012) if bb_is_closing else None,
+                            prefer_maker=self.hl_maker_first and not bb_is_closing,
+                            exec_reason="EMERGENCY_FAST" if bb_is_closing else "NORMAL",
+                            coin=bb_coin,
+                        )
+                        send_tg(
+                            f"⚔️ <b>杠铃突破进攻腿信号执行 ({bb_coin})</b>\n"
+                            f"动作: <code>{bb_sig['action']}</code>\n"
+                            f"详情: {bb_sig['reason']}\n"
+                            f"独立预算: ${barbell_budget_usd:.2f} | 杠杆: {self.barbell_leverage}x"
+                        )
+
         maker_orders_24h = sum(1 for _, mode, _ in self.hl_order_exec_24h if mode == "MAKER_ALO")
         maker_saved_usd_24h = round(sum(sv for _, _, sv in self.hl_order_exec_24h), 4)
         cur_bounds = self._cached_target_range_bounds or {}
+        primary_hl = pos_map["BTC"] if (not is_dual and pool_spec["base_coin"] == "BTC") else pos_map["ETH"]
+        primary_szi = cur_btc_szi if (not is_dual and pool_spec["base_coin"] == "BTC") else cur_eth_szi
 
         write_state_atomic(
             {
                 "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "strategy_mode": "lp_hedge",
+                "lp_pool_pair": active_pair_id,
                 "mode": "DRY_RUN" if self.dry_run else "LIVE",
                 "wallet_address": self.hl_main_addr,
                 "guard_status": guard_status,
                 "effective_threshold_usd": round(effective_threshold, 2),
                 "trades_24h": len(self.trade_timestamps_24h),
                 "automation": {
+                    "lp_pool_pair": active_pair_id,
+                    "lp_pool_label": pool_spec["label"],
+                    "lp_capital_efficiency": self.lp_capital_efficiency,
+                    "down_oor_confirm_sec": self.down_oor_confirm_sec,
+                    "effective_oor_confirm_sec": effective_oor_sec,
+                    "downside_lock_hold": bool(decision.get("downside_lock_hold")),
                     "eth_range_cfg": self.eth_range_cfg,
                     "eth_range_profile": self.eth_range_profile,
                     "eth_range_funding_guard": self.eth_range_funding_guard,
@@ -1862,6 +2335,31 @@ class AutonomousHedgedLPBot:
                     "margin_rescue_ratio_pct": round(self.auto_margin_rescue_ratio * 100, 1),
                     "margin_emergency_ratio_pct": round(self.auto_margin_emergency_ratio * 100, 1),
                 },
+                "barbell": {
+                    "enabled": self.barbell_enabled,
+                    "coin": bb_coin,
+                    "alloc_pct": float(split_now["barbell_alloc_pct"]),
+                    "cash_cow_pct": float(split_now["cash_cow_pct"]),
+                    "budget_usd": round(barbell_budget_usd, 2),
+                    "leverage": self.barbell_leverage,
+                    "isolated_mode": not bb_shares_lp,
+                    "status": str(bb_sig["status"]),
+                    "action": self.barbell_last_action,
+                    "reason": self.barbell_last_reason,
+                    "szi": round(bb_eval_szi, 5),
+                    "entry_px": round(float(bb_pos.get("entry_px") or 0.0), 4),
+                    "mark_px": round(bb_mark, 4),
+                    "notional_usd": round(abs(bb_eval_szi) * bb_mark, 2),
+                    "unrealized_pnl": round(bb_upnl, 2),
+                    "stop_px": round(self.barbell_stop_px, 4),
+                    "peak_px": round(self.barbell_peak_px, 4),
+                    "trough_px": round(self.barbell_trough_px, 4),
+                    "cooldown_until_ts": round(self.barbell_cooldown_until_ts, 0),
+                    "donchian_high": round(float(self._cached_barbell_indicators.get("donchian_high") or 0.0), 4),
+                    "donchian_low": round(float(self._cached_barbell_indicators.get("donchian_low") or 0.0), 4),
+                    "atr_pct": round(float(self._cached_barbell_indicators.get("atr_pct") or 0.0), 2),
+                    "trend_bias": str(self._cached_barbell_indicators.get("trend_bias") or "NEUTRAL"),
+                },
                 "pnl": {
                     "initial_capital_usd": round(baseline_cap, 2),
                     "total_portfolio_usd": round(total_portfolio_usd, 2),
@@ -1872,21 +2370,27 @@ class AutonomousHedgedLPBot:
                     "eth_lp_fees_usd": round(eth_lp_fees_usd, 4),
                     "stable_pool_fees_usd": round(stable_fees_usd, 4),
                     "hl_unrealized_pnl_usd": round(hl["unrealized_pnl"], 2),
+                    "barbell_unrealized_pnl_usd": round(bb_upnl, 2),
                     "arb_gas_eth": round(arb_gas_eth, 5),
                     "arb_idle_usdc": round(arb_idle_usdc, 2),
                     "arb_idle_usdt": round(arb_idle_usdt, 2),
                     "arb_idle_weth": round(arb_idle_weth, 6),
+                    "arb_idle_wbtc": round(arb_idle_wbtc, 8),
                     "arb_idle_total_usd": round(arb_idle_total_usd, 2),
                 },
                 "uniswap": {
                     "nft_id": self.eth_usdc_nft_id,
+                    "pair": active_pair_id,
+                    "label": pool_spec["label"],
+                    "btc_amt": round(lp_btc_amt, 7),
                     "eth_amt": round(lp_eth_amt, 6),
                     "usdc_amt": round(lp_usdc_amt, 2),
                     "lp_value_usd": round(lp_val, 2),
-                    "eth_price": round(uni_eth_px, 2),
-                    "price_lower": round(price_lower, 2),
-                    "price_upper": round(price_upper, 2),
+                    "eth_price": round(uni_disp_px, 4 if is_dual else 2),
+                    "price_lower": round(price_lower, 4 if is_dual else 2),
+                    "price_upper": round(price_upper, 4 if is_dual else 2),
                     "in_range": lp["in_range"],
+                    "unclaimed_fees_btc": round(fees_btc, 8),
                     "unclaimed_fees_eth": round(fees_eth, 6),
                     "unclaimed_fees_usdc": round(fees_usdc, 4),
                 },
@@ -1895,21 +2399,42 @@ class AutonomousHedgedLPBot:
                     "account_val": round(hl["account_val"], 2),
                     "margin_ratio_pct": round(hl["margin_ratio"] * 100, 2),
                     "notional_leverage": round(hl["notional_leverage"], 2),
-                    "cross_leverage_cap": hl.get("eth_lev_val") or self.hl_cross_leverage,
+                    "cross_leverage_cap": primary_hl.get("lev_val") or self.hl_cross_leverage,
                     "liq_distance_pct": round(hl["liq_distance_pct"] * 100, 1) if hl["liq_distance_pct"] is not None else None,
-                    "eth_szi": round(current_szi, 5),
-                    "entry_px": round(hl["entry_px"], 2),
+                    "eth_szi": round(cur_eth_szi, 5),
+                    "btc_szi": round(cur_btc_szi, 6),
+                    "entry_px": round(primary_hl["entry_px"], 2),
                     "unrealized_pnl": round(hl["unrealized_pnl"], 2),
-                    "liquidation_px": round(hl["liquidation_px"], 2) if hl["liquidation_px"] else None,
-                    "mark_px": round(hl["mark_px"], 2),
+                    "liquidation_px": round(primary_hl["liquidation_px"], 2) if primary_hl["liquidation_px"] else None,
+                    "mark_px": round(eth_mark, 2),
+                    "btc_mark_px": round(btc_mark, 2),
                     "annual_funding_pct": round(hl["annual_funding"] * 100, 2),
                     "avg_funding_24h_pct": round(hl["avg_funding_24h_pct"], 2),
                     "funding_24h_usd": hl.get("funding_24h_usd"),
                     "cum_funding_since_open": hl.get("cum_funding_since_open"),
                     "cum_funding_all_time": hl.get("cum_funding_all_time"),
+                    "positions": {
+                        "ETH": {
+                            "szi": round(cur_eth_szi, 5),
+                            "entry_px": round(pos_map["ETH"]["entry_px"], 2),
+                            "mark_px": round(eth_mark, 2),
+                            "unrealized_pnl": round(pos_map["ETH"]["unrealized_pnl"], 2),
+                            "liquidation_px": round(pos_map["ETH"]["liquidation_px"], 2) if pos_map["ETH"]["liquidation_px"] else None,
+                            "annual_funding_pct": round(pos_map["ETH"]["annual_funding"] * 100, 2),
+                        },
+                        "BTC": {
+                            "szi": round(cur_btc_szi, 6),
+                            "entry_px": round(pos_map["BTC"]["entry_px"], 2),
+                            "mark_px": round(btc_mark, 2),
+                            "unrealized_pnl": round(pos_map["BTC"]["unrealized_pnl"], 2),
+                            "liquidation_px": round(pos_map["BTC"]["liquidation_px"], 2) if pos_map["BTC"]["liquidation_px"] else None,
+                            "annual_funding_pct": round(pos_map["BTC"]["annual_funding"] * 100, 2),
+                        },
+                    },
                 },
                 "delta": {
                     "delta_eth": round(delta_eth, 5),
+                    "delta_btc": round(delta_btc, 6),
                     "delta_usd": round(delta_usd, 2),
                 },
             }
@@ -1927,7 +2452,9 @@ class AutonomousHedgedLPBot:
                     "hl_unrealized_pnl_usd": round(hl["unrealized_pnl"], 2),
                     "lp_realized_pnl_usd": round(net_pnl_usd - hl["unrealized_pnl"], 2),
                     "unclaimed_fees_usd": round(total_unclaimed_fees_usd, 4),
-                    "eth_price": round(hl["mark_px"], 2),
+                    "eth_price": round(eth_mark, 2),
+                    "btc_price": round(btc_mark, 2),
+                    "lp_pool_pair": active_pair_id,
                     "annual_funding_pct": round(hl["annual_funding"] * 100, 2),
                     "trades_24h": len(self.trade_timestamps_24h),
                     "recenters_24h": len(self.recenter_timestamps_24h),
@@ -1946,7 +2473,7 @@ class AutonomousHedgedLPBot:
     def loop(self) -> None:
         send_tg(
             f"🤖 <b>Delta 中性对冲机器人已启动（全自动无人值守护盘）</b>\n"
-            f"模式: {'模拟 (DRY_RUN)' if self.dry_run else '实盘 LIVE'} | 区间策略: {self.eth_range_cfg}\n"
+            f"模式: {'模拟 (DRY_RUN)' if self.dry_run else '实盘 LIVE'} | 主池: {self.lp_pool_spec['label']} ({self.lp_capital_efficiency}) | 区间: {self.eth_range_cfg}\n"
             f"自动重开: {'开启' if self.auto_recenter else '关闭'} | 黑天鹅自动避险: {'开启' if self.auto_black_swan_exit else '关闭'}"
         )
         while True:

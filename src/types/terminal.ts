@@ -43,7 +43,11 @@ export interface ServerConfigStatus {
   hlMakerFirst?: boolean;
   ethRangeFundingGuard?: boolean;
   hasFallbackRpc?: boolean;
+  lpPoolPair?: LpPoolPair;
+  lpCapitalEfficiency?: LpEfficiencyMode;
+  downOorConfirmSeconds?: number;
   strategyMode?: 'lp_hedge' | 'hl_grid';
+  barbellConfig?: BarbellConfigPayload;
   gridConfig?: {
     coin: string;
     levels: number;
@@ -51,6 +55,53 @@ export interface ServerConfigStatus {
     maxLeverage: number;
     maxDrawdownPct: number;
   };
+}
+
+export type LpPoolPair = 'ETH_USDC' | 'WBTC_USDC' | 'WBTC_ETH';
+export type LpEfficiencyMode = 'standard' | 'high';
+export type BarbellCoin = 'SOL' | 'BTC' | 'ETH' | 'PAXG' | 'HYPE';
+
+export interface BarbellConfigPayload {
+  enabled: boolean;
+  allocPct: number;
+  coin: BarbellCoin;
+  leverage: number;
+  lookback: number;
+  stopAtr: number;
+  trailAtr: number;
+  maxLossPct: number;
+}
+
+export interface LpProfileUpdatePayload {
+  poolPair: LpPoolPair;
+  efficiencyMode: LpEfficiencyMode;
+  downOorConfirmSeconds?: number;
+  barbellEnabled?: boolean;
+  barbellAllocPct?: number;
+  barbellCoin?: BarbellCoin;
+  barbellLeverage?: number;
+}
+
+export interface LpProfileUpdateResponse {
+  ok: boolean;
+  requiresRestart: boolean;
+  message: string;
+  config: {
+    lpPoolPair: LpPoolPair;
+    lpCapitalEfficiency: LpEfficiencyMode;
+    allocPcts: {
+      stable: number;
+      hedgedLp: number;
+      hlMargin: number;
+    };
+    downOorConfirmSeconds: number;
+    barbell?: BarbellConfigPayload;
+  };
+}
+
+export interface FullDeployRestartResponse {
+  task: ActionTaskState;
+  config: LpProfileUpdateResponse['config'];
 }
 
 export interface GridOrderSummary {
@@ -83,9 +134,35 @@ export interface GridStatePayload {
   orders?: GridOrderSummary[];
 }
 
+export interface BarbellStatePayload {
+  enabled: boolean;
+  coin: string;
+  alloc_pct: number;
+  budget_usd: number;
+  leverage: number;
+  szi: number;
+  entry_px: number;
+  mark_px: number;
+  unrealized_pnl: number;
+  liquidation_px?: number | null;
+  stop_px?: number;
+  peak_px?: number;
+  trough_px?: number;
+  donchian_high?: number;
+  donchian_low?: number;
+  atr?: number;
+  ema_fast?: number;
+  ema_slow?: number;
+  trend_bias?: string;
+  cooldown_until_ts?: number;
+  cooldown_remaining_sec?: number;
+  status_note?: string;
+}
+
 export interface BotStatePayload {
   timestamp?: string;
   strategy_mode?: 'lp_hedge' | 'hl_grid';
+  lp_pool_pair?: LpPoolPair;
   mode?: string;
   status?: string;
   wallet_address?: string;
@@ -96,7 +173,14 @@ export interface BotStatePayload {
   usdc_usdt_nft_id?: number;
   target_short_eth?: number;
   grid?: GridStatePayload;
+  barbell?: BarbellStatePayload;
   automation?: {
+    lp_pool_pair?: LpPoolPair;
+    lp_pool_label?: string;
+    lp_capital_efficiency?: LpEfficiencyMode;
+    down_oor_confirm_sec?: number;
+    effective_oor_confirm_sec?: number;
+    downside_lock_hold?: boolean;
     eth_range_cfg?: string;
     eth_range_profile?: string;
     eth_range_funding_guard?: boolean;
@@ -140,6 +224,9 @@ export interface BotStatePayload {
     recenters_24h?: number;
     margin_rescue_ratio_pct?: number;
     margin_emergency_ratio_pct?: number;
+    barbell_enabled?: boolean;
+    barbell_coin?: string;
+    barbell_budget_usd?: number;
   };
   pnl?: {
     initial_capital_usd: number;
@@ -151,15 +238,20 @@ export interface BotStatePayload {
     eth_lp_fees_usd: number;
     stable_pool_fees_usd: number;
     hl_unrealized_pnl_usd: number;
+    barbell_unrealized_pnl_usd?: number;
     grid_realized_24h_usd?: number;
     arb_gas_eth: number;
     arb_idle_usdc: number;
     arb_idle_usdt?: number;
     arb_idle_weth?: number;
+    arb_idle_wbtc?: number;
     arb_idle_total_usd?: number;
   };
   uniswap?: {
     nft_id: number;
+    pair?: LpPoolPair;
+    label?: string;
+    btc_amt?: number;
     eth_amt: number;
     usdc_amt: number;
     lp_value_usd: number;
@@ -167,6 +259,7 @@ export interface BotStatePayload {
     price_lower: number;
     price_upper: number;
     in_range: boolean;
+    unclaimed_fees_btc?: number;
     unclaimed_fees_eth: number;
     unclaimed_fees_usdc: number;
   };
@@ -188,18 +281,39 @@ export interface BotStatePayload {
     cross_leverage_cap?: number;
     liq_distance_pct?: number | null;
     eth_szi: number;
+    btc_szi?: number;
     entry_px?: number;
     unrealized_pnl?: number;
     liquidation_px?: number | null;
     mark_px: number;
+    btc_mark_px?: number;
     annual_funding_pct: number;
     avg_funding_24h_pct?: number;
     funding_24h_usd?: number | null;
     cum_funding_since_open?: number | null;
     cum_funding_all_time?: number | null;
+    positions?: {
+      ETH?: {
+        szi: number;
+        entry_px: number;
+        mark_px: number;
+        unrealized_pnl: number;
+        liquidation_px: number | null;
+        annual_funding_pct: number;
+      };
+      BTC?: {
+        szi: number;
+        entry_px: number;
+        mark_px: number;
+        unrealized_pnl: number;
+        liquidation_px: number | null;
+        annual_funding_pct: number;
+      };
+    };
   };
   delta?: {
     delta_eth: number;
+    delta_btc?: number;
     delta_usd: number;
   };
 }
@@ -335,6 +449,13 @@ export interface ServerStatusResponse {
   logDiagnostics?: LogDiagnosticsReport;
 }
 
+export interface LiveHlPositionLeg {
+  szi: number;
+  entryPx: number;
+  unrealizedPnl: number;
+  liquidationPx: number | null;
+}
+
 export interface LiveHlResponse {
   configured: boolean;
   address?: string;
@@ -346,13 +467,19 @@ export interface LiveHlResponse {
   marginRatioPct?: number;
   withdrawable?: number;
   ethMarkPx?: number;
+  btcMarkPx?: number;
   annualFundingPct?: number;
-  ethPosition?: {
-    szi: number;
-    entryPx: number;
-    unrealizedPnl: number;
-    liquidationPx: number | null;
-  } | null;
+  btcAnnualFundingPct?: number;
+  ethPosition?: LiveHlPositionLeg | null;
+  btcPosition?: LiveHlPositionLeg | null;
+  barbellCoin?: string | null;
+  barbellMarkPx?: number | null;
+  barbellPosition?: LiveHlPositionLeg | null;
+  positions?: {
+    ETH?: LiveHlPositionLeg | null;
+    BTC?: LiveHlPositionLeg | null;
+    [coin: string]: LiveHlPositionLeg | null | undefined;
+  };
 }
 
 export interface AuthStateResponse {
@@ -360,7 +487,7 @@ export interface AuthStateResponse {
   needsSetup: boolean;
 }
 
-export type ActionName = 'deploy' | 'emergency' | 'restart';
+export type ActionName = 'deploy' | 'emergency' | 'restart' | 'full_deploy_restart';
 
 export interface ActionTaskState {
   id: string;

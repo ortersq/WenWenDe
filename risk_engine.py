@@ -28,17 +28,61 @@ logger = logging.getLogger("RiskEngine")
 HL_INFO_URL = "https://api.hyperliquid.xyz/info"
 
 
+def get_lp_pool_spec(pool_pair: Optional[str] = None) -> Dict[str, Any]:
+    """返回标准化的主策略池配置（ETH_USDC | WBTC_USDC | WBTC_ETH）"""
+    raw = (pool_pair or "ETH_USDC").strip().upper().replace("/", "_").replace("-", "_")
+    if raw in ("WETH_USDC", "ETH_USDC", "ETH"):
+        return {
+            "pair_id": "ETH_USDC",
+            "label": "WETH / USDC 0.05%",
+            "fee": 500,
+            "base_coin": "ETH",
+            "quote_coin": "USDC",
+            "hedge_coins": ("ETH",),
+            "is_dual_volatile": False,
+        }
+    if raw in ("WBTC_USDC", "BTC_USDC", "WBTC", "BTC"):
+        return {
+            "pair_id": "WBTC_USDC",
+            "label": "WBTC / USDC 0.05%",
+            "fee": 500,
+            "base_coin": "BTC",
+            "quote_coin": "USDC",
+            "hedge_coins": ("BTC",),
+            "is_dual_volatile": False,
+        }
+    if raw in ("WBTC_ETH", "WBTC_WETH", "BTC_ETH", "ETH_BTC", "ETH_WBTC"):
+        return {
+            "pair_id": "WBTC_ETH",
+            "label": "WBTC / WETH 0.05%",
+            "fee": 500,
+            "base_coin": "BTC",
+            "quote_coin": "ETH",
+            "hedge_coins": ("BTC", "ETH"),
+            "is_dual_volatile": True,
+        }
+    return {
+        "pair_id": "ETH_USDC",
+        "label": "WETH / USDC 0.05%",
+        "fee": 500,
+        "base_coin": "ETH",
+        "quote_coin": "USDC",
+        "hedge_coins": ("ETH",),
+        "is_dual_volatile": False,
+    }
+
+
 def compute_adaptive_eth_range_from_candles(
     candles: List[Dict[str, Any]], config_value: str = "auto", profile: str = "turbo"
 ) -> Tuple[float, str]:
-    """根据配置或近期 7 日 4h K 线波动率自动计算 ETH LP 单边区间宽度"""
+    """根据配置或近期 7 日 4h K 线波动率自动计算 LP 单边区间宽度"""
     raw = (config_value or "auto").strip().lower()
     if raw and raw != "auto":
         try:
             val = float(raw)
             if val > 1.0:
                 val = val / 100.0
-            clamped = max(0.03, min(0.35, val))
+            clamped = max(0.025, min(0.35, val))
             return clamped, f"固定配置 ±{round(clamped * 100, 1):g}%"
         except ValueError:
             pass
@@ -48,6 +92,8 @@ def compute_adaptive_eth_range_from_candles(
         calm_w, normal_w, wide_w, storm_w, prof_tag = 0.12, 0.15, 0.20, 0.20, "保守"
     elif prof == "yield":
         calm_w, normal_w, wide_w, storm_w, prof_tag = 0.06, 0.09, 0.14, 0.14, "均衡增效"
+    elif prof == "dual_pair":
+        calm_w, normal_w, wide_w, storm_w, prof_tag = 0.04, 0.05, 0.065, 0.085, "双币相关集中"
     else:
         calm_w, normal_w, wide_w, storm_w, prof_tag = 0.05, 0.06, 0.07, 0.10, "极速集中"
 
@@ -232,8 +278,9 @@ def compute_asymmetric_eth_range_from_candles(
     }
 
 
-def _fetch_eth_candles_with_fallback() -> Tuple[List[Dict[str, Any]], str]:
-    """依次尝试 Hyperliquid / Binance Vision / OKX 获取最近 7 日 4h ETH K 线"""
+def _fetch_coin_candles_with_fallback(coin: str = "ETH") -> Tuple[List[Dict[str, Any]], str]:
+    """依次尝试 Hyperliquid / Binance Vision / OKX 获取最近 7 日 4h K 线"""
+    sym = (coin or "ETH").strip().upper()
     for _ in range(2):
         try:
             now_ms = int(time.time() * 1000)
@@ -241,7 +288,7 @@ def _fetch_eth_candles_with_fallback() -> Tuple[List[Dict[str, Any]], str]:
             payload = json.dumps(
                 {
                     "type": "candleSnapshot",
-                    "req": {"coin": "ETH", "interval": "4h", "startTime": start_ms, "endTime": now_ms},
+                    "req": {"coin": sym, "interval": "4h", "startTime": start_ms, "endTime": now_ms},
                 }
             ).encode("utf-8")
             req = urllib.request.Request(
@@ -255,11 +302,11 @@ def _fetch_eth_candles_with_fallback() -> Tuple[List[Dict[str, Any]], str]:
             if isinstance(candles, list) and len(candles) >= 6:
                 return candles, ""
         except Exception as e:
-            logger.warning(f"Hyperliquid 7 日 K 线获取重试中: {e}")
+            logger.warning(f"Hyperliquid {sym} 7 日 K 线获取重试中: {e}")
 
     try:
         req = urllib.request.Request(
-            "https://data-api.binance.vision/api/v3/klines?symbol=ETHUSDT&interval=4h&limit=42",
+            f"https://data-api.binance.vision/api/v3/klines?symbol={sym}USDT&interval=4h&limit=42",
             headers={"User-Agent": "WenWenDeBot/1.0"},
         )
         with urllib.request.urlopen(req, timeout=6) as resp:
@@ -267,11 +314,11 @@ def _fetch_eth_candles_with_fallback() -> Tuple[List[Dict[str, Any]], str]:
         if len(candles) >= 6:
             return candles, "Binance镜像"
     except Exception as e:
-        logger.warning(f"Binance 镜像 K 线获取失败: {e}")
+        logger.warning(f"Binance 镜像 {sym} K 线获取失败: {e}")
 
     try:
         req = urllib.request.Request(
-            "https://www.okx.com/api/v5/market/candles?instId=ETH-USDT-SWAP&bar=4H&limit=42",
+            f"https://www.okx.com/api/v5/market/candles?instId={sym}-USDT-SWAP&bar=4H&limit=42",
             headers={"User-Agent": "WenWenDeBot/1.0"},
         )
         with urllib.request.urlopen(req, timeout=6) as resp:
@@ -279,9 +326,41 @@ def _fetch_eth_candles_with_fallback() -> Tuple[List[Dict[str, Any]], str]:
         if len(candles) >= 6:
             return candles, "OKX备用"
     except Exception as e:
-        logger.warning(f"OKX 备用 K 线获取失败: {e}")
+        logger.warning(f"OKX 备用 {sym} K 线获取失败: {e}")
 
     return [], ""
+
+
+def _fetch_eth_candles_with_fallback() -> Tuple[List[Dict[str, Any]], str]:
+    """保持向后兼容：默认读取 ETH 7日4h K线"""
+    return _fetch_coin_candles_with_fallback("ETH")
+
+
+def build_ratio_candles(
+    base_candles: List[Dict[str, Any]], quote_candles: List[Dict[str, Any]]
+) -> List[Dict[str, Any]]:
+    """由 BTC 与 ETH 的 K 线合成 BTC/ETH 相对汇率 K 线（用于 WBTC/WETH 双币相关池区间计算）"""
+    n = min(len(base_candles or []), len(quote_candles or []))
+    if n < 6:
+        return []
+    b_tail = base_candles[-n:]
+    q_tail = quote_candles[-n:]
+    out: List[Dict[str, Any]] = []
+    for bc, qc in zip(b_tail, q_tail):
+        try:
+            bh, bl, bcl = float(bc.get("h", 0)), float(bc.get("l", 0)), float(bc.get("c", 0))
+            qh, ql, qcl = float(qc.get("h", 0)), float(qc.get("l", 0)), float(qc.get("c", 0))
+            if bcl > 0 and qcl > 0:
+                c_rat = bcl / qcl
+                h_rat = max(c_rat, (bh / ql) if ql > 0 else c_rat)
+                l_rat = min(c_rat, (bl / qh) if qh > 0 else c_rat)
+                # 保守限制单根跨资产极值毛刺，贴近真实同步相关性
+                h_rat = min(h_rat, c_rat * 1.03)
+                l_rat = max(l_rat, c_rat * 0.97)
+                out.append({"h": h_rat, "l": l_rat, "c": c_rat})
+        except (TypeError, ValueError):
+            continue
+    return out
 
 
 def fetch_adaptive_eth_range_bounds(
@@ -289,13 +368,18 @@ def fetch_adaptive_eth_range_bounds(
     profile: str = "turbo",
     annual_funding_pct: Optional[float] = None,
     funding_guard_enabled: bool = True,
+    pool_pair: str = "ETH_USDC",
 ) -> Dict[str, Any]:
-    """获取包含波动率、趋势偏度与深度负资金费率护栏的自适应 ETH LP 上下界配置"""
+    """获取包含波动率、趋势偏度与深度负资金费率护栏的自适应 LP 上下界配置（支持 ETH_USDC / WBTC_USDC / WBTC_ETH）"""
     raw = (config_value or "auto").strip().lower()
     if raw and raw != "auto":
         return compute_asymmetric_eth_range_from_candles([], config_value, profile=profile)
 
+    spec = get_lp_pool_spec(pool_pair)
     prof = (profile or "turbo").strip().lower()
+    if spec["is_dual_volatile"] and prof != "conservative":
+        prof = "dual_pair"
+
     funding_guard_note = ""
     if (
         funding_guard_enabled
@@ -306,7 +390,16 @@ def fetch_adaptive_eth_range_bounds(
         prof = "yield"
         funding_guard_note = f" [深负费率护栏({float(annual_funding_pct):.1f}%): 切至均衡宽带降磨损]"
 
-    candles, src_tag = _fetch_eth_candles_with_fallback()
+    if spec["is_dual_volatile"]:
+        btc_candles, src_b = _fetch_coin_candles_with_fallback("BTC")
+        eth_candles, _ = _fetch_eth_candles_with_fallback()
+        candles = build_ratio_candles(btc_candles, eth_candles)
+        src_tag = src_b or ""
+    elif spec["base_coin"] == "BTC":
+        candles, src_tag = _fetch_coin_candles_with_fallback("BTC")
+    else:
+        candles, src_tag = _fetch_eth_candles_with_fallback()
+
     if len(candles) >= 6:
         res = compute_asymmetric_eth_range_from_candles(candles, "auto", profile=prof)
         if (
@@ -321,10 +414,10 @@ def fetch_adaptive_eth_range_bounds(
                 f" [高波+负费率双防({float(annual_funding_pct):.1f}% / Vol {res['annual_vol_pct']:.0f}%): 自动切均衡宽带保利润]"
             )
         suffix = f" [{src_tag}]" if src_tag else ""
-        res["reason"] = f"{res['reason']}{suffix}{funding_guard_note}"
+        res["reason"] = f"[{spec['pair_id']}] {res['reason']}{suffix}{funding_guard_note}"
         return res
 
-    fallback_w = 0.15 if prof == "conservative" else (0.09 if prof == "yield" else 0.06)
+    fallback_w = 0.05 if prof == "dual_pair" else (0.15 if prof == "conservative" else (0.09 if prof == "yield" else 0.06))
     return {
         "lower_pct": fallback_w,
         "upper_pct": fallback_w,
@@ -332,7 +425,7 @@ def fetch_adaptive_eth_range_bounds(
         "trend_bias": "NEUTRAL",
         "amplitude_pct": 0.0,
         "annual_vol_pct": 0.0,
-        "reason": f"回退默认 ±{round(fallback_w * 100, 1):g}%{funding_guard_note}",
+        "reason": f"[{spec['pair_id']}] 回退默认 ±{round(fallback_w * 100, 1):g}%{funding_guard_note}",
     }
 
 
@@ -509,8 +602,9 @@ def compute_adaptive_hl_cross_leverage(
     hedged_pct: float = 60.0,
     margin_pct: float = 30.0,
     notional_leverage: float = 0.0,
+    is_dual_volatile: bool = False,
 ) -> Tuple[int, str]:
-    """根据当前分配比例（ETH LP/HL 保证金占比）与真实杠杆自适应选择 HL 全仓上限（不改变强平价，仅防占保率误报）"""
+    """根据当前分配比例（LP/HL 保证金占比）与真实杠杆自适应选择 HL 全仓上限（不改变强平价，仅防占保率误报）"""
     raw = (config_value or "auto").strip().lower()
     if raw and raw != "auto":
         try:
@@ -520,7 +614,8 @@ def compute_adaptive_hl_cross_leverage(
             pass
 
     worst_case_lev = float(hedged_pct) / max(1.0, float(margin_pct))
-    peak_lev = max(float(notional_leverage or 0.0), worst_case_lev * 0.72)
+    factor = 1.0 if is_dual_volatile else 0.72
+    peak_lev = max(float(notional_leverage or 0.0), worst_case_lev * factor)
 
     if peak_lev >= 2.05 or float(notional_leverage or 0.0) >= 1.95:
         return 5, f"比例/杠杆自适应 5x 全仓 (预期峰值杠杆 {peak_lev:.2f}x，释放占保避免误报警)"
@@ -533,8 +628,18 @@ def resolve_alloc_pcts_config(
     raw_stable: Optional[str],
     raw_hedged_lp: Optional[str],
     raw_hl_margin: Optional[str],
+    efficiency_mode: str = "standard",
+    pool_pair: str = "ETH_USDC",
 ) -> Tuple[float, float, float, bool]:
-    """标准化资金分配比例：将空值或含稳健池的旧版默认 (10/65/25、10/60/30) 自动升级为集中高收益配比 (0/68/32)"""
+    """标准化资金分配比例：将空值或含稳健池的旧版默认自动升级；high 压缩模式支持 0/78/22 (单币) 与 0/72/28 (双币)"""
+    eff = (efficiency_mode or "standard").strip().lower()
+    spec = get_lp_pool_spec(pool_pair)
+    default_lp, default_hl = (
+        (72.0, 28.0) if (eff == "high" and spec["is_dual_volatile"])
+        else (78.0, 22.0) if eff == "high"
+        else (DEFAULT_ALLOC_PCTS[1], DEFAULT_ALLOC_PCTS[2])
+    )
+
     def _parse(val: Optional[str], default: float) -> float:
         s = (val or "").strip()
         if not s:
@@ -545,13 +650,13 @@ def resolve_alloc_pcts_config(
             return default
 
     st = _parse(raw_stable, DEFAULT_ALLOC_PCTS[0])
-    lp = _parse(raw_hedged_lp, DEFAULT_ALLOC_PCTS[1])
-    hl = _parse(raw_hl_margin, DEFAULT_ALLOC_PCTS[2])
+    lp = _parse(raw_hedged_lp, default_lp)
+    hl = _parse(raw_hl_margin, default_hl)
 
     is_legacy_tight = abs(st - 10.0) < 1e-6 and abs(lp - 65.0) < 1e-6 and abs(hl - 25.0) < 1e-6
     is_legacy_stable = abs(st - 10.0) < 1e-6 and abs(lp - 60.0) < 1e-6 and abs(hl - 30.0) < 1e-6
     if is_legacy_tight or is_legacy_stable:
-        return DEFAULT_ALLOC_PCTS[0], DEFAULT_ALLOC_PCTS[1], DEFAULT_ALLOC_PCTS[2], True
+        return 0.0, default_lp, default_hl, True
 
     return st, lp, hl, False
 
@@ -560,13 +665,20 @@ def validate_and_balance_alloc_pcts(
     stable_pct: float,
     hedged_pct: float,
     margin_pct: float,
+    efficiency_mode: str = "standard",
+    pool_pair: str = "ETH_USDC",
 ) -> Tuple[float, float, float, Optional[str]]:
-    """校验用户修改后的策略比例：归一化到 100%，并确保 HL 保证金足以承受极端单边下行而不触发爆仓保护"""
+    """校验用户修改后的策略比例：归一化到 100%，并在标准/高压缩效率模式下确保 HL 保证金安全边际"""
     st = max(0.0, float(stable_pct or 0.0))
     lp = max(0.0, float(hedged_pct or 0.0))
     hl = max(0.0, float(margin_pct or 0.0))
+    eff = (efficiency_mode or "standard").strip().lower()
+    spec = get_lp_pool_spec(pool_pair)
     total = st + lp + hl
     if total <= 0:
+        if eff == "high":
+            def_lp, def_hl = (72.0, 28.0) if spec["is_dual_volatile"] else (78.0, 22.0)
+            return 0.0, def_lp, def_hl, f"分配比例无效（总和为 0），已自动恢复压缩高效默认 0/{def_lp:g}/{def_hl:g}"
         return 0.0, 68.0, 32.0, "分配比例无效（总和为 0），已自动恢复集中高收益默认 0/68/32"
 
     notes: List[str] = []
@@ -577,8 +689,11 @@ def validate_and_balance_alloc_pcts(
         notes.append(f"原比例总和≠100%，已等比归一化为 {st:g}/{lp:g}/{hl:g}")
 
     if lp > 0:
-        # 防止最坏情况下 LP 100% 转成 ETH 时 HL 真实杠杆突破 2.3x 接近黑天鹅强平保护线 (2.6x)
-        min_safe_hl = round(max(18.0, min(45.0, lp * 0.44)), 1)
+        if eff == "high":
+            min_safe_hl = round(max(20.0, min(45.0, lp * (0.36 if spec["is_dual_volatile"] else 0.28))), 1)
+        else:
+            # 标准稳健模式：防止最坏情况下 LP 100% 转成裸币时 HL 真实杠杆突破 2.3x
+            min_safe_hl = round(max(18.0, min(45.0, lp * 0.44)), 1)
         if hl < min_safe_hl:
             need_extra = min_safe_hl - hl
             take_lp = min(max(0.0, lp - 20.0), need_extra)
@@ -726,22 +841,27 @@ def compute_idle_sweep_plan(
     eth_mark_px: float,
     idle_usdc_reserve_target: float = 40.0,
     min_sweep_usd: float = 10.0,
+    arb_idle_wbtc: float = 0.0,
+    btc_mark_px: float = 0.0,
 ) -> Dict[str, float]:
-    """计算钱包内超出 $40 追保应急金的零钱闲置余额（仅归集溢出部分进活跃 LP 生息，绝不触碰 $40 备用金）"""
+    """计算钱包内超出追保应急金的零钱闲置余额（仅归集溢出部分进活跃 LP 生息，绝不触碰应急备用金）"""
     surplus_usdc = round(max(0.0, arb_idle_usdc - max(0.0, idle_usdc_reserve_target)), 2)
     surplus_usdt = round(max(0.0, arb_idle_usdt), 2)
     surplus_weth_usd = round(max(0.0, arb_idle_weth * max(0.0, eth_mark_px)), 2)
+    surplus_wbtc_usd = round(max(0.0, arb_idle_wbtc * max(0.0, btc_mark_px)), 2)
 
-    eth_lp_sweep_usd = round(surplus_usdc + surplus_weth_usd, 2)
+    eth_lp_sweep_usd = round(surplus_usdc + surplus_weth_usd + surplus_wbtc_usd, 2)
     if eth_lp_sweep_usd < min_sweep_usd:
         surplus_usdc = 0.0
         surplus_weth_usd = 0.0
+        surplus_wbtc_usd = 0.0
         eth_lp_sweep_usd = 0.0
 
     stable_lp_sweep_usd = surplus_usdt if surplus_usdt >= 5.0 else 0.0
     return {
         "sweep_usdc_usd": surplus_usdc,
         "sweep_weth_usd": surplus_weth_usd,
+        "sweep_wbtc_usd": surplus_wbtc_usd,
         "sweep_usdt_usd": round(stable_lp_sweep_usd, 2),
         "eth_lp_sweep_usd": eth_lp_sweep_usd,
         "stable_lp_sweep_usd": round(stable_lp_sweep_usd, 2),
@@ -798,8 +918,11 @@ def evaluate_autonomous_risk(
     shock_freeze_2h_move_pct: float = 0.12,
     oor_edge_distance_pct: Optional[float] = None,
     oor_hysteresis_pct: float = 0.003,
+    oor_direction: Optional[str] = None,
+    downside_oor_confirm_sec: Optional[int] = None,
+    max_notional_leverage: float = 2.6,
 ) -> Dict[str, Any]:
-    """根据当前持仓、价差、实际杠杆、强平距离、出圈边缘迟滞与防抵消锁返回全自动保本决策"""
+    """根据当前持仓、价差、实际杠杆、强平距离、出圈边缘迟滞、下破锁死防磨损与防抵消锁返回全自动保本决策"""
 
     # 1. 稳定币脱锚跟踪（连续 2 次偏离 >= 1.2% 约 60 秒即触发）
     if stable_present and stable_price > 0 and abs(stable_price - 1.0) >= 0.012:
@@ -815,13 +938,14 @@ def evaluate_autonomous_risk(
 
     # 3. 超级黑天鹅自动避险判定（最高优先级：保本防爆仓/防脱锚）
     emergency_reason: Optional[str] = None
+    safe_lev_cap = max(2.2, float(max_notional_leverage or 2.6))
     if auto_black_swan_enabled:
         if next_depeg_streak >= 2:
             emergency_reason = f"STABLECOIN_DEPEG (USDC/USDT0={stable_price:.4f})"
         elif margin_ratio >= margin_emergency_ratio:
             emergency_reason = f"MARGIN_CRITICAL ({margin_ratio * 100:.1f}% >= {margin_emergency_ratio * 100:.0f}%)"
-        elif notional_leverage >= 2.6:
-            emergency_reason = f"LEVERAGE_CRITICAL ({notional_leverage:.2f}x >= 2.60x)"
+        elif notional_leverage >= safe_lev_cap:
+            emergency_reason = f"LEVERAGE_CRITICAL ({notional_leverage:.2f}x >= {safe_lev_cap:.2f}x)"
         elif liq_distance_pct is not None and liq_distance_pct <= 0.22:
             emergency_reason = f"LIQ_DISTANCE_CRITICAL (强平距离仅 {liq_distance_pct * 100:.1f}%)"
         elif next_severe_div_since is not None and (now_ts - next_severe_div_since) >= extreme_div_confirm_sec:
@@ -861,6 +985,8 @@ def evaluate_autonomous_risk(
             "anti_whipsaw_reason": "",
             "oor_hysteresis_hold": False,
             "pre_recenter_hold": False,
+            "downside_lock_hold": False,
+            "effective_oor_confirm_sec": out_of_range_confirm_sec,
             "required_threshold_usd": round(effective_threshold_usd, 2),
             "pending_hedge_since": None,
             "shock_hold": False,
@@ -870,10 +996,11 @@ def evaluate_autonomous_risk(
             "severe_div_since": next_severe_div_since,
         }
 
-    # 5. 自动跨链追保（保证金率 >= 68% 或 实际杠杆 >= 2.0x 且钱包有 >= 10 USDC）
+    # 5. 自动跨链追保（保证金率 >= 68% 或 实际杠杆接近上限 且钱包有 >= 10 USDC）
+    rescue_lev_trigger = max(2.0, safe_lev_cap - 0.55)
     rescue_deposit_usdc = 0.0
     if (
-        (margin_ratio >= margin_rescue_ratio or notional_leverage >= 2.0)
+        (margin_ratio >= margin_rescue_ratio or notional_leverage >= rescue_lev_trigger)
         and arb_idle_usdc >= 10.0
         and (last_margin_rescue_ts <= 0.0 or (now_ts - last_margin_rescue_ts) >= 300)
     ):
@@ -887,7 +1014,20 @@ def evaluate_autonomous_risk(
         or price_move_2h_pct >= shock_freeze_2h_move_pct
     )
 
-    # 7. 自动重开判断（ETH 池 & 稳定币池）
+    # 7. 自动重开判断（单边币池下破锁死零 IL 延后重开防割肉磨损；上破空仓 U 本位则快速重开恢复收租）
+    is_downside_break = (not lp_in_range) and str(oor_direction or "").upper() == "DOWN"
+    effective_oor_confirm_sec = (
+        max(out_of_range_confirm_sec, int(downside_oor_confirm_sec))
+        if (is_downside_break and downside_oor_confirm_sec is not None and int(downside_oor_confirm_sec) > 0)
+        else out_of_range_confirm_sec
+    )
+    downside_lock_hold = bool(
+        is_downside_break
+        and next_oor_since is not None
+        and (now_ts - next_oor_since) < effective_oor_confirm_sec
+        and effective_oor_confirm_sec > out_of_range_confirm_sec
+    )
+
     recenter_cooldown_ok = last_recenter_ts <= 0.0 or (now_ts - last_recenter_ts) >= recenter_cooldown_sec
     recenter_eth = False
     if (
@@ -895,7 +1035,7 @@ def evaluate_autonomous_risk(
         and not shock_hold
         and not oor_hysteresis_hold
         and next_oor_since is not None
-        and (now_ts - next_oor_since) >= out_of_range_confirm_sec
+        and (now_ts - next_oor_since) >= effective_oor_confirm_sec
         and price_divergence <= max_price_divergence
         and recenter_cooldown_ok
         and recenter_count_24h < max_daily_recenters
@@ -943,7 +1083,7 @@ def evaluate_autonomous_risk(
     is_urgent = delta_usd >= emergency_delta_trigger
 
     oor_elapsed_sec = (now_ts - next_oor_since) if next_oor_since is not None else 0.0
-    oor_remaining_sec = max(0.0, out_of_range_confirm_sec - oor_elapsed_sec) if next_oor_since is not None else float("inf")
+    oor_remaining_sec = max(0.0, effective_oor_confirm_sec - oor_elapsed_sec) if next_oor_since is not None else float("inf")
     recenter_imminent = bool(
         auto_recenter_enabled
         and not lp_in_range
@@ -998,6 +1138,8 @@ def evaluate_autonomous_risk(
         "anti_whipsaw_reason": anti_whipsaw_reason,
         "oor_hysteresis_hold": oor_hysteresis_hold,
         "pre_recenter_hold": pre_recenter_hold,
+        "downside_lock_hold": downside_lock_hold,
+        "effective_oor_confirm_sec": effective_oor_confirm_sec,
         "required_threshold_usd": required_threshold_usd,
         "pending_hedge_since": next_pending_hedge_since,
         "shock_hold": shock_hold,

@@ -207,6 +207,67 @@ def compute_dynamic_grid_params(
     }
 
 
+def compute_grid_rung_price(
+    anchor_px: float,
+    rung_idx: int,
+    buy_step_pct: float,
+    sell_step_pct: float,
+) -> float:
+    """计算相对于锚点 anchor_px 的第 rung_idx 档网格价格（负数为下方买档，正数为上方卖档）"""
+    if anchor_px <= 0:
+        return 0.0
+    if rung_idx == 0:
+        return float(anchor_px)
+    if rung_idx < 0:
+        m = -rung_idx
+        cum_pct = sum(buy_step_pct * (1.0 + 0.08 * min(j, 6)) for j in range(m))
+        return float(anchor_px) * max(0.05, 1.0 - cum_pct)
+    m = rung_idx
+    cum_pct = sum(sell_step_pct * (1.0 + 0.08 * min(j, 6)) for j in range(m))
+    return float(anchor_px) * (1.0 + cum_pct)
+
+
+def advance_active_rung_offset(
+    *,
+    prev_offset: int,
+    anchor_px: float,
+    buy_step_pct: float,
+    sell_step_pct: float,
+    mark_px: float,
+    prev_szi: Optional[float] = None,
+    current_szi: float = 0.0,
+    min_szi_delta: float = 0.002,
+    max_offset: int = 8,
+) -> int:
+    """随成交或价格跨档推进当前中心档位，防止同一价格反复补买并自动在相邻+1档挂出止盈单"""
+    if anchor_px <= 0 or mark_px <= 0:
+        return prev_offset
+
+    offset = int(prev_offset)
+    while offset > -max_offset:
+        down_px = compute_grid_rung_price(anchor_px, offset - 1, buy_step_pct, sell_step_pct)
+        if mark_px <= down_px * 1.0005:
+            offset -= 1
+        else:
+            break
+
+    while offset < max_offset:
+        up_px = compute_grid_rung_price(anchor_px, offset + 1, buy_step_pct, sell_step_pct)
+        if mark_px >= up_px * 0.9995:
+            offset += 1
+        else:
+            break
+
+    if offset == prev_offset and prev_szi is not None:
+        szi_delta = float(current_szi) - float(prev_szi)
+        if szi_delta >= min_szi_delta:
+            offset = max(-max_offset, prev_offset - 1)
+        elif szi_delta <= -min_szi_delta:
+            offset = min(max_offset, prev_offset + 1)
+
+    return offset
+
+
 def build_desired_grid_orders(
     *,
     account_val_usd: float,
@@ -219,12 +280,13 @@ def build_desired_grid_orders(
     max_leverage: float = 1.5,
     halt_buy_open: bool = False,
     halt_sell_open: bool = False,
+    active_rung_offset: int = 0,
 ) -> List[Dict[str, Any]]:
     """
     生成严格的 Pure-Maker (ALO) 目标网格挂单列表：
       - 硬杠杆封顶 <= 2.0x
       - 持仓越高，顺向加仓仓位自动衰减；反向止盈优先平仓
-      - 价格严格钳制在盘口后方 (buy < best_ask, sell > best_bid)，且绝不在 BBO 堆叠重复档位
+      - 价格严格钳制在盘口后方 (buy < best_ask, sell > best_bid)，且绝不在当前已成交档位重复补挂
     """
     if account_val_usd <= 0 or mark_px <= 0 or best_bid <= 0 or best_ask <= best_bid:
         return []
@@ -268,11 +330,10 @@ def build_desired_grid_orders(
         taper = max(0.35, 1.0 - 0.65 * (inv_ratio ** 1.35))
         return base_notional * taper, False
 
-    # 生成买单档位 (由近到远)
-    cum_buy_pct = 0.0
+    # 生成买单档位 (围绕 active_rung_offset 由近到远向下排布)
     for i in range(buy_levels):
-        cum_buy_pct += buy_step * (1.0 + 0.08 * i)
-        raw_px = anchor_px * (1.0 - cum_buy_pct)
+        rung_k = int(active_rung_offset) - (i + 1)
+        raw_px = compute_grid_rung_price(anchor_px, rung_k, buy_step, sell_step)
         px = format_hl_px_value(raw_px, sz_decimals)
         if px <= 0:
             continue
@@ -307,14 +368,14 @@ def build_desired_grid_orders(
                 "notional_usd": round(sz * px, 2),
                 "reduce_only": reduce_only,
                 "level_idx": i + 1,
+                "rung_idx": rung_k,
             }
         )
 
-    # 生成卖单档位 (由近到远)
-    cum_sell_pct = 0.0
+    # 生成卖单档位 (围绕 active_rung_offset 由近到远向上排布)
     for i in range(sell_levels):
-        cum_sell_pct += sell_step * (1.0 + 0.08 * i)
-        raw_px = anchor_px * (1.0 + cum_sell_pct)
+        rung_k = int(active_rung_offset) + (i + 1)
+        raw_px = compute_grid_rung_price(anchor_px, rung_k, buy_step, sell_step)
         px = format_hl_px_value(raw_px, sz_decimals)
         if px <= 0:
             continue
@@ -349,6 +410,7 @@ def build_desired_grid_orders(
                 "notional_usd": round(sz * px, 2),
                 "reduce_only": reduce_only,
                 "level_idx": i + 1,
+                "rung_idx": rung_k,
             }
         )
 

@@ -16,6 +16,7 @@ logger = logging.getLogger("Univ3Helpers")
 
 # ================= Arbitrum One 官方不可变合约地址 =================
 ARB_CHAIN_ID = 42161
+ARB_WBTC = Web3.to_checksum_address("0x2f2a2543B76A4166549F7aaB2e75Bef0aefC5B0f")  # 8 decimals
 ARB_WETH = Web3.to_checksum_address("0x82aF49447D8a07e3bd95BD0d56f35241523fBab1")  # 18 decimals
 ARB_USDC = Web3.to_checksum_address("0xaf88d065e77c8cC2239327C5EDb3A432268e5831")  # 6 decimals (Native USDC)
 ARB_USDT = Web3.to_checksum_address("0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9")  # 6 decimals (Native USDT)
@@ -455,31 +456,50 @@ def compute_oracle_guarded_min_out(
     amount_in_raw: int,
     token_in_is_token0: bool,
     pool_raw_price_1_per_0: float,
-    pool_eth_usd: float,
+    pool_eth_usd: float = 0.0,
     dec0: int,
     dec1: int,
     fee: int,
     max_slippage: float,
     external_ref_eth_usd: Optional[float] = None,
+    pool_price_1_per_0: Optional[float] = None,
+    external_ref_price_1_per_0: Optional[float] = None,
 ) -> Tuple[int, float]:
-    """使用链上池价与外部标价交叉保护计算 amountOutMinimum，防范同区块 slot0 夹子操纵"""
+    """使用链上池价与外部标价交叉保护计算 amountOutMinimum，兼容单币 U 本位与 WBTC/WETH 双币比例池，防范 slot0 夹子操纵"""
     if token_in_is_token0:
         pool_expected_out = amount_in_raw * pool_raw_price_1_per_0
     else:
         pool_expected_out = amount_in_raw / pool_raw_price_1_per_0
 
     anchored_expected_out = pool_expected_out
-    if external_ref_eth_usd is not None and external_ref_eth_usd > 0 and pool_eth_usd > 0:
+    max_guard_div = max(0.025, max_slippage * 2.5)
+    scale = 10 ** (dec0 - dec1)
+
+    if external_ref_price_1_per_0 is not None and external_ref_price_1_per_0 > 0:
+        p_pool = (
+            float(pool_price_1_per_0)
+            if (pool_price_1_per_0 is not None and pool_price_1_per_0 > 0)
+            else (pool_raw_price_1_per_0 * scale)
+        )
+        if p_pool > 0:
+            div = abs(p_pool - external_ref_price_1_per_0) / external_ref_price_1_per_0
+            if div > max_guard_div:
+                raise RuntimeError(
+                    f"🛡️ 链上池价({p_pool:.6g})与外部公允标价({external_ref_price_1_per_0:.6g})偏离 "
+                    f"{div * 100:.2f}% > 安全阈值 {max_guard_div * 100:.2f}%，拦截换币以防夹子/流动性失真"
+                )
+        ext_raw_price = float(external_ref_price_1_per_0) / scale
+        ext_expected_out = (amount_in_raw * ext_raw_price) if token_in_is_token0 else (amount_in_raw / ext_raw_price)
+        anchored_expected_out = max(pool_expected_out, ext_expected_out)
+    elif external_ref_eth_usd is not None and external_ref_eth_usd > 0 and pool_eth_usd > 0:
         div = abs(pool_eth_usd - external_ref_eth_usd) / external_ref_eth_usd
-        max_guard_div = max(0.025, max_slippage * 2.5)
         if div > max_guard_div:
             raise RuntimeError(
                 f"🛡️ 链上池价(${pool_eth_usd:.2f})与外部公允标价(${external_ref_eth_usd:.2f})偏离 "
                 f"{div * 100:.2f}% > 安全阈值 {max_guard_div * 100:.2f}%，拦截换币以防夹子/流动性失真"
             )
-        ext_raw_price = float(external_ref_eth_usd) / (10 ** (dec0 - dec1))
+        ext_raw_price = float(external_ref_eth_usd) / scale
         ext_expected_out = (amount_in_raw * ext_raw_price) if token_in_is_token0 else (amount_in_raw / ext_raw_price)
-        # 取外部公允价与池内预期中更保护买方/卖方的保守下限基准
         anchored_expected_out = max(pool_expected_out, ext_expected_out)
 
     fee_factor = 1.0 - (fee / 1_000_000.0)
@@ -497,6 +517,8 @@ def swap_exact_input_single(
     max_slippage: float,
     dry_run: bool = False,
     external_ref_eth_usd: Optional[float] = None,
+    external_ref_btc_usd: Optional[float] = None,
+    external_ref_price_1_per_0: Optional[float] = None,
 ) -> int:
     if amount_in_raw <= 0:
         return 0
@@ -506,15 +528,31 @@ def swap_exact_input_single(
     raw_price_1_per_0 = sqrt_p ** 2
     token_in_is_0 = Web3.to_checksum_address(token_in) == pool["token0"]
 
-    is_eth_usdc_pair = (
-        {pool["token0"].lower(), pool["token1"].lower()} == {ARB_WETH.lower(), ARB_USDC.lower()}
-    )
+    t0_l = pool["token0"].lower()
+    t1_l = pool["token1"].lower()
+    is_eth_usdc_pair = {t0_l, t1_l} == {ARB_WETH.lower(), ARB_USDC.lower()}
+    is_btc_usdc_pair = {t0_l, t1_l} == {ARB_WBTC.lower(), ARB_USDC.lower()}
+    is_btc_eth_pair = {t0_l, t1_l} == {ARB_WBTC.lower(), ARB_WETH.lower()}
+
     pool_eth_usd = (
         pool["price_1_per_0"]
-        if pool["token0"].lower() == ARB_WETH.lower()
+        if t0_l == ARB_WETH.lower()
         else (1.0 / pool["price_1_per_0"] if pool["price_1_per_0"] > 0 else 0.0)
     )
     ref_eth_usd = external_ref_eth_usd if is_eth_usdc_pair else None
+    ref_1_per_0 = external_ref_price_1_per_0
+    if ref_1_per_0 is None:
+        if is_btc_usdc_pair and external_ref_btc_usd and external_ref_btc_usd > 0:
+            ref_1_per_0 = external_ref_btc_usd if t0_l == ARB_WBTC.lower() else (1.0 / external_ref_btc_usd)
+        elif (
+            is_btc_eth_pair
+            and external_ref_btc_usd
+            and external_ref_btc_usd > 0
+            and external_ref_eth_usd
+            and external_ref_eth_usd > 0
+        ):
+            ratio_btc_eth = external_ref_btc_usd / external_ref_eth_usd
+            ref_1_per_0 = ratio_btc_eth if t0_l == ARB_WBTC.lower() else (1.0 / ratio_btc_eth)
 
     amount_out_min, anchored_expected_out = compute_oracle_guarded_min_out(
         amount_in_raw=amount_in_raw,
@@ -526,6 +564,8 @@ def swap_exact_input_single(
         fee=fee,
         max_slippage=max_slippage,
         external_ref_eth_usd=ref_eth_usd,
+        pool_price_1_per_0=pool["price_1_per_0"],
+        external_ref_price_1_per_0=ref_1_per_0,
     )
     fee_factor = 1.0 - (fee / 1_000_000.0)
 
@@ -861,6 +901,51 @@ def close_and_collect_position(
     return bal0, bal1
 
 
+def _resolve_token_usd_price(
+    token_addr: str,
+    eth_price_usd: float = 0.0,
+    btc_price_usd: float = 0.0,
+    token_prices_usd: Optional[Dict[str, float]] = None,
+) -> float:
+    addr_l = str(token_addr or "").strip().lower()
+    if token_prices_usd:
+        for k, v in token_prices_usd.items():
+            if str(k).strip().lower() == addr_l and float(v or 0.0) > 0:
+                return float(v)
+    if addr_l in (ARB_USDC.lower(), ARB_USDT.lower()):
+        return 1.0
+    if addr_l == ARB_WETH.lower():
+        return float(eth_price_usd or 0.0)
+    if addr_l == ARB_WBTC.lower():
+        return float(btc_price_usd or 0.0)
+    return 0.0
+
+
+def _resolve_pair_usd_prices(
+    token0: str,
+    token1: str,
+    price_1_per_0: float,
+    eth_price_usd: float = 0.0,
+    btc_price_usd: float = 0.0,
+    token_prices_usd: Optional[Dict[str, float]] = None,
+) -> Tuple[float, float]:
+    px0 = _resolve_token_usd_price(token0, eth_price_usd, btc_price_usd, token_prices_usd)
+    px1 = _resolve_token_usd_price(token1, eth_price_usd, btc_price_usd, token_prices_usd)
+    if px0 <= 0 and px1 > 0 and price_1_per_0 > 0:
+        px0 = px1 * price_1_per_0
+    if px1 <= 0 and px0 > 0 and price_1_per_0 > 0:
+        px1 = px0 / price_1_per_0
+    return px0, px1
+
+
+def compute_min_swap_raw_for_token1(token1_usd: float, dec1: int, min_usd: float = 1.0) -> int:
+    """将 $min_usd 的最小换币防尘阈值换算为 token1 的最小链上单位（避免 token1 为 WETH 时 1.0*10^18 错当成 1 美元）"""
+    px1 = float(token1_usd or 0.0)
+    if px1 <= 0:
+        px1 = 1.0
+    return max(1, int((float(min_usd) / px1) * (10 ** int(dec1))))
+
+
 def compound_v3_position_fees(
     w3: Web3,
     account: Any,
@@ -868,19 +953,23 @@ def compound_v3_position_fees(
     eth_price_usd: float = 0.0,
     min_compound_usd: float = 6.0,
     dry_run: bool = False,
+    btc_price_usd: float = 0.0,
+    token_prices_usd: Optional[Dict[str, float]] = None,
 ) -> float:
-    """当 LP 处于区间内且待领手续费达到阈值时，仅使用本次领回的手续费原地复投（绝不挪用钱包 $40 备用金）"""
+    """当 LP 处于区间内且待领手续费达到阈值时，仅使用本次领回的手续费原地复投（绝不挪用钱包备用金）"""
     details = get_uniswap_position_details(w3, token_id)
     if details["liquidity"] <= 0 or not details["in_range"]:
         return 0.0
 
-    if details["token0"] == ARB_WETH:
-        fee_usd = details["unclaimed_fees0"] * max(eth_price_usd, details["price_1_per_0"]) + details["unclaimed_fees1"]
-    elif details["token1"] == ARB_WETH:
-        px = eth_price_usd if eth_price_usd > 0 else (1.0 / details["price_1_per_0"] if details["price_1_per_0"] > 0 else 0.0)
-        fee_usd = details["unclaimed_fees1"] * px + details["unclaimed_fees0"]
-    else:
-        fee_usd = details["unclaimed_fees0"] + details["unclaimed_fees1"]
+    px0, px1 = _resolve_pair_usd_prices(
+        details["token0"],
+        details["token1"],
+        details["price_1_per_0"],
+        eth_price_usd=eth_price_usd,
+        btc_price_usd=btc_price_usd,
+        token_prices_usd=token_prices_usd,
+    )
+    fee_usd = details["unclaimed_fees0"] * px0 + details["unclaimed_fees1"] * px1
 
     if fee_usd < min_compound_usd:
         return 0.0
@@ -912,25 +1001,51 @@ def compound_v3_position_fees(
     if total_in_1 > 0:
         target0_in_1 = total_in_1 * frac0
         cur0_in_1 = got0 * raw_px_1_per_0
-        if details["token0"] == ARB_WETH:
-            min_swap_usd_in_1 = 1.0 * (10 ** details["dec1"])
-        else:
-            min_swap_usd_in_1 = 1.0 * (10 ** details["dec1"])
-        is_stable_pool = details["token0"] != ARB_WETH and details["token1"] != ARB_WETH
+        px1_post = _resolve_pair_usd_prices(
+            details["token0"],
+            details["token1"],
+            pool["price_1_per_0"],
+            eth_price_usd=eth_price_usd,
+            btc_price_usd=btc_price_usd,
+            token_prices_usd=token_prices_usd,
+        )[1]
+        min_swap_usd_in_1 = compute_min_swap_raw_for_token1(px1_post, details["dec1"], min_usd=1.0)
+        is_stable_pool = (
+            details["token0"].lower() in (ARB_USDC.lower(), ARB_USDT.lower())
+            and details["token1"].lower() in (ARB_USDC.lower(), ARB_USDT.lower())
+        )
         swap_slip = 0.003 if is_stable_pool else 0.005
 
         if cur0_in_1 > target0_in_1 + min_swap_usd_in_1 and raw_px_1_per_0 > 0:
             swap0_raw = min(got0, int((cur0_in_1 - target0_in_1) / raw_px_1_per_0))
             if swap0_raw > 0:
                 got1 += swap_exact_input_single(
-                    w3, account, details["token0"], details["token1"], details["fee"], swap0_raw, swap_slip, dry_run=False
+                    w3,
+                    account,
+                    details["token0"],
+                    details["token1"],
+                    details["fee"],
+                    swap0_raw,
+                    swap_slip,
+                    dry_run=False,
+                    external_ref_eth_usd=eth_price_usd or None,
+                    external_ref_btc_usd=btc_price_usd or None,
                 )
                 got0 -= swap0_raw
         elif target0_in_1 > cur0_in_1 + min_swap_usd_in_1:
             swap1_raw = min(got1, int(target0_in_1 - cur0_in_1))
             if swap1_raw > 0:
                 got0 += swap_exact_input_single(
-                    w3, account, details["token1"], details["token0"], details["fee"], swap1_raw, swap_slip, dry_run=False
+                    w3,
+                    account,
+                    details["token1"],
+                    details["token0"],
+                    details["fee"],
+                    swap1_raw,
+                    swap_slip,
+                    dry_run=False,
+                    external_ref_eth_usd=eth_price_usd or None,
+                    external_ref_btc_usd=btc_price_usd or None,
                 )
                 got1 -= swap1_raw
 
@@ -957,8 +1072,10 @@ def sweep_idle_surplus_to_lp(
     reserve_usdc_usd: float = 40.0,
     min_sweep_usd: float = 10.0,
     dry_run: bool = False,
+    btc_price_usd: float = 0.0,
+    token_prices_usd: Optional[Dict[str, float]] = None,
 ) -> float:
-    """将钱包内超出 $40 追保应急金的闲置零钱（多出的 USDC/WETH 或多余 USDT0）自动按区间比例归集进活跃 LP 生息"""
+    """将钱包内超出追保应急金的闲置零钱（WETH/WBTC/USDC 或多余 USDT0）自动按区间比例归集进活跃 LP 生息"""
     details = get_uniswap_position_details(w3, token_id)
     if details["liquidity"] <= 0 or not details["in_range"]:
         return 0.0
@@ -967,7 +1084,12 @@ def sweep_idle_surplus_to_lp(
     token1 = details["token1"]
     dec0 = details["dec0"]
     dec1 = details["dec1"]
-    is_eth_pool = token0 == ARB_WETH or token1 == ARB_WETH
+    t0_l = token0.lower()
+    t1_l = token1.lower()
+    is_volatile_pool = (
+        t0_l in (ARB_WETH.lower(), ARB_WBTC.lower())
+        or t1_l in (ARB_WETH.lower(), ARB_WBTC.lower())
+    )
 
     if dry_run:
         return 0.0
@@ -975,30 +1097,66 @@ def sweep_idle_surplus_to_lp(
     bal0_raw, _ = get_erc20_balance(w3, token0, account.address)
     bal1_raw, _ = get_erc20_balance(w3, token1, account.address)
 
-    if is_eth_pool:
-        if token1 == ARB_USDC:
+    if is_volatile_pool:
+        if t1_l == ARB_USDC.lower():
             reserve1_raw = int(max(0.0, reserve_usdc_usd) * (10 ** dec1))
             avail0 = bal0_raw
             avail1 = max(0, bal1_raw - reserve1_raw)
-        elif token0 == ARB_USDC:
+        elif t0_l == ARB_USDC.lower():
             reserve0_raw = int(max(0.0, reserve_usdc_usd) * (10 ** dec0))
             avail0 = max(0, bal0_raw - reserve0_raw)
             avail1 = bal1_raw
         else:
-            return 0.0
+            # 双波动代币池 (如 WBTC/WETH)：钱包 ERC20 WETH 与原生 Gas ETH 隔离，ERC20 WBTC/WETH 及溢出 USDC 均可安全归集
+            avail0 = bal0_raw
+            avail1 = bal1_raw
+            usdc_raw, usdc_dec = get_erc20_balance(w3, ARB_USDC, account.address)
+            surplus_usdc_raw = max(0, usdc_raw - int(max(0.0, reserve_usdc_usd) * (10 ** usdc_dec)))
+            if surplus_usdc_raw >= int(min_sweep_usd * (10 ** usdc_dec)):
+                pool_pre = get_pool_state(w3, token0, token1, details["fee"])
+                frac_u = compute_optimal_token0_value_fraction(pool_pre["sqrt_p"], details["tick_lower"], details["tick_upper"])
+                usdc_for_0 = int(surplus_usdc_raw * frac_u)
+                usdc_for_1 = surplus_usdc_raw - usdc_for_0
+                if usdc_for_0 > 0:
+                    avail0 += swap_exact_input_single(
+                        w3,
+                        account,
+                        ARB_USDC,
+                        token0,
+                        500,
+                        usdc_for_0,
+                        0.005,
+                        dry_run=False,
+                        external_ref_eth_usd=eth_price_usd or None,
+                        external_ref_btc_usd=btc_price_usd or None,
+                    )
+                if usdc_for_1 > 0:
+                    avail1 += swap_exact_input_single(
+                        w3,
+                        account,
+                        ARB_USDC,
+                        token1,
+                        500,
+                        usdc_for_1,
+                        0.005,
+                        dry_run=False,
+                        external_ref_eth_usd=eth_price_usd or None,
+                        external_ref_btc_usd=btc_price_usd or None,
+                    )
     else:
-        # 稳定币池仅归集闲置 USDT0 零钱，避免把应投给 ETH 池的多余 USDC 锁进低波动稳定币池
-        avail0 = bal0_raw if token0 == ARB_USDT else 0
-        avail1 = bal1_raw if token1 == ARB_USDT else 0
+        avail0 = bal0_raw if t0_l == ARB_USDT.lower() else 0
+        avail1 = bal1_raw if t1_l == ARB_USDT.lower() else 0
 
     pool = get_pool_state(w3, token0, token1, details["fee"])
-    px_eth = eth_price_usd if eth_price_usd > 0 else (pool["price_1_per_0"] if token0 == ARB_WETH else (1.0 / pool["price_1_per_0"] if pool["price_1_per_0"] > 0 else 0.0))
-    if token0 == ARB_WETH:
-        total_usd = (avail0 / (10 ** dec0)) * px_eth + (avail1 / (10 ** dec1))
-    elif token1 == ARB_WETH:
-        total_usd = (avail0 / (10 ** dec0)) + (avail1 / (10 ** dec1)) * px_eth
-    else:
-        total_usd = (avail0 / (10 ** dec0)) + (avail1 / (10 ** dec1))
+    px0, px1 = _resolve_pair_usd_prices(
+        token0,
+        token1,
+        pool["price_1_per_0"],
+        eth_price_usd=eth_price_usd,
+        btc_price_usd=btc_price_usd,
+        token_prices_usd=token_prices_usd,
+    )
+    total_usd = (avail0 / (10 ** dec0)) * px0 + (avail1 / (10 ** dec1)) * px1
 
     if total_usd < min_sweep_usd:
         return 0.0
@@ -1009,26 +1167,46 @@ def sweep_idle_surplus_to_lp(
     if total_in_1 > 0:
         target0_in_1 = total_in_1 * frac0
         cur0_in_1 = avail0 * raw_px_1_per_0
-        min_swap_usd_in_1 = 1.0 * (10 ** dec1)
-        swap_slip = 0.005 if is_eth_pool else 0.003
+        min_swap_usd_in_1 = compute_min_swap_raw_for_token1(px1, dec1, min_usd=1.0)
+        swap_slip = 0.005 if is_volatile_pool else 0.003
 
         if cur0_in_1 > target0_in_1 + min_swap_usd_in_1 and raw_px_1_per_0 > 0:
             swap0_raw = min(avail0, int((cur0_in_1 - target0_in_1) / raw_px_1_per_0))
             if swap0_raw > 0:
                 avail1 += swap_exact_input_single(
-                    w3, account, token0, token1, details["fee"], swap0_raw, swap_slip, dry_run=False
+                    w3,
+                    account,
+                    token0,
+                    token1,
+                    details["fee"],
+                    swap0_raw,
+                    swap_slip,
+                    dry_run=False,
+                    external_ref_eth_usd=eth_price_usd or None,
+                    external_ref_btc_usd=btc_price_usd or None,
                 )
                 avail0 -= swap0_raw
         elif target0_in_1 > cur0_in_1 + min_swap_usd_in_1:
             swap1_raw = min(avail1, int(target0_in_1 - cur0_in_1))
             if swap1_raw > 0:
                 avail0 += swap_exact_input_single(
-                    w3, account, token1, token0, details["fee"], swap1_raw, swap_slip, dry_run=False
+                    w3,
+                    account,
+                    token1,
+                    token0,
+                    details["fee"],
+                    swap1_raw,
+                    swap_slip,
+                    dry_run=False,
+                    external_ref_eth_usd=eth_price_usd or None,
+                    external_ref_btc_usd=btc_price_usd or None,
                 )
                 avail1 -= swap1_raw
 
     if avail0 > 0 or avail1 > 0:
-        logger.info(f"🧲 [零钱自动归集生息] 已自动扫入约 ${total_usd:.2f} 溢出闲置余额到 LP #{token_id}（已完好保留 ${reserve_usdc_usd:.0f} 追保金）")
+        logger.info(
+            f"🧲 [零钱自动归集生息] 已自动扫入约 ${total_usd:.2f} 溢出闲置余额到 LP #{token_id}（已完好保留 ${reserve_usdc_usd:.0f} 追保金）"
+        )
         increase_v3_position(
             w3,
             account,
@@ -1042,6 +1220,145 @@ def sweep_idle_surplus_to_lp(
         )
         return round(total_usd, 2)
     return 0.0
+
+
+def extract_lp_pool_metrics(
+    details: Dict[str, Any],
+    eth_mark_px: float = 0.0,
+    btc_mark_px: float = 0.0,
+) -> Dict[str, Any]:
+    """将链上 Uniswap V3 LP 持仓统一解析为多池标准敞口与估值结构 (ETH_USDC / WBTC_USDC / WBTC_ETH)"""
+    t0_l = str(details.get("token0") or "").strip().lower()
+    t1_l = str(details.get("token1") or "").strip().lower()
+    amt0 = float(details.get("amount0", 0.0) or 0.0)
+    amt1 = float(details.get("amount1", 0.0) or 0.0)
+    fee0 = float(details.get("unclaimed_fees0", 0.0) or 0.0)
+    fee1 = float(details.get("unclaimed_fees1", 0.0) or 0.0)
+    p_1_per_0 = float(details.get("price_1_per_0", 0.0) or 0.0)
+    p_low = float(details.get("price_lower", 0.0) or 0.0)
+    p_high = float(details.get("price_upper", 0.0) or 0.0)
+
+    eth_px = float(eth_mark_px or 0.0)
+    btc_px = float(btc_mark_px or 0.0)
+
+    if {t0_l, t1_l} == {ARB_WBTC.lower(), ARB_WETH.lower()}:
+        is_btc0 = t0_l == ARB_WBTC.lower()
+        btc_amt = amt0 if is_btc0 else amt1
+        eth_amt = amt1 if is_btc0 else amt0
+        fees_btc = fee0 if is_btc0 else fee1
+        fees_eth = fee1 if is_btc0 else fee0
+        uni_disp = p_1_per_0 if is_btc0 else (1.0 / p_1_per_0 if p_1_per_0 > 0 else 0.0)
+        disp_low = p_low if is_btc0 else (1.0 / p_high if p_high > 0 else 0.0)
+        disp_high = p_high if is_btc0 else (1.0 / p_low if p_low > 0 else 0.0)
+        ext_ref_disp = (btc_px / eth_px) if (btc_px > 0 and eth_px > 0) else uni_disp
+        lp_val = btc_amt * btc_px + eth_amt * eth_px
+        fees_usd = fees_btc * btc_px + fees_eth * eth_px
+        return {
+            "pair_id": "WBTC_ETH",
+            "label": "WBTC / WETH 0.05%",
+            "is_dual_volatile": True,
+            "hedge_coins": ("BTC", "ETH"),
+            "btc_amt": btc_amt,
+            "eth_amt": eth_amt,
+            "usdc_amt": 0.0,
+            "fees_btc": fees_btc,
+            "fees_eth": fees_eth,
+            "fees_usdc": 0.0,
+            "lp_value_usd": lp_val,
+            "fees_usd": fees_usd,
+            "uni_price_display": uni_disp,
+            "ext_ref_display": ext_ref_disp,
+            "price_lower": disp_low,
+            "price_upper": disp_high,
+            "target_shorts": {"BTC": btc_amt, "ETH": eth_amt},
+        }
+
+    if {t0_l, t1_l} == {ARB_WBTC.lower(), ARB_USDC.lower()}:
+        is_btc0 = t0_l == ARB_WBTC.lower()
+        btc_amt = amt0 if is_btc0 else amt1
+        usdc_amt = amt1 if is_btc0 else amt0
+        fees_btc = fee0 if is_btc0 else fee1
+        fees_usdc = fee1 if is_btc0 else fee0
+        uni_disp = p_1_per_0 if is_btc0 else (1.0 / p_1_per_0 if p_1_per_0 > 0 else 0.0)
+        disp_low = p_low if is_btc0 else (1.0 / p_high if p_high > 0 else 0.0)
+        disp_high = p_high if is_btc0 else (1.0 / p_low if p_low > 0 else 0.0)
+        px_b = btc_px if btc_px > 0 else uni_disp
+        lp_val = btc_amt * px_b + usdc_amt
+        fees_usd = fees_btc * px_b + fees_usdc
+        return {
+            "pair_id": "WBTC_USDC",
+            "label": "WBTC / USDC 0.05%",
+            "is_dual_volatile": False,
+            "hedge_coins": ("BTC",),
+            "btc_amt": btc_amt,
+            "eth_amt": 0.0,
+            "usdc_amt": usdc_amt,
+            "fees_btc": fees_btc,
+            "fees_eth": 0.0,
+            "fees_usdc": fees_usdc,
+            "lp_value_usd": lp_val,
+            "fees_usd": fees_usd,
+            "uni_price_display": uni_disp,
+            "ext_ref_display": px_b,
+            "price_lower": disp_low,
+            "price_upper": disp_high,
+            "target_shorts": {"BTC": btc_amt, "ETH": 0.0},
+        }
+
+    if {t0_l, t1_l} == {ARB_WETH.lower(), ARB_USDC.lower()}:
+        is_eth0 = t0_l == ARB_WETH.lower()
+        eth_amt = amt0 if is_eth0 else amt1
+        usdc_amt = amt1 if is_eth0 else amt0
+        fees_eth = fee0 if is_eth0 else fee1
+        fees_usdc = fee1 if is_eth0 else fee0
+        uni_disp = p_1_per_0 if is_eth0 else (1.0 / p_1_per_0 if p_1_per_0 > 0 else 0.0)
+        disp_low = p_low if is_eth0 else (1.0 / p_high if p_high > 0 else 0.0)
+        disp_high = p_high if is_eth0 else (1.0 / p_low if p_low > 0 else 0.0)
+        px_e = eth_px if eth_px > 0 else uni_disp
+        lp_val = eth_amt * px_e + usdc_amt
+        fees_usd = fees_eth * px_e + fees_usdc
+        return {
+            "pair_id": "ETH_USDC",
+            "label": "WETH / USDC 0.05%",
+            "is_dual_volatile": False,
+            "hedge_coins": ("ETH",),
+            "btc_amt": 0.0,
+            "eth_amt": eth_amt,
+            "usdc_amt": usdc_amt,
+            "fees_btc": 0.0,
+            "fees_eth": fees_eth,
+            "fees_usdc": fees_usdc,
+            "lp_value_usd": lp_val,
+            "fees_usd": fees_usd,
+            "uni_price_display": uni_disp,
+            "ext_ref_display": px_e,
+            "price_lower": disp_low,
+            "price_upper": disp_high,
+            "target_shorts": {"BTC": 0.0, "ETH": eth_amt},
+        }
+
+    raise RuntimeError(f"不支持的 Uniswap V3 LP 交易对: {details.get('sym0')}/{details.get('sym1')}")
+
+
+def extract_hl_market_ctx_map(meta_and_ctxs: Any, coins: Tuple[str, ...] = ("ETH", "BTC")) -> Dict[str, Dict[str, Any]]:
+    """从 Hyperliquid meta_and_asset_ctxs() 提取多币种标价、精度与年化资金费率"""
+    universe = meta_and_ctxs[0]["universe"]
+    ctxs = meta_and_ctxs[1]
+    out: Dict[str, Dict[str, Any]] = {}
+    for sym in coins:
+        idx = next((i for i, a in enumerate(universe) if a.get("name") == sym), None)
+        if idx is None or idx >= len(ctxs):
+            continue
+        sz_dec = int(universe[idx]["szDecimals"])
+        mark_px = float(ctxs[idx]["markPx"])
+        hourly_funding = float(ctxs[idx].get("funding", 0.0) or 0.0)
+        out[sym] = {
+            "sz_decimals": sz_dec,
+            "mark_px": mark_px,
+            "hourly_funding": hourly_funding,
+            "annual_funding": hourly_funding * 24.0 * 365.0,
+        }
+    return out
 
 
 def update_env_file(updates: Dict[str, str], env_path: str = ".env") -> None:

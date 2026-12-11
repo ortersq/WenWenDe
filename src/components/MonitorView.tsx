@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import {
   RefreshCw,
   AlertTriangle,
@@ -12,13 +12,22 @@ import {
   Lock,
   Download,
   FileArchive,
+  SlidersHorizontal,
+  Zap,
 } from 'lucide-react';
 import { reverseLogsForDisplay } from '../utils/diagnostics';
+import { computeCombinedStrategyAllocation } from '../utils/strategyProfiles';
 import type {
   ActionName,
   ActionTaskState,
+  BarbellCoin,
+  FullDeployRestartResponse,
   LiveHlResponse,
   LogDiagnosticsReport,
+  LpEfficiencyMode,
+  LpPoolPair,
+  LpProfileUpdatePayload,
+  LpProfileUpdateResponse,
   MarketCoin,
   MarketRange,
   MarketTrendResponse,
@@ -42,6 +51,8 @@ interface MonitorViewProps {
   actionError: string | null;
   onClearActionError: () => void;
   onTriggerAction: (action: ActionName) => Promise<void>;
+  onUpdateLpProfile?: (payload: LpProfileUpdatePayload) => Promise<LpProfileUpdateResponse>;
+  onFullDeployAndRestart?: (payload: LpProfileUpdatePayload) => Promise<FullDeployRestartResponse>;
   trendCoin: MarketCoin;
   trendRange: MarketRange;
   marketTrend: MarketTrendResponse | null;
@@ -57,6 +68,50 @@ interface MonitorViewProps {
   diagLoading?: boolean;
   diagError?: string | null;
   onSelectDiagDays?: (days: 3 | 7 | 14) => void;
+}
+
+const LP_POOL_META: Record<
+  LpPoolPair,
+  {
+    pair: LpPoolPair;
+    label: string;
+    shortLabel: string;
+    isDual: boolean;
+    baseCoin: 'ETH' | 'BTC';
+    desc: string;
+  }
+> = {
+  ETH_USDC: {
+    pair: 'ETH_USDC',
+    label: 'WETH/USDC 0.05%',
+    shortLabel: 'ETH/USDC',
+    isDual: false,
+    baseCoin: 'ETH',
+    desc: '经典蓝筹高流动性主池，单边 ETH 1:1 空单对冲',
+  },
+  WBTC_USDC: {
+    pair: 'WBTC_USDC',
+    label: 'WBTC/USDC 0.05%',
+    shortLabel: 'WBTC/USDC',
+    isDual: false,
+    baseCoin: 'BTC',
+    desc: '步骤一高费率蓝筹单币池，单边 BTC 1:1 空单 + 下破 2h 零 IL 锁死',
+  },
+  WBTC_ETH: {
+    pair: 'WBTC_ETH',
+    label: 'WBTC/WETH 0.05%',
+    shortLabel: 'WBTC/WETH',
+    isDual: true,
+    baseCoin: 'BTC',
+    desc: '步骤二同向关联双蓝筹集中区间 (±4%~±5%) + BTC/ETH 双空单 1:1 对冲',
+  },
+};
+
+function resolvePoolMeta(pair?: string) {
+  const clean = (pair || 'ETH_USDC').trim().toUpperCase();
+  if (clean === 'WBTC_USDC') return LP_POOL_META.WBTC_USDC;
+  if (clean === 'WBTC_ETH' || clean === 'WBTC_WETH') return LP_POOL_META.WBTC_ETH;
+  return LP_POOL_META.ETH_USDC;
 }
 
 const ACTION_META: Record<
@@ -76,17 +131,31 @@ const ACTION_META: Record<
   },
   emergency: {
     title: '黑天鹅 / 极端行情一键避险',
-    subtitle: '立即暂停守护机器人，以市场可成交滑点全平 Hyperliquid 空单、撤出两个 Uniswap V3 LP 并将所有 WETH/USDT0 换回安全 USDC，彻底清零敞口。',
-    confirmText: '高危确认：将立即全平所有合约空单并撤出双池 LP 全部换回 USDC（同时暂停 24 小时机器人）！确定执行吗？',
+    subtitle: '立即暂停守护机器人，以市场可成交滑点全平 Hyperliquid 全部空单、撤出 Uniswap V3 LP 并将全部代币换回安全 USDC，彻底清零敞口。',
+    confirmText: '高危确认：将立即全平所有合约空单并撤出 LP 全部换回 USDC（同时暂停 24 小时机器人）！确定执行吗？',
     buttonLabel: '一键避险平仓',
   },
   restart: {
     title: '一键重新开始 · 清仓并重开',
-    subtitle: '先安全撤出全部旧池并平掉旧空单，清空旧 NFT 与旧基线后，按当前钱包 + HL 总资金及最新市价重新建双池开空单并重启守护。',
-    confirmText: '确认清空全部现有仓位并按当前总资产与最新市价重新建仓开单吗？',
+    subtitle: '先安全撤出全部旧池并平掉旧空单，清空旧 NFT 与旧基线后，按当前钱包 + HL 总资金及最新市价（含已保存的主池配置）重新建仓开单并重启守护。',
+    confirmText: '确认清空全部现有仓位并按当前总资产、最新市价与当前选择的交易对重新建仓开单吗？',
     buttonLabel: '一键重新开始',
   },
+  full_deploy_restart: {
+    title: '一键全面部署并重启 (LP_POOL_PAIR + 高收益杠铃)',
+    subtitle: '写入最新 LP 主池、资金压缩比例、下破防线与杠铃突破参数，自动清仓旧头寸与旧基线，按新组合全量分配并启动 24 小时守护。',
+    confirmText: '确认立即写入当前选择的 LP_POOL_PAIR 与杠铃策略参数、清空旧仓位与基线并完成全自动建仓与守护重启？',
+    buttonLabel: '一键全面部署并重启',
+  },
 };
+
+const BARBELL_COIN_OPTIONS: Array<{ coin: BarbellCoin; label: string; desc: string }> = [
+  { coin: 'SOL', label: 'SOL', desc: '高弹性主流币 · 突破爆发力强' },
+  { coin: 'BTC', label: 'BTC', desc: '趋势稳健 · 流动性最佳' },
+  { coin: 'ETH', label: 'ETH', desc: '主流周期跟随' },
+  { coin: 'PAXG', label: 'PAXG 黄金', desc: '避险大趋势 · 少极端插针' },
+  { coin: 'HYPE', label: 'HYPE', desc: '生态高波趋势' },
+];
 
 export function MonitorView({
   status,
@@ -103,6 +172,8 @@ export function MonitorView({
   actionError,
   onClearActionError,
   onTriggerAction,
+  onUpdateLpProfile,
+  onFullDeployAndRestart,
   trendCoin,
   trendRange,
   marketTrend,
@@ -132,13 +203,72 @@ export function MonitorView({
   const gridCoin = grid?.coin || cfg?.gridConfig?.coin || 'ETH';
   const hlSummary = liveHl?.configured && !liveHl.error ? liveHl : null;
 
+  const activePoolPair = (uni?.pair ?? botState?.lp_pool_pair ?? cfg?.lpPoolPair ?? 'ETH_USDC') as LpPoolPair;
+  const activePoolMeta = resolvePoolMeta(activePoolPair);
+  const configuredPoolPair = (cfg?.lpPoolPair ?? 'ETH_USDC') as LpPoolPair;
+  const configuredPoolMeta = resolvePoolMeta(configuredPoolPair);
+  const configuredEfficiency: LpEfficiencyMode = cfg?.lpCapitalEfficiency === 'high' ? 'high' : 'standard';
+  const configuredDownOor = cfg?.downOorConfirmSeconds ?? 7200;
+  const configuredBarbell = cfg?.barbellConfig ?? {
+    enabled: false,
+    allocPct: 20,
+    coin: 'SOL' as BarbellCoin,
+    leverage: 5,
+    lookback: 20,
+    stopAtr: 1.8,
+    trailAtr: 2.2,
+    maxLossPct: 35,
+  };
+
+  const [selectedPoolPair, setSelectedPoolPair] = useState<LpPoolPair>(configuredPoolPair);
+  const [selectedEfficiency, setSelectedEfficiency] = useState<LpEfficiencyMode>(configuredEfficiency);
+  const [selectedDownOorSec, setSelectedDownOorSec] = useState<number>(configuredDownOor);
+  const [barbellEnabled, setBarbellEnabled] = useState<boolean>(configuredBarbell.enabled);
+  const [barbellAllocPct, setBarbellAllocPct] = useState<number>(configuredBarbell.allocPct);
+  const [barbellCoin, setBarbellCoin] = useState<BarbellCoin>(configuredBarbell.coin);
+  const [barbellLeverage, setBarbellLeverage] = useState<number>(configuredBarbell.leverage);
+  const [pendingFullDeploy, setPendingFullDeploy] = useState<boolean>(false);
+  const [savingProfile, setSavingProfile] = useState<boolean>(false);
+  const [profileNotice, setProfileNotice] = useState<{
+    kind: 'ok' | 'warn' | 'err';
+    text: string;
+    requiresRestart?: boolean;
+  } | null>(null);
+
+  useEffect(() => {
+    setSelectedPoolPair(configuredPoolPair);
+    setSelectedEfficiency(configuredEfficiency);
+    setSelectedDownOorSec(configuredDownOor);
+    setBarbellEnabled(configuredBarbell.enabled);
+    setBarbellAllocPct(configuredBarbell.allocPct);
+    setBarbellCoin(configuredBarbell.coin);
+    setBarbellLeverage(configuredBarbell.leverage);
+  }, [
+    configuredPoolPair,
+    configuredEfficiency,
+    configuredDownOor,
+    configuredBarbell.enabled,
+    configuredBarbell.allocPct,
+    configuredBarbell.coin,
+    configuredBarbell.leverage,
+  ]);
+
+  const barbellState = botState?.barbell;
   const hlEquity = hlSummary?.accountValue ?? botState?.hyperliquid?.account_val ?? null;
-  const hlShortEth = hlSummary?.ethPosition?.szi ?? botState?.hyperliquid?.eth_szi ?? null;
-  const hlUnrealizedPnl = hlSummary?.ethPosition?.unrealizedPnl ?? botState?.hyperliquid?.unrealized_pnl ?? pnl?.hl_unrealized_pnl_usd ?? null;
+  const hlEthLeg = hlSummary?.positions?.ETH ?? hlSummary?.ethPosition ?? null;
+  const hlBtcLeg = hlSummary?.positions?.BTC ?? hlSummary?.btcPosition ?? null;
+  const hlShortEth = hlEthLeg?.szi ?? botState?.hyperliquid?.positions?.ETH?.szi ?? botState?.hyperliquid?.eth_szi ?? null;
+  const hlShortBtc = hlBtcLeg?.szi ?? botState?.hyperliquid?.positions?.BTC?.szi ?? botState?.hyperliquid?.btc_szi ?? null;
+  const hlUnrealizedPnl =
+    hlEthLeg || hlBtcLeg
+      ? (hlEthLeg?.unrealizedPnl ?? 0) + (hlBtcLeg?.unrealizedPnl ?? 0) + (hlSummary?.barbellCoin && hlSummary.barbellCoin !== 'ETH' && hlSummary.barbellCoin !== 'BTC' ? (hlSummary.barbellPosition?.unrealizedPnl ?? 0) : 0)
+      : (botState?.hyperliquid?.unrealized_pnl ?? pnl?.hl_unrealized_pnl_usd ?? null);
+
   const lpValUsd = uni?.lp_value_usd ?? null;
   const stableValUsd = stablePool?.value_usd ?? (stablePool?.amount0 !== undefined && stablePool?.amount1 !== undefined ? stablePool.amount0 + stablePool.amount1 : null);
   const deltaUsd = botState?.delta?.delta_usd ?? null;
   const deltaEth = botState?.delta?.delta_eth ?? null;
+  const deltaBtc = botState?.delta?.delta_btc ?? null;
 
   const totalPortfolioUsd =
     pnl?.total_portfolio_usd ??
@@ -218,6 +348,72 @@ export function MonitorView({
     await onTriggerAction(action);
   };
 
+  const buildCurrentProfilePayload = (): LpProfileUpdatePayload => ({
+    poolPair: selectedPoolPair,
+    efficiencyMode: selectedEfficiency,
+    downOorConfirmSeconds: selectedDownOorSec,
+    barbellEnabled,
+    barbellAllocPct,
+    barbellCoin,
+    barbellLeverage,
+  });
+
+  const handleSaveLpProfile = async () => {
+    if (!onUpdateLpProfile) return;
+    setSavingProfile(true);
+    setProfileNotice(null);
+    try {
+      const res = await onUpdateLpProfile(buildCurrentProfilePayload());
+      setProfileNotice({
+        kind: res.requiresRestart ? 'warn' : 'ok',
+        text: res.message,
+        requiresRestart: res.requiresRestart,
+      });
+    } catch (err) {
+      setProfileNotice({
+        kind: 'err',
+        text: err instanceof Error ? err.message : '保存 LP 与杠铃策略配置失败',
+      });
+    } finally {
+      setSavingProfile(false);
+    }
+  };
+
+  const handleConfirmFullDeploy = async () => {
+    if (!onFullDeployAndRestart) return;
+    setPendingFullDeploy(false);
+    setProfileNotice(null);
+    onClearActionError();
+    try {
+      await onFullDeployAndRestart(buildCurrentProfilePayload());
+      setProfileNotice({
+        kind: 'ok',
+        text: '已原子写入配置并启动一键全面部署与重启流水线，请观察下方实时执行终端。',
+      });
+    } catch (err) {
+      setProfileNotice({
+        kind: 'err',
+        text: err instanceof Error ? err.message : '启动一键全面部署并重启失败',
+      });
+    }
+  };
+
+  const combinedPreview = computeCombinedStrategyAllocation({
+    poolPair: selectedPoolPair,
+    efficiencyMode: selectedEfficiency,
+    barbellEnabled,
+    barbellAllocPct,
+  });
+
+  const profileHasUnsavedChanges =
+    selectedPoolPair !== configuredPoolPair ||
+    selectedEfficiency !== configuredEfficiency ||
+    selectedDownOorSec !== configuredDownOor ||
+    barbellEnabled !== configuredBarbell.enabled ||
+    barbellAllocPct !== configuredBarbell.allocPct ||
+    barbellCoin !== configuredBarbell.coin ||
+    barbellLeverage !== configuredBarbell.leverage;
+
   const isTaskRunning = actionTask?.status === 'running' || actionSubmitting;
 
   const readinessItems = cfg
@@ -258,8 +454,8 @@ export function MonitorView({
           detail: isGridMode
             ? `Hyperliquid 纯 Maker 动态网格 (${gridCoin}) · 挂买 ${grid?.open_buy_orders ?? 0} / 挂卖 ${grid?.open_sell_orders ?? 0}`
             : cfg.ethUsdcNftId
-              ? `ETH池 #${cfg.ethUsdcNftId}${cfg.usdcUsdtNftId ? ` · 稳定池 #${cfg.usdcUsdtNftId}` : ''}`
-              : '待建仓或已避险空仓',
+              ? `${activePoolMeta.label} #${cfg.ethUsdcNftId}${cfg.usdcUsdtNftId ? ` · 稳定池 #${cfg.usdcUsdtNftId}` : ''}${configuredPoolPair !== activePoolPair ? ` (已切配置为 ${configuredPoolMeta.label}，待重建)` : ''}`
+              : `待建仓或已避险空仓 (目标主池 ${configuredPoolMeta.label})`,
         },
         {
           label: '无人值守全自动护盘',
@@ -272,25 +468,36 @@ export function MonitorView({
               return `纯ALO免滑点 · 格距 ${stepStr} · 硬杠杆上限 ${levCap}x · 峰值回撤硬止损 -${ddCap}% · 急涨急跌刹车`;
             }
             const prof = (cfg.ethRangeProfile || 'turbo').toLowerCase();
-            const rangeMode = (cfg.ethRangePct || 'auto').toLowerCase() === 'auto'
-              ? prof === 'conservative'
-                ? '自适应 ±12%~±20%(保守)'
-                : prof === 'yield'
-                  ? '自适应 ±6%~±14%(均衡)'
-                  : '自适应 ±5%~±7%(极速·风暴±10%护盾)'
-              : `固定 ±${Number(((Number(cfg.ethRangePct) || 0.06) * 100).toFixed(1))}%`;
+            const rangeMode =
+              activePoolMeta.isDual && (cfg.ethRangePct || 'auto').toLowerCase() === 'auto'
+                ? '双蓝筹汇率自适应 ±4%~±8.5%'
+                : (cfg.ethRangePct || 'auto').toLowerCase() === 'auto'
+                  ? prof === 'conservative'
+                    ? '自适应 ±12%~±20%(保守)'
+                    : prof === 'yield'
+                      ? '自适应 ±6%~±14%(均衡)'
+                      : '自适应 ±5%~±7%(极速·风暴±10%护盾)'
+                  : `固定 ±${Number(((Number(cfg.ethRangePct) || 0.06) * 100).toFixed(1))}%`;
             const confirmMins = Math.max(1, Math.round((cfg.outOfRangeConfirmSeconds ?? 600) / 60));
+            const downConfirmMins = Math.max(1, Math.round((cfg.downOorConfirmSeconds ?? 7200) / 60));
             const rescuePct = Math.round((cfg.autoMarginRescueRatio ?? 0.68) * 100);
             const exitPct = Math.round((cfg.autoMarginEmergencyRatio ?? 0.78) * 100);
+            const effConfirmSec = botState?.automation?.effective_oor_confirm_sec ?? cfg.outOfRangeConfirmSeconds ?? 600;
             const oorSec = botState?.automation?.out_of_range_seconds ?? 0;
-            const oorInfo = oorSec > 0 ? ` · 已出圈 ${oorSec}s/${confirmMins * 60}s` : '';
+            const oorInfo = oorSec > 0 ? ` · 已出圈 ${oorSec}s/${effConfirmSec}s` : '';
+            const downLockInfo = !activePoolMeta.isDual
+              ? ` · 下破零IL锁死 ${downConfirmMins}分${botState?.automation?.downside_lock_hold ? '(护持中)' : ''}`
+              : '';
             const compMin = botState?.automation?.auto_compound_min_usd ?? cfg.autoCompoundMinUsd ?? 8;
             const compInfo = (cfg.autoCompound ?? true) ? ` · 满$${compMin}复投` : '';
             const sweepInfo = (cfg.autoSweepIdle ?? true) ? ' · 零钱归集' : '';
             const adaptInfo = (cfg.autoCapitalAdapt ?? true) ? ' · 本金/比例热适应' : '';
-            const whipsawInfo = ' · 震荡防锯齿缓冲';
+            const effTag =
+              (botState?.automation?.lp_capital_efficiency || configuredEfficiency) === 'high'
+                ? '压缩提效(3.6x熔断)'
+                : '标准稳健';
             const shockInfo = botState?.automation?.shock_hold ? ' · 剧烈冲击已冻结重开(保本模式)' : '';
-            return `${rangeMode}${whipsawInfo}${compInfo}${sweepInfo}${adaptInfo} · 出圈${confirmMins}分重开 · 追保${rescuePct}%/撤离${exitPct}%${oorInfo}${shockInfo}`;
+            return `${rangeMode} · ${effTag}${compInfo}${sweepInfo}${adaptInfo} · 上破${confirmMins}分重开${downLockInfo} · 追保${rescuePct}%/撤离${exitPct}%${oorInfo}${shockInfo}`;
           })(),
         },
       ]
@@ -390,8 +597,8 @@ export function MonitorView({
             {isGridMode
               ? `动态网格 24h 已实现 (${gridCoin})`
               : (cfg?.allocPcts.stable ?? 0) <= 0 && !stablePool?.nft_id
-                ? 'Uniswap V3 持仓 (ETH/USDC 主池)'
-                : 'Uniswap V3 持仓 (ETH/USDC + 稳健池)'}
+                ? `Uniswap V3 持仓 (${activePoolMeta.label})`
+                : `Uniswap V3 持仓 (${activePoolMeta.shortLabel} + 稳健池)`}
           </div>
           <div
             className={`text-2xl font-bold font-mono tabular-nums mt-2 ${
@@ -416,22 +623,50 @@ export function MonitorView({
                 ? `成交 ${grid.fills_24h} 笔 · 挂买 ${grid.open_buy_orders} / 挂卖 ${grid.open_sell_orders} · 趋势 ${grid.trend_bias}`
                 : '等待网格状态写入'
               : uni
-                ? `${uni.eth_amt.toFixed(4)} ETH + ${uni.usdc_amt.toFixed(2)} USDC · ${uni.in_range ? '区间内' : '已出圈'}`
+                ? `${
+                    activePoolMeta.isDual
+                      ? `${(uni.btc_amt ?? 0).toFixed(5)} BTC + ${uni.eth_amt.toFixed(4)} ETH`
+                      : activePoolMeta.baseCoin === 'BTC'
+                        ? `${(uni.btc_amt ?? 0).toFixed(5)} BTC + ${uni.usdc_amt.toFixed(2)} USDC`
+                        : `${uni.eth_amt.toFixed(4)} ETH + ${uni.usdc_amt.toFixed(2)} USDC`
+                  } · ${
+                    uni.in_range
+                      ? '区间内'
+                      : botState?.automation?.downside_lock_hold
+                        ? `下破零IL锁死护持 (${botState.automation.out_of_range_seconds ?? 0}s/${Math.round((botState.automation.effective_oor_confirm_sec ?? 7200) / 60)}m)`
+                        : '已出圈'
+                  }`
                 : '当前无活跃 LP 持仓'}
           </div>
         </div>
 
         <div className="rounded-xl border border-slate-800 bg-slate-900 p-5">
           <div className="text-xs text-slate-400">
-            {isGridMode ? `Hyperliquid 净值与 ${gridCoin} 净持仓` : 'Hyperliquid 净值与 ETH 空单'}
+            {isGridMode
+              ? `Hyperliquid 净值与 ${gridCoin} 净持仓`
+              : activePoolMeta.isDual
+                ? 'Hyperliquid 净值与 BTC+ETH 双空单'
+                : activePoolMeta.baseCoin === 'BTC'
+                  ? 'Hyperliquid 净值与 BTC 空单'
+                  : 'Hyperliquid 净值与 ETH 空单'}
           </div>
           <div className="text-2xl font-bold text-slate-50 font-mono tabular-nums mt-2">
             {hlEquity !== null ? `$${hlEquity.toFixed(2)}` : '--'}
           </div>
           <div className="text-xs text-slate-400 font-mono tabular-nums mt-2">
-            {hlShortEth !== null
-              ? `持仓 ${hlShortEth.toFixed(4)} ${gridCoin} · 浮盈 ${hlUnrealizedPnl !== null ? `${hlUnrealizedPnl >= 0 ? '+' : ''}$${hlUnrealizedPnl.toFixed(2)}` : '--'}`
-              : '等待 Hyperliquid 账户数据'}
+            {isGridMode
+              ? hlShortEth !== null
+                ? `持仓 ${hlShortEth.toFixed(4)} ${gridCoin} · 浮盈 ${hlUnrealizedPnl !== null ? `${hlUnrealizedPnl >= 0 ? '+' : ''}$${hlUnrealizedPnl.toFixed(2)}` : '--'}`
+                : '等待 Hyperliquid 账户数据'
+              : hlShortEth !== null || hlShortBtc !== null
+                ? `${
+                    activePoolMeta.isDual
+                      ? `空单 ${(hlShortBtc ?? 0).toFixed(5)} BTC / ${(hlShortEth ?? 0).toFixed(4)} ETH`
+                      : activePoolMeta.baseCoin === 'BTC'
+                        ? `空单 ${(hlShortBtc ?? 0).toFixed(5)} BTC`
+                        : `空单 ${(hlShortEth ?? 0).toFixed(4)} ETH`
+                  } · 浮盈 ${hlUnrealizedPnl !== null ? `${hlUnrealizedPnl >= 0 ? '+' : ''}$${hlUnrealizedPnl.toFixed(2)}` : '--'}`
+                : '等待 Hyperliquid 账户数据'}
           </div>
         </div>
       </div>
@@ -521,6 +756,92 @@ export function MonitorView({
         </section>
       )}
 
+      {/* 高收益杠铃策略实时监控面板（80% 现金牛 + 20% 逐仓趋势突破） */}
+      {!isGridMode &&
+        (barbellState?.enabled ||
+          cfg?.barbellConfig?.enabled ||
+          (barbellState && Math.abs(barbellState.szi ?? 0) > 0)) && (
+          <section
+            aria-label="高收益杠铃突破监控"
+            className="rounded-xl border border-amber-500/30 bg-slate-900 p-6 space-y-4"
+          >
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b border-slate-800">
+              <div>
+                <h2 className="text-base font-semibold text-amber-300 flex items-center gap-2">
+                  <Zap className="h-4 w-4 shrink-0" />
+                  高收益杠铃侧 · {barbellState?.coin || configuredBarbell.coin} 逐仓 {barbellState?.leverage || configuredBarbell.leverage}x 趋势突破引擎
+                </h2>
+                <p className="text-xs text-slate-400 mt-1">
+                  {barbellState?.status_note ||
+                    `独立逐仓预算封顶（占总资金 ${barbellState?.alloc_pct ?? configuredBarbell.allocPct}%），4h Donchian + EMA 顺势突破，永不牵连现金牛 LP 仓位。`}
+                </p>
+              </div>
+              <span className="text-xs font-mono tabular-nums text-amber-300">
+                预算 ${(barbellState?.budget_usd ?? 0).toFixed(2)} · 配比 {barbellState?.alloc_pct ?? configuredBarbell.allocPct}% · 止损上限 -
+                {configuredBarbell.maxLossPct}% 预算
+              </span>
+            </div>
+
+            <div className="grid grid-cols-2 md:grid-cols-4 gap-4 font-mono tabular-nums text-xs">
+              <div className="border-r border-slate-800 pr-3">
+                <div className="text-slate-400 font-sans">当前突破持仓</div>
+                <div className="text-sm font-semibold text-slate-100 mt-1">
+                  {barbellState && Math.abs(barbellState.szi) > 0
+                    ? `${barbellState.szi > 0 ? '做多 LONG' : '做空 SHORT'} ${Math.abs(barbellState.szi).toFixed(4)} ${barbellState.coin}`
+                    : '空仓监听突破中'}
+                </div>
+                <div className="text-slate-500 mt-0.5">
+                  {barbellState && Math.abs(barbellState.szi) > 0
+                    ? `开仓 $${barbellState.entry_px.toFixed(2)} · 现价 $${barbellState.mark_px.toFixed(2)}`
+                    : barbellState?.mark_px
+                      ? `现价 $${barbellState.mark_px.toFixed(2)}`
+                      : '等待下轮 4h 扫描'}
+                </div>
+              </div>
+
+              <div className="border-r border-slate-800 pr-3">
+                <div className="text-slate-400 font-sans">4h Donchian + EMA 信号</div>
+                <div className="text-sm font-semibold text-slate-100 mt-1">
+                  {barbellState?.donchian_low && barbellState?.donchian_high
+                    ? `[${barbellState.donchian_low.toFixed(2)}, ${barbellState.donchian_high.toFixed(2)}]`
+                    : '--'}
+                </div>
+                <div className="text-slate-500 mt-0.5">
+                  趋势偏置：{barbellState?.trend_bias || 'NEUTRAL'} · ATR ${(barbellState?.atr ?? 0).toFixed(2)}
+                </div>
+              </div>
+
+              <div className="border-r border-slate-800 pr-3">
+                <div className="text-slate-400 font-sans">移动跟踪止损 / 冷却</div>
+                <div className="text-sm font-semibold text-slate-100 mt-1">
+                  {barbellState?.stop_px && barbellState.stop_px > 0 ? `$${barbellState.stop_px.toFixed(2)}` : '待触发建仓'}
+                </div>
+                <div className="text-slate-500 mt-0.5">
+                  {(barbellState?.cooldown_remaining_sec ?? 0) > 0
+                    ? `冷却中 剩 ${Math.ceil((barbellState?.cooldown_remaining_sec ?? 0) / 60)} 分钟`
+                    : '突破无冷却阻断'}
+                </div>
+              </div>
+
+              <div>
+                <div className="text-slate-400 font-sans">杠铃侧实时浮盈</div>
+                <div
+                  className={`text-sm font-semibold mt-1 ${
+                    (barbellState?.unrealized_pnl ?? 0) >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                  }`}
+                >
+                  {barbellState
+                    ? `${barbellState.unrealized_pnl >= 0 ? '+' : ''}$${barbellState.unrealized_pnl.toFixed(2)}`
+                    : '--'}
+                </div>
+                <div className="text-slate-500 mt-0.5">
+                  {barbellState?.liquidation_px ? `强平价 $${barbellState.liquidation_px.toFixed(2)}` : '逐仓独立隔离保证金'}
+                </div>
+              </div>
+            </div>
+          </section>
+        )}
+
       {/* 一键策略调度与极端行情控制面板 */}
       <section id="actions" className="scroll-mt-20 rounded-xl border border-slate-800 bg-slate-900 p-6 space-y-5">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b border-slate-800">
@@ -548,6 +869,7 @@ export function MonitorView({
               disabled={isTaskRunning}
               onClick={() => {
                 onClearActionError();
+                setPendingFullDeploy(false);
                 setPendingConfirm('deploy');
               }}
               className="w-full py-2.5 px-4 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs sm:text-sm font-semibold transition-colors inline-flex items-center justify-center gap-2 whitespace-nowrap disabled:opacity-50"
@@ -567,6 +889,7 @@ export function MonitorView({
               disabled={isTaskRunning}
               onClick={() => {
                 onClearActionError();
+                setPendingFullDeploy(false);
                 setPendingConfirm('emergency');
               }}
               className="w-full py-2.5 px-4 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs sm:text-sm font-semibold transition-colors inline-flex items-center justify-center gap-2 whitespace-nowrap disabled:opacity-50"
@@ -586,6 +909,7 @@ export function MonitorView({
               disabled={isTaskRunning}
               onClick={() => {
                 onClearActionError();
+                setPendingFullDeploy(false);
                 setPendingConfirm('restart');
               }}
               className="w-full py-2.5 px-4 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs sm:text-sm font-semibold transition-colors inline-flex items-center justify-center gap-2 whitespace-nowrap disabled:opacity-50"
@@ -595,6 +919,350 @@ export function MonitorView({
             </button>
           </div>
         </div>
+
+        {/* LP_POOL_PAIR 与高收益杠铃策略统一配置 & 一键全面部署重启面板 */}
+        {(onUpdateLpProfile || onFullDeployAndRestart) && (
+          <div className="rounded-lg border border-slate-800 bg-slate-950/90 p-5 space-y-5">
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 pb-3 border-b border-slate-800/80">
+              <div className="flex items-start gap-2.5">
+                <SlidersHorizontal className="h-4 w-4 text-emerald-400 shrink-0 mt-0.5" />
+                <div>
+                  <h3 className="text-sm font-semibold text-slate-100">
+                    LP_POOL_PAIR 与高收益杠铃策略 · 一键全面部署与重启中心
+                  </h3>
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    当前已保存：{configuredPoolMeta.label} · {configuredEfficiency === 'high' ? '压缩提效' : '标准稳健'} · 下破锁死{' '}
+                    {Math.round(configuredDownOor / 60)}分 ·{' '}
+                    {configuredBarbell.enabled
+                      ? `杠铃 ${configuredBarbell.allocPct}% ${configuredBarbell.coin} ${configuredBarbell.leverage}x`
+                      : '杠铃已关闭 (100% 现金牛)'}
+                    {isGridMode ? ' · ⚠️ 当前处于网格模式，点击一键全面部署将自动切回 LP + 杠铃组合' : ''}
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {onUpdateLpProfile && (
+                  <button
+                    type="button"
+                    disabled={savingProfile || isTaskRunning}
+                    onClick={handleSaveLpProfile}
+                    className="px-3.5 py-2 rounded-lg border border-slate-700 hover:bg-slate-800 text-slate-200 text-xs font-medium transition-colors whitespace-nowrap disabled:opacity-50"
+                  >
+                    {savingProfile ? '保存中...' : profileHasUnsavedChanges ? '仅保存配置 (.env)' : '重新保存 .env'}
+                  </button>
+                )}
+                {onFullDeployAndRestart && (
+                  <button
+                    type="button"
+                    disabled={isTaskRunning || savingProfile}
+                    onClick={() => {
+                      onClearActionError();
+                      setPendingConfirm(null);
+                      setPendingFullDeploy(true);
+                    }}
+                    className="px-4 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-semibold transition-colors inline-flex items-center gap-1.5 whitespace-nowrap disabled:opacity-50"
+                  >
+                    <Zap className="h-3.5 w-3.5" />
+                    一键全面部署并重启
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* 资金总分配预览条 */}
+            <div className="rounded-lg border border-slate-800/90 bg-slate-900/70 px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+              <span className="text-slate-300 font-medium">实时总资金分配模型预览：</span>
+              <span className="font-mono tabular-nums text-emerald-300">{combinedPreview.summaryText}</span>
+            </div>
+
+            {/* 第一部分：LP 主池、压缩比例与下破防线 */}
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+              <div className="lg:col-span-5 space-y-2">
+                <div className="text-xs font-medium text-slate-300">1. 目标做市主池 (LP_POOL_PAIR)</div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  {(['ETH_USDC', 'WBTC_USDC', 'WBTC_ETH'] as LpPoolPair[]).map((pairKey) => {
+                    const meta = LP_POOL_META[pairKey];
+                    const active = selectedPoolPair === pairKey;
+                    return (
+                      <button
+                        key={pairKey}
+                        type="button"
+                        onClick={() => {
+                          setSelectedPoolPair(pairKey);
+                          setProfileNotice(null);
+                        }}
+                        className={`text-left rounded-lg border px-3 py-2.5 transition-colors ${
+                          active
+                            ? 'border-emerald-500 bg-emerald-500/10 text-slate-50'
+                            : 'border-slate-800 bg-slate-900 hover:border-slate-700 text-slate-300'
+                        }`}
+                      >
+                        <div className="text-xs font-semibold font-mono">{meta.shortLabel}</div>
+                        <div className="text-[11px] text-slate-400 mt-0.5 leading-snug">
+                          {pairKey === 'ETH_USDC'
+                            ? '经典 ETH 空单对冲'
+                            : pairKey === 'WBTC_USDC'
+                              ? '高费率 BTC 池'
+                              : '双蓝筹 ±4%~5%'}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="lg:col-span-4 space-y-2">
+                <div className="text-xs font-medium text-slate-300">2. 现金牛压缩提效 (LP_CAPITAL_EFFICIENCY)</div>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedEfficiency('standard');
+                      setProfileNotice(null);
+                    }}
+                    className={`text-left rounded-lg border px-3 py-2.5 transition-colors ${
+                      selectedEfficiency === 'standard'
+                        ? 'border-emerald-500 bg-emerald-500/10 text-slate-50'
+                        : 'border-slate-800 bg-slate-900 hover:border-slate-700 text-slate-300'
+                    }`}
+                  >
+                    <div className="text-xs font-semibold font-mono">标准 · 0/68/32</div>
+                    <div className="text-[11px] text-slate-400 mt-0.5 leading-snug">高冗余 · 上限 2.6x</div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedEfficiency('high');
+                      setProfileNotice(null);
+                    }}
+                    className={`text-left rounded-lg border px-3 py-2.5 transition-colors ${
+                      selectedEfficiency === 'high'
+                        ? 'border-emerald-500 bg-emerald-500/10 text-slate-50'
+                        : 'border-slate-800 bg-slate-900 hover:border-slate-700 text-slate-300'
+                    }`}
+                  >
+                    <div className="text-xs font-semibold font-mono">
+                      提效 · {selectedPoolPair === 'WBTC_ETH' ? '0/72/28' : '0/78/22'}
+                    </div>
+                    <div className="text-[11px] text-slate-400 mt-0.5 leading-snug">LP +15% · 3.6x 防护</div>
+                  </button>
+                </div>
+              </div>
+
+              <div className="lg:col-span-3 space-y-2">
+                <div className="text-xs font-medium text-slate-300">3. 下破零 IL 锁死观察 (DOWN_OOR)</div>
+                <div className="grid grid-cols-3 gap-2">
+                  {[
+                    { sec: 1800, label: '30 分钟' },
+                    { sec: 3600, label: '1 小时' },
+                    { sec: 7200, label: '2h 推荐' },
+                  ].map((opt) => (
+                    <button
+                      key={opt.sec}
+                      type="button"
+                      onClick={() => {
+                        setSelectedDownOorSec(opt.sec);
+                        setProfileNotice(null);
+                      }}
+                      className={`rounded-lg border px-2 py-2.5 text-center transition-colors ${
+                        selectedDownOorSec === opt.sec
+                          ? 'border-emerald-500 bg-emerald-500/10 text-slate-50'
+                          : 'border-slate-800 bg-slate-900 hover:border-slate-700 text-slate-300'
+                      }`}
+                    >
+                      <div className="text-xs font-semibold font-mono">{opt.label}</div>
+                      <div className="text-[10px] text-slate-400 mt-0.5">防低位割肉</div>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            {/* 第二部分：高收益杠铃策略开关与逐仓突破参数 */}
+            <div className="rounded-lg border border-amber-500/25 bg-slate-900/60 p-4 space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div>
+                  <div className="text-xs font-semibold text-amber-300 flex items-center gap-1.5">
+                    <Zap className="h-3.5 w-3.5" />
+                    4. 高收益杠铃引擎（现金牛复利 + 逐仓高倍趋势突破）
+                  </div>
+                  <p className="text-[11px] text-slate-400 mt-0.5">
+                    启用后自动抽取指定比例资金作为 Hyperliquid 逐仓 (Isolated) 趋势突破预算，盈利自动放大或锁定，极端插针最多止损预算上限，永不影响主 LP 现金牛。
+                  </p>
+                </div>
+                <div className="flex items-center gap-1.5 p-1 rounded-lg bg-slate-950 border border-slate-800 self-start sm:self-auto shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setBarbellEnabled(true);
+                      setProfileNotice(null);
+                    }}
+                    className={`px-3 py-1.5 rounded text-xs font-semibold transition-colors ${
+                      barbellEnabled ? 'bg-amber-500 text-slate-950' : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    启用杠铃突破
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setBarbellEnabled(false);
+                      setProfileNotice(null);
+                    }}
+                    className={`px-3 py-1.5 rounded text-xs font-semibold transition-colors ${
+                      !barbellEnabled ? 'bg-slate-800 text-slate-100' : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    仅纯 LP 现金牛
+                  </button>
+                </div>
+              </div>
+
+              {barbellEnabled && (
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 pt-2 border-t border-slate-800/80">
+                  <div className="lg:col-span-3 space-y-2">
+                    <div className="text-xs font-medium text-slate-300">杠铃配比 (BARBELL_ALLOC_PCT)</div>
+                    <div className="grid grid-cols-3 gap-2">
+                      {[15, 20, 25].map((pct) => (
+                        <button
+                          key={pct}
+                          type="button"
+                          onClick={() => {
+                            setBarbellAllocPct(pct);
+                            setProfileNotice(null);
+                          }}
+                          className={`rounded-lg border py-2 text-center transition-colors ${
+                            barbellAllocPct === pct
+                              ? 'border-amber-500 bg-amber-500/15 text-amber-200'
+                              : 'border-slate-800 bg-slate-950 hover:border-slate-700 text-slate-300'
+                          }`}
+                        >
+                          <div className="text-xs font-semibold font-mono">{pct}%</div>
+                          <div className="text-[10px] text-slate-400">{pct === 20 ? '推荐 80/20' : pct === 15 ? '稳健' : '激进'}</div>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="lg:col-span-6 space-y-2">
+                    <div className="text-xs font-medium text-slate-300">逐仓突破标的 (BARBELL_COIN)</div>
+                    <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+                      {BARBELL_COIN_OPTIONS.map((opt) => (
+                        <button
+                          key={opt.coin}
+                          type="button"
+                          onClick={() => {
+                            setBarbellCoin(opt.coin);
+                            setProfileNotice(null);
+                          }}
+                          className={`text-left rounded-lg border px-2.5 py-2 transition-colors ${
+                            barbellCoin === opt.coin
+                              ? 'border-amber-500 bg-amber-500/15 text-amber-200'
+                              : 'border-slate-800 bg-slate-950 hover:border-slate-700 text-slate-300'
+                          }`}
+                        >
+                          <div className="text-xs font-semibold font-mono">{opt.label}</div>
+                          <div className="text-[10px] text-slate-400 truncate mt-0.5">{opt.desc}</div>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="lg:col-span-3 space-y-2">
+                    <div className="text-xs font-medium text-slate-300">逐仓杠杆 (BARBELL_LEVERAGE)</div>
+                    <div className="grid grid-cols-3 gap-2">
+                      {[3, 5, 7].map((lev) => (
+                        <button
+                          key={lev}
+                          type="button"
+                          onClick={() => {
+                            setBarbellLeverage(lev);
+                            setProfileNotice(null);
+                          }}
+                          className={`rounded-lg border py-2 text-center transition-colors ${
+                            barbellLeverage === lev
+                              ? 'border-amber-500 bg-amber-500/15 text-amber-200'
+                              : 'border-slate-800 bg-slate-950 hover:border-slate-700 text-slate-300'
+                          }`}
+                        >
+                          <div className="text-xs font-semibold font-mono">{lev}x</div>
+                          <div className="text-[10px] text-slate-400">{lev === 5 ? '标准' : lev === 3 ? '低回撤' : '高弹性'}</div>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {pendingFullDeploy && (
+              <div
+                role="region"
+                aria-label="一键全面部署并重启二次确认"
+                className="rounded-lg border border-emerald-500/50 bg-emerald-950/30 p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4"
+              >
+                <div className="space-y-1">
+                  <p className="text-sm font-semibold text-emerald-300">
+                    确认执行：一键全面部署并重启（写入配置 → 清仓旧仓位 → 全面重开 → 重启 24h 守护）
+                  </p>
+                  <p className="text-xs text-slate-200 font-mono tabular-nums">
+                    主池 {LP_POOL_META[selectedPoolPair].label} · {selectedEfficiency === 'high' ? '压缩提效' : '标准稳健'} · 下破锁死{' '}
+                    {Math.round(selectedDownOorSec / 60)}分 ·{' '}
+                    {barbellEnabled ? `高收益杠铃 ${barbellAllocPct}% ${barbellCoin} ${barbellLeverage}x 逐仓` : '纯 LP 现金牛（未启用杠铃）'} · 组合比例：
+                    {combinedPreview.summaryText}
+                  </p>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setPendingFullDeploy(false)}
+                    className="px-3.5 py-2 rounded-lg border border-slate-700 hover:bg-slate-800 text-slate-200 text-xs font-medium whitespace-nowrap"
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isTaskRunning}
+                    onClick={handleConfirmFullDeploy}
+                    className="px-4 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-semibold whitespace-nowrap disabled:opacity-50"
+                  >
+                    确认全面部署并重启
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {profileNotice && (
+              <div
+                role={profileNotice.kind === 'err' ? 'alert' : 'status'}
+                className={`rounded-lg border px-3.5 py-2.5 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2 ${
+                  profileNotice.kind === 'err'
+                    ? 'border-rose-500/40 bg-rose-950/30 text-rose-200'
+                    : profileNotice.kind === 'warn'
+                      ? 'border-amber-500/40 bg-amber-950/30 text-amber-200'
+                      : 'border-emerald-500/40 bg-emerald-950/30 text-emerald-200'
+                }`}
+              >
+                <span>{profileNotice.text}</span>
+                {profileNotice.requiresRestart && onFullDeployAndRestart && (
+                  <button
+                    type="button"
+                    disabled={isTaskRunning}
+                    onClick={() => {
+                      onClearActionError();
+                      setPendingConfirm(null);
+                      setPendingFullDeploy(true);
+                    }}
+                    className="px-3 py-1 rounded bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold whitespace-nowrap self-start sm:self-auto"
+                  >
+                    立即一键全面部署并重启
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        )}
 
         {/* 二次确认栏 */}
         {pendingConfirm && (
@@ -679,7 +1347,7 @@ export function MonitorView({
         loading={trendLoading}
         error={trendError}
         activeEthRange={
-          uni
+          uni && (!uni.pair || uni.pair === 'ETH_USDC')
             ? { lower: uni.price_lower, upper: uni.price_upper, inRange: uni.in_range }
             : null
         }
@@ -694,7 +1362,13 @@ export function MonitorView({
           <h2 className="text-base font-semibold text-slate-100">各策略仓位与实时盈亏明细</h2>
           <span className="text-xs text-slate-400 font-mono tabular-nums">
             {deltaUsd !== null && deltaEth !== null
-              ? `当前对冲偏差：${deltaEth >= 0 ? '+' : ''}${deltaEth.toFixed(4)} ETH ($${deltaUsd.toFixed(2)}) · 触发阈值 $${botState?.effective_threshold_usd !== undefined ? botState.effective_threshold_usd.toFixed(2) : '--'}${
+              ? `当前对冲偏差：${
+                  activePoolMeta.isDual
+                    ? `${(deltaBtc ?? 0) >= 0 ? '+' : ''}${(deltaBtc ?? 0).toFixed(5)} BTC / ${deltaEth >= 0 ? '+' : ''}${deltaEth.toFixed(4)} ETH`
+                    : activePoolMeta.baseCoin === 'BTC'
+                      ? `${(deltaBtc ?? 0) >= 0 ? '+' : ''}${(deltaBtc ?? 0).toFixed(5)} BTC`
+                      : `${deltaEth >= 0 ? '+' : ''}${deltaEth.toFixed(4)} ETH`
+                } ($${deltaUsd.toFixed(2)}) · 触发阈值 $${botState?.effective_threshold_usd !== undefined ? botState.effective_threshold_usd.toFixed(2) : '--'}${
                   (botState?.automation?.rebalance_threshold_cfg || cfg?.rebalanceThresholdCfg || 'auto').toLowerCase() === 'auto'
                     ? ' (按总资金自适应)'
                     : ''
@@ -736,11 +1410,15 @@ export function MonitorView({
               {!isGridMode && (
                 <tr>
                   <td className="py-3 pr-4 font-sans text-slate-200">
-                    策略二 · WETH/USDC 做市 LP {uni?.nft_id ? `(#${uni.nft_id})` : ''}
+                    策略二 · {activePoolMeta.label} 做市 LP {uni?.nft_id ? `(#${uni.nft_id})` : ''}
                   </td>
                   <td className="py-3 pr-4 text-slate-300">
                     {uni
-                      ? `${uni.eth_amt.toFixed(4)} ETH + ${uni.usdc_amt.toFixed(2)} USDC · 区间 [$${uni.price_lower.toFixed(0)}, $${uni.price_upper.toFixed(0)}]`
+                      ? activePoolMeta.isDual
+                        ? `${(uni.btc_amt ?? 0).toFixed(5)} BTC + ${uni.eth_amt.toFixed(4)} ETH · 汇率区间 [${uni.price_lower.toFixed(3)}, ${uni.price_upper.toFixed(3)}]`
+                        : activePoolMeta.baseCoin === 'BTC'
+                          ? `${(uni.btc_amt ?? 0).toFixed(5)} BTC + ${uni.usdc_amt.toFixed(2)} USDC · 区间 [$${uni.price_lower.toFixed(0)}, $${uni.price_upper.toFixed(0)}]`
+                          : `${uni.eth_amt.toFixed(4)} ETH + ${uni.usdc_amt.toFixed(2)} USDC · 区间 [$${uni.price_lower.toFixed(0)}, $${uni.price_upper.toFixed(0)}]`
                       : '暂无持仓数据'}
                   </td>
                   <td className="py-3 pr-4 text-right text-slate-100">
@@ -750,7 +1428,7 @@ export function MonitorView({
                     {pnl?.eth_lp_fees_usd !== undefined
                       ? `+$${pnl.eth_lp_fees_usd.toFixed(4)} 费`
                       : uni
-                        ? `${uni.unclaimed_fees_eth.toFixed(5)} ETH + $${uni.unclaimed_fees_usdc.toFixed(2)}`
+                        ? `${(uni.unclaimed_fees_btc ?? 0) > 0 ? `${(uni.unclaimed_fees_btc ?? 0).toFixed(6)} BTC + ` : ''}${uni.unclaimed_fees_eth.toFixed(5)} ETH + $${uni.unclaimed_fees_usdc.toFixed(2)}`
                         : '--'}
                   </td>
                 </tr>
@@ -758,16 +1436,30 @@ export function MonitorView({
 
               <tr>
                 <td className="py-3 pr-4 font-sans text-slate-200">
-                  {isGridMode ? `纯 Maker 动态网格 · Hyperliquid ${gridCoin}` : '策略二对冲 · Hyperliquid ETH 空单'}
+                  {isGridMode
+                    ? `纯 Maker 动态网格 · Hyperliquid ${gridCoin}`
+                    : activePoolMeta.isDual
+                      ? '策略二对冲 · Hyperliquid BTC + ETH 双空单'
+                      : activePoolMeta.baseCoin === 'BTC'
+                        ? '策略二对冲 · Hyperliquid BTC 空单'
+                        : '策略二对冲 · Hyperliquid ETH 空单'}
                 </td>
                 <td className="py-3 pr-4 text-slate-300">
-                  {hlShortEth !== null
-                    ? `${hlShortEth.toFixed(4)} ${gridCoin} · 保证金 ${(hlSummary?.marginRatioPct ?? botState?.hyperliquid?.margin_ratio_pct ?? 0).toFixed(1)}%${
+                  {hlShortEth !== null || hlShortBtc !== null
+                    ? `${
+                        isGridMode
+                          ? `${(hlShortEth ?? 0).toFixed(4)} ${gridCoin}`
+                          : activePoolMeta.isDual
+                            ? `${(hlShortBtc ?? 0).toFixed(5)} BTC / ${(hlShortEth ?? 0).toFixed(4)} ETH`
+                            : activePoolMeta.baseCoin === 'BTC'
+                              ? `${(hlShortBtc ?? 0).toFixed(5)} BTC`
+                              : `${(hlShortEth ?? 0).toFixed(4)} ETH`
+                      } · 保证金 ${(hlSummary?.marginRatioPct ?? botState?.hyperliquid?.margin_ratio_pct ?? 0).toFixed(1)}%${
                         botState?.hyperliquid?.notional_leverage !== undefined
                           ? ` · 杠杆 ${botState.hyperliquid.notional_leverage.toFixed(2)}x`
                           : ''
                       }${
-                        botState?.hyperliquid?.liq_distance_pct !== undefined && botState.hyperliquid.liq_distance_pct !== null
+                        botState?.hyperliquid?.liq_distance_pct !== undefined && botState?.hyperliquid?.liq_distance_pct !== null
                           ? ` · 距强平 ${botState.hyperliquid.liq_distance_pct.toFixed(1)}%`
                           : ''
                       } · 资金费 ${(hlSummary?.annualFundingPct ?? botState?.hyperliquid?.annual_funding_pct ?? 0).toFixed(1)}%`
@@ -785,11 +1477,39 @@ export function MonitorView({
                 </td>
               </tr>
 
+              {!isGridMode &&
+                (barbellState?.enabled ||
+                  cfg?.barbellConfig?.enabled ||
+                  (barbellState && Math.abs(barbellState.szi ?? 0) > 0)) && (
+                  <tr>
+                    <td className="py-3 pr-4 font-sans text-amber-300">
+                      高收益杠铃突破 · {barbellState?.coin || configuredBarbell.coin} (逐仓 {barbellState?.leverage || configuredBarbell.leverage}x)
+                    </td>
+                    <td className="py-3 pr-4 text-slate-300">
+                      {barbellState && Math.abs(barbellState.szi) > 0
+                        ? `${barbellState.szi > 0 ? '做多' : '做空'} ${Math.abs(barbellState.szi).toFixed(4)} ${barbellState.coin} @ $${barbellState.entry_px.toFixed(2)} · 止损 $${(barbellState.stop_px ?? 0).toFixed(2)}`
+                        : `空仓待 4h 突破 · 趋势 ${barbellState?.trend_bias || 'NEUTRAL'}`}
+                    </td>
+                    <td className="py-3 pr-4 text-right text-slate-100">
+                      ${(barbellState?.budget_usd ?? 0).toFixed(2)} 预算
+                    </td>
+                    <td
+                      className={`py-3 text-right ${
+                        (barbellState?.unrealized_pnl ?? 0) >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                      }`}
+                    >
+                      {barbellState
+                        ? `${barbellState.unrealized_pnl >= 0 ? '+' : ''}$${barbellState.unrealized_pnl.toFixed(2)}`
+                        : '--'}
+                    </td>
+                  </tr>
+                )}
+
               <tr>
                 <td className="py-3 pr-4 font-sans text-slate-200">Arbitrum 钱包闲置与 Gas</td>
                 <td className="py-3 pr-4 text-slate-300">
                   {pnl
-                    ? `Gas ${pnl.arb_gas_eth.toFixed(5)} ETH · 闲置 ${pnl.arb_idle_usdc.toFixed(2)} USDC / ${(pnl.arb_idle_usdt ?? 0).toFixed(2)} USDT0${(pnl.arb_idle_weth ?? 0) > 0.0001 ? ` / ${(pnl.arb_idle_weth ?? 0).toFixed(4)} WETH` : ''}`
+                    ? `Gas ${pnl.arb_gas_eth.toFixed(5)} ETH · 闲置 ${pnl.arb_idle_usdc.toFixed(2)} USDC / ${(pnl.arb_idle_usdt ?? 0).toFixed(2)} USDT0${(pnl.arb_idle_weth ?? 0) > 0.0001 ? ` / ${(pnl.arb_idle_weth ?? 0).toFixed(4)} WETH` : ''}${(pnl.arb_idle_wbtc ?? 0) > 0.00001 ? ` / ${(pnl.arb_idle_wbtc ?? 0).toFixed(6)} WBTC` : ''}`
                     : '等待 bot.py 读取链上余额'}
                 </td>
                 <td className="py-3 pr-4 text-right text-slate-100">
@@ -861,10 +1581,10 @@ export function MonitorView({
             ) : (
               <>
                 <div>
-                  分配比例：{(cfg?.allocPcts.stable ?? 0) > 0
+                  主池与配比：[{activePoolMeta.label}] {(cfg?.allocPcts.stable ?? 0) > 0
                     ? `${cfg?.allocPcts.stable}% 稳健池(±${((cfg?.stableRangePct ?? 0.0004) * 100).toFixed(2)}%) / `
-                    : '0% 稳健池(已关闭集中主池) / '}
-                  {cfg?.allocPcts.hedgedLp ?? 68}% ETH LP / {cfg?.allocPcts.hlMargin ?? 32}% HL 保证金 ·{' '}
+                    : '0% 稳健池(集中资金) / '}
+                  {cfg?.allocPcts.hedgedLp ?? 68}% 做市 LP / {cfg?.allocPcts.hlMargin ?? 32}% HL 保证金 ·{' '}
                   {(cfg?.idleUsdcReserveCfg || 'auto').toLowerCase() === 'auto'
                     ? `追保金自适应 (${
                         typeof botState?.automation?.adaptive_reserve_usd === 'number'
@@ -877,7 +1597,9 @@ export function MonitorView({
                     ? `自适应 (${
                         botState?.hyperliquid?.cross_leverage_cap !== undefined
                           ? `${botState.hyperliquid.cross_leverage_cap}x`
-                          : '3x~5x'
+                          : configuredEfficiency === 'high' || activePoolMeta.isDual
+                            ? '3x~5x'
+                            : '3x~4x'
                       })`
                     : `${cfg?.hlCrossLeverageCfg}x`}
                 </div>
@@ -941,25 +1663,25 @@ export function MonitorView({
                     <dd className="font-mono text-xs text-slate-200 truncate mt-1">{liveHl.address}</dd>
                   </div>
                   <div>
-                    <dt className="text-xs text-slate-400">ETH 标价 / 可提现</dt>
+                    <dt className="text-xs text-slate-400">ETH / BTC 标价 · 可提现</dt>
                     <dd className="font-mono tabular-nums text-slate-100 mt-1">
-                      ${liveHl.ethMarkPx?.toFixed(2)} / ${liveHl.withdrawable?.toFixed(2)}
+                      ${liveHl.ethMarkPx?.toFixed(1)} / ${(liveHl.btcMarkPx ?? 0).toFixed(0)} · ${liveHl.withdrawable?.toFixed(2)}
                     </dd>
                   </div>
                   <div>
-                    <dt className="text-xs text-slate-400">ETH 永续仓位 / 开仓均价</dt>
+                    <dt className="text-xs text-slate-400">ETH 永续仓位 / 浮盈</dt>
                     <dd className="font-mono tabular-nums text-slate-100 mt-1">
-                      {liveHl.ethPosition
-                        ? `${liveHl.ethPosition.szi.toFixed(4)} ETH @ $${liveHl.ethPosition.entryPx.toFixed(2)}`
+                      {hlEthLeg
+                        ? `${hlEthLeg.szi.toFixed(4)} ETH @ $${hlEthLeg.entryPx.toFixed(1)} (${hlEthLeg.unrealizedPnl >= 0 ? '+' : ''}$${hlEthLeg.unrealizedPnl.toFixed(2)})`
                         : '当前无 ETH 持仓'}
                     </dd>
                   </div>
                   <div>
-                    <dt className="text-xs text-slate-400">未实现盈亏 / 强平价</dt>
+                    <dt className="text-xs text-slate-400">BTC 永续仓位 / 浮盈</dt>
                     <dd className="font-mono tabular-nums text-slate-100 mt-1">
-                      {liveHl.ethPosition
-                        ? `${liveHl.ethPosition.unrealizedPnl >= 0 ? '+' : ''}$${liveHl.ethPosition.unrealizedPnl.toFixed(2)} / ${liveHl.ethPosition.liquidationPx ? `$${liveHl.ethPosition.liquidationPx.toFixed(0)}` : '安全无强平'}`
-                        : '--'}
+                      {hlBtcLeg
+                        ? `${hlBtcLeg.szi.toFixed(5)} BTC @ $${hlBtcLeg.entryPx.toFixed(0)} (${hlBtcLeg.unrealizedPnl >= 0 ? '+' : ''}$${hlBtcLeg.unrealizedPnl.toFixed(2)})`
+                        : '当前无 BTC 持仓'}
                     </dd>
                   </div>
                 </dl>

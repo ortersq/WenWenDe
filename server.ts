@@ -22,7 +22,23 @@ import {
 import { buildTerminalAnalytics } from './src/utils/analytics';
 import { analyzeBackendLogs } from './src/utils/logDiagnostics';
 import { computeHlCombinedEquity, type HlSpotStatePayload } from './src/utils/hyperliquid';
-import type { BotStatePayload, MarketTrendResponse } from './src/types/terminal';
+import {
+  computePresetAllocForProfile,
+  isValidBarbellCoin,
+  isValidLpPoolPair,
+  normalizeBarbellCoin,
+  normalizeLpEfficiency,
+  normalizeLpPoolPair,
+} from './src/utils/strategyProfiles';
+import type {
+  ActionName,
+  BarbellCoin,
+  BarbellConfigPayload,
+  BotStatePayload,
+  LpEfficiencyMode,
+  LpPoolPair,
+  MarketTrendResponse,
+} from './src/types/terminal';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -35,8 +51,8 @@ const AUTH_STORE_PATH = path.resolve(__dirname, '.dashboard_auth.json');
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000; // 12 小时有效期
 const SESSION_SIGNING_KEY = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
 
-const ALLOWED_ACTIONS = new Set(['deploy', 'emergency', 'restart'] as const);
-type AllowedAction = 'deploy' | 'emergency' | 'restart';
+const ALLOWED_ACTIONS = new Set(['deploy', 'emergency', 'restart', 'full_deploy_restart'] as const);
+type AllowedAction = ActionName;
 
 interface ActionTaskState {
   id: string;
@@ -102,6 +118,64 @@ function readEnvSnapshot(): Record<string, string> {
     }
   }
   return merged;
+}
+
+function readBarbellConfigFromEnv(env: Record<string, string>): BarbellConfigPayload {
+  const parseClamped = (raw: string | undefined, min: number, max: number, fallback: number, roundInt = false): number => {
+    const n = Number(raw);
+    if (!Number.isFinite(n)) return fallback;
+    const clamped = Math.max(min, Math.min(max, n));
+    return roundInt ? Math.round(clamped) : clamped;
+  };
+  return {
+    enabled: (env.BARBELL_ENABLED || 'false').trim().toLowerCase() === 'true',
+    allocPct: parseClamped(env.BARBELL_ALLOC_PCT, 5, 35, 20),
+    coin: normalizeBarbellCoin(env.BARBELL_COIN),
+    leverage: parseClamped(env.BARBELL_LEVERAGE, 2, 8, 5),
+    lookback: parseClamped(env.BARBELL_LOOKBACK, 5, 100, 20, true),
+    stopAtr: parseClamped(env.BARBELL_STOP_ATR, 0.5, 6, 1.8),
+    trailAtr: parseClamped(env.BARBELL_TRAIL_ATR, 0.5, 8, 2.2),
+    maxLossPct: parseClamped(env.BARBELL_MAX_LOSS_PCT, 10, 90, 35),
+  };
+}
+
+function writeEnvUpdates(updates: Record<string, string>): void {
+  const envPath = path.resolve(__dirname, '.env');
+  const examplePath = path.resolve(__dirname, '.env.example');
+  let rawContent = '';
+  if (fs.existsSync(envPath)) {
+    rawContent = fs.readFileSync(envPath, 'utf-8');
+  } else if (fs.existsSync(examplePath)) {
+    rawContent = fs.readFileSync(examplePath, 'utf-8');
+  }
+
+  const remaining = { ...updates };
+  const lines = rawContent ? rawContent.split(/\r?\n/) : [];
+  const nextLines = lines.map((line) => {
+    const match = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=/.exec(line);
+    if (!match) return line;
+    const key = match[1];
+    if (!(key in remaining)) return line;
+    const val = remaining[key];
+    delete remaining[key];
+    return `${key}=${val}`;
+  });
+
+  for (const [key, val] of Object.entries(remaining)) {
+    if (nextLines.length > 0 && nextLines[nextLines.length - 1].trim() !== '') {
+      nextLines.push('');
+    }
+    nextLines.push(`${key}=${val}`);
+  }
+
+  const finalBody = `${nextLines.join('\n').replace(/\n*$/, '')}\n`;
+  const tmpPath = path.resolve(__dirname, `.env.tmp.${process.pid}.${Date.now()}`);
+  fs.writeFileSync(tmpPath, finalBody, { encoding: 'utf-8', mode: 0o600 });
+  fs.renameSync(tmpPath, envPath);
+
+  for (const [key, val] of Object.entries(updates)) {
+    process.env[key] = val;
+  }
 }
 
 function isPlaceholder(val: string | undefined): boolean {
@@ -416,7 +490,16 @@ async function createServer() {
         ethUsdcNftId: (env.ETH_USDC_NFT_ID || '').trim(),
         usdcUsdtNftId: (env.USDC_USDT_NFT_ID || '').trim(),
         initialCapitalUsd: Number(env.INITIAL_CAPITAL_USD) || 0,
+        lpPoolPair: normalizeLpPoolPair(env.LP_POOL_PAIR),
+        lpCapitalEfficiency: normalizeLpEfficiency(env.LP_CAPITAL_EFFICIENCY),
+        downOorConfirmSeconds: (() => {
+          const n = Number(env.DOWN_OOR_CONFIRM_SECONDS);
+          return Number.isFinite(n) && n >= 0 ? n : 7200;
+        })(),
         allocPcts: (() => {
+          const lpPoolPair = normalizeLpPoolPair(env.LP_POOL_PAIR);
+          const lpEff = normalizeLpEfficiency(env.LP_CAPITAL_EFFICIENCY);
+          const preset = computePresetAllocForProfile(lpPoolPair, lpEff);
           const autoObj = (botState?.automation as Record<string, unknown> | undefined)?.alloc_pcts as
             | Record<string, unknown>
             | undefined;
@@ -433,11 +516,11 @@ async function createServer() {
             const n = Number(raw);
             return Number.isFinite(n) ? n : fallback;
           };
-          const st = parsePct(env.ALLOC_STABLE_PCT, 0);
-          const lp = parsePct(env.ALLOC_HEDGED_LP_PCT, 68);
-          const hl = parsePct(env.ALLOC_HL_MARGIN_PCT, 32);
+          const st = parsePct(env.ALLOC_STABLE_PCT, preset.stable);
+          const lp = parsePct(env.ALLOC_HEDGED_LP_PCT, preset.hedgedLp);
+          const hl = parsePct(env.ALLOC_HL_MARGIN_PCT, preset.hlMargin);
           if ((st === 10 && lp === 65 && hl === 25) || (st === 10 && lp === 60 && hl === 30)) {
-            return { stable: 0, hedgedLp: 68, hlMargin: 32 };
+            return preset;
           }
           return { stable: st, hedgedLp: lp, hlMargin: hl };
         })(),
@@ -494,6 +577,7 @@ async function createServer() {
           return Number.isFinite(parsed) && parsed > 0 ? parsed : 40.0;
         })(),
         strategyMode: (env.STRATEGY_MODE || 'lp_hedge').trim().toLowerCase() === 'hl_grid' ? 'hl_grid' : 'lp_hedge',
+        barbellConfig: readBarbellConfigFromEnv(env),
         gridConfig: {
           coin: (env.GRID_COIN || 'ETH').trim().toUpperCase() || 'ETH',
           levels: Number(env.GRID_LEVELS) || 4,
@@ -608,6 +692,8 @@ async function createServer() {
             }
           }
           const equity = computeHlCombinedEquity(userData, spotData, abstraction);
+          const ethPosSnap = userData.assetPositions?.find((p) => p.position?.coin === 'ETH')?.position ?? null;
+          const btcPosSnap = userData.assetPositions?.find((p) => p.position?.coin === 'BTC')?.position ?? null;
           liveHlSnapshot = {
             address: resolvedHlAddr,
             abstraction: equity.abstraction,
@@ -617,7 +703,12 @@ async function createServer() {
             spotUsdcTotal: String(equity.spotUsdc),
             totalMarginUsed: userData.marginSummary?.totalMarginUsed ?? null,
             withdrawable: String(equity.withdrawable),
-            ethPosition: userData.assetPositions?.find((p) => p.position?.coin === 'ETH')?.position ?? null,
+            ethPosition: ethPosSnap,
+            btcPosition: btcPosSnap,
+            positions: {
+              ETH: ethPosSnap,
+              BTC: btcPosSnap,
+            },
           };
         }
       } catch {
@@ -778,18 +869,55 @@ async function createServer() {
         Array<{ markPx: string; funding: string }>,
       ];
 
-      const activeCoin = ((env.GRID_COIN || 'ETH').trim().toUpperCase()) || 'ETH';
+      const strategyMode = (env.STRATEGY_MODE || 'lp_hedge').trim().toLowerCase() === 'hl_grid' ? 'hl_grid' : 'lp_hedge';
+      const activeCoin =
+        strategyMode === 'hl_grid' ? ((env.GRID_COIN || 'ETH').trim().toUpperCase() || 'ETH') : 'ETH';
       const coinIdx = metaData[0]?.universe?.findIndex((a) => a.name === activeCoin) ?? -1;
       const fallbackEthIdx = metaData[0]?.universe?.findIndex((a) => a.name === 'ETH') ?? -1;
       const ethIdx = coinIdx >= 0 ? coinIdx : fallbackEthIdx;
+      const btcIdx = metaData[0]?.universe?.findIndex((a) => a.name === 'BTC') ?? -1;
       const ethCtx = ethIdx >= 0 ? metaData[1]?.[ethIdx] : undefined;
-      const ethPos =
+      const btcCtx = btcIdx >= 0 ? metaData[1]?.[btcIdx] : undefined;
+
+      const rawEthPos =
         userData.assetPositions?.find((p) => p.position?.coin === activeCoin)?.position ??
         userData.assetPositions?.find((p) => p.position?.coin === 'ETH')?.position;
+      const rawBtcPos = userData.assetPositions?.find((p) => p.position?.coin === 'BTC')?.position;
+
+      const mapHlPos = (
+        pos?: {
+          szi?: string;
+          entryPx?: string;
+          unrealizedPnl?: string;
+          liquidationPx?: string | null;
+        },
+      ) =>
+        pos
+          ? {
+              szi: Number(pos.szi || 0),
+              entryPx: Number(pos.entryPx || 0),
+              unrealizedPnl: Number(pos.unrealizedPnl || 0),
+              liquidationPx: pos.liquidationPx ? Number(pos.liquidationPx) : null,
+            }
+          : null;
 
       const equity = computeHlCombinedEquity(userData, spotData, abstraction);
       const markPx = Number(ethCtx?.markPx || 0);
+      const btcMarkPx = Number(btcCtx?.markPx || 0);
       const hourlyFunding = Number(ethCtx?.funding || 0);
+      const btcHourlyFunding = Number(btcCtx?.funding || 0);
+      const ethPosition = mapHlPos(rawEthPos);
+      const btcPosition = mapHlPos(rawBtcPos);
+
+      const barbellEnabled = (env.BARBELL_ENABLED || 'false').trim().toLowerCase() === 'true';
+      const barbellCoin = normalizeBarbellCoin(env.BARBELL_COIN);
+      const barbellIdx = metaData[0]?.universe?.findIndex((a) => a.name === barbellCoin) ?? -1;
+      const barbellCtx = barbellIdx >= 0 ? metaData[1]?.[barbellIdx] : undefined;
+      const barbellMarkPx = barbellCtx ? Number(barbellCtx.markPx || 0) : null;
+      const rawBarbellPos = barbellEnabled
+        ? userData.assetPositions?.find((p) => p.position?.coin === barbellCoin)?.position
+        : undefined;
+      const barbellPosition = barbellEnabled ? mapHlPos(rawBarbellPos) : null;
 
       res.json({
         configured: true,
@@ -800,15 +928,19 @@ async function createServer() {
         marginRatioPct: equity.marginRatioPct,
         withdrawable: equity.withdrawable,
         ethMarkPx: markPx,
+        btcMarkPx,
         annualFundingPct: hourlyFunding * 24 * 365 * 100,
-        ethPosition: ethPos
-          ? {
-              szi: Number(ethPos.szi || 0),
-              entryPx: Number(ethPos.entryPx || 0),
-              unrealizedPnl: Number(ethPos.unrealizedPnl || 0),
-              liquidationPx: ethPos.liquidationPx ? Number(ethPos.liquidationPx) : null,
-            }
-          : null,
+        btcAnnualFundingPct: btcHourlyFunding * 24 * 365 * 100,
+        ethPosition,
+        btcPosition,
+        barbellCoin: barbellEnabled ? barbellCoin : null,
+        barbellMarkPx: barbellEnabled ? barbellMarkPx : null,
+        barbellPosition,
+        positions: {
+          ETH: mapHlPos(userData.assetPositions?.find((p) => p.position?.coin === 'ETH')?.position),
+          BTC: btcPosition,
+          ...(barbellEnabled && barbellPosition ? { [barbellCoin]: barbellPosition } : {}),
+        },
       });
     } catch (err) {
       res.status(504).json({
@@ -1052,19 +1184,122 @@ async function createServer() {
     }
   });
 
-  // Authenticated action status & single-flight Python ops launcher (zero shell interpolation)
-  app.get('/api/actions/status', requireAuth, (_req, res) => {
-    res.json({ task: currentTask });
-  });
+  interface ValidatedProfileResult {
+    ok: true;
+    poolPair: LpPoolPair;
+    efficiencyMode: LpEfficiencyMode;
+    downOorConfirmSeconds: number;
+    alloc: { stable: number; hedgedLp: number; hlMargin: number };
+    barbell: BarbellConfigPayload;
+    updates: Record<string, string>;
+    envBefore: Record<string, string>;
+  }
 
-  app.post('/api/actions/run', requireAuth, (req, res) => {
-    const rawAction = typeof req.body?.action === 'string' ? req.body.action.trim() : '';
-    if (!ALLOWED_ACTIONS.has(rawAction as AllowedAction)) {
-      res.status(400).json({ error: '无效的操作指令，仅允许 deploy / emergency / restart' });
-      return;
+  function validateProfileRequestBody(
+    body: Record<string, unknown> | undefined,
+    options: { switchToLpHedge?: boolean } = {},
+  ): ValidatedProfileResult | { ok: false; error: string } {
+    const rawPool = typeof body?.poolPair === 'string' ? body.poolPair.trim().toUpperCase() : '';
+    const rawEff = typeof body?.efficiencyMode === 'string' ? body.efficiencyMode.trim().toLowerCase() : '';
+
+    if (!isValidLpPoolPair(rawPool)) {
+      return { ok: false, error: '无效的交易对配置，仅支持 ETH_USDC / WBTC_USDC / WBTC_ETH' };
     }
-    const action = rawAction as AllowedAction;
+    if (rawEff !== 'standard' && rawEff !== 'high') {
+      return { ok: false, error: '无效的效率模式，仅支持 standard / high' };
+    }
 
+    const poolPair = rawPool;
+    const efficiencyMode = rawEff as LpEfficiencyMode;
+    const envBefore = readEnvSnapshot();
+    const prevBarbell = readBarbellConfigFromEnv(envBefore);
+
+    const rawDownOor = body?.downOorConfirmSeconds;
+    const fallbackDownOor = (() => {
+      const n = Number(envBefore.DOWN_OOR_CONFIRM_SECONDS);
+      return Number.isFinite(n) && n >= 600 ? Math.round(n) : 7200;
+    })();
+    const downOorConfirmSeconds =
+      typeof rawDownOor === 'number' && Number.isFinite(rawDownOor)
+        ? Math.max(600, Math.min(86400, Math.round(rawDownOor)))
+        : fallbackDownOor;
+
+    const barbellEnabled =
+      typeof body?.barbellEnabled === 'boolean' ? body.barbellEnabled : prevBarbell.enabled;
+
+    let barbellAllocPct = prevBarbell.allocPct;
+    if (body?.barbellAllocPct !== undefined) {
+      if (typeof body.barbellAllocPct !== 'number' || !Number.isFinite(body.barbellAllocPct)) {
+        return { ok: false, error: '无效的杠铃资金配比，必须为 5% ~ 35% 之间的数字' };
+      }
+      if (body.barbellAllocPct < 5 || body.barbellAllocPct > 35) {
+        return { ok: false, error: '杠铃突破配比必须在 5% ~ 35% 之间' };
+      }
+      barbellAllocPct = Math.round(body.barbellAllocPct * 10) / 10;
+    }
+
+    let barbellCoin: BarbellCoin = prevBarbell.coin;
+    if (body?.barbellCoin !== undefined) {
+      const rawCoin = typeof body.barbellCoin === 'string' ? body.barbellCoin.trim().toUpperCase() : '';
+      if (!isValidBarbellCoin(rawCoin)) {
+        return { ok: false, error: '无效的杠铃突破标的，仅支持 SOL / BTC / ETH / PAXG / HYPE' };
+      }
+      barbellCoin = rawCoin;
+    }
+
+    let barbellLeverage = prevBarbell.leverage;
+    if (body?.barbellLeverage !== undefined) {
+      if (typeof body.barbellLeverage !== 'number' || !Number.isFinite(body.barbellLeverage)) {
+        return { ok: false, error: '无效的杠铃杠杆倍数，必须为 2x ~ 8x 之间的数字' };
+      }
+      if (body.barbellLeverage < 2 || body.barbellLeverage > 8) {
+        return { ok: false, error: '杠铃逐仓杠杆必须在 2x ~ 8x 之间' };
+      }
+      barbellLeverage = Math.round(body.barbellLeverage * 10) / 10;
+    }
+
+    const alloc = computePresetAllocForProfile(poolPair, efficiencyMode);
+    const barbell: BarbellConfigPayload = {
+      ...prevBarbell,
+      enabled: barbellEnabled,
+      allocPct: barbellAllocPct,
+      coin: barbellCoin,
+      leverage: barbellLeverage,
+    };
+
+    const updates: Record<string, string> = {
+      LP_POOL_PAIR: poolPair,
+      LP_CAPITAL_EFFICIENCY: efficiencyMode,
+      ALLOC_STABLE_PCT: String(alloc.stable),
+      ALLOC_HEDGED_LP_PCT: String(alloc.hedgedLp),
+      ALLOC_HL_MARGIN_PCT: String(alloc.hlMargin),
+      DOWN_OOR_CONFIRM_SECONDS: String(downOorConfirmSeconds),
+      BARBELL_ENABLED: barbell.enabled ? 'true' : 'false',
+      BARBELL_ALLOC_PCT: String(barbell.allocPct),
+      BARBELL_COIN: barbell.coin,
+      BARBELL_LEVERAGE: String(barbell.leverage),
+    };
+    if (options.switchToLpHedge) {
+      updates.STRATEGY_MODE = 'lp_hedge';
+    }
+
+    return {
+      ok: true,
+      poolPair,
+      efficiencyMode,
+      downOorConfirmSeconds,
+      alloc,
+      barbell,
+      updates,
+      envBefore,
+    };
+  }
+
+  function spawnOpsTask(
+    action: AllowedAction,
+    res: express.Response,
+    extraResponse?: Record<string, unknown>,
+  ): void {
     if (currentTask && currentTask.status === 'running') {
       res.status(409).json({ error: `当前正在执行「${currentTask.action}」任务，请等待其完成后再操作` });
       return;
@@ -1129,7 +1364,101 @@ async function createServer() {
       task.finishedAt = new Date().toISOString();
     });
 
-    res.status(202).json({ task });
+    res.status(202).json({ task, ...(extraResponse || {}) });
+  }
+
+  // Authenticated LP + Barbell profit optimization profile switcher (.env atomic update)
+  app.post('/api/config/lp-profile', requireAuth, (req, res) => {
+    const validated = validateProfileRequestBody(req.body as Record<string, unknown> | undefined);
+    if (!validated.ok) {
+      res.status(400).json({ error: validated.error });
+      return;
+    }
+
+    writeEnvUpdates(validated.updates);
+
+    const { poolPair, efficiencyMode, downOorConfirmSeconds, alloc, barbell, envBefore } = validated;
+    const { botState } = readBotState();
+    const activeOnChainPair = (
+      (botState?.uniswap as Record<string, unknown> | undefined)?.pair ||
+      botState?.lp_pool_pair ||
+      ''
+    )
+      .toString()
+      .trim()
+      .toUpperCase();
+    const nftIdEnv = (envBefore.ETH_USDC_NFT_ID || '').trim();
+    const hasActiveNft = Boolean((nftIdEnv && nftIdEnv !== '0') || (botState?.uniswap as Record<string, unknown> | undefined)?.nft_id);
+    const requiresRestart = Boolean(hasActiveNft && activeOnChainPair !== poolPair);
+
+    const pairLabel =
+      poolPair === 'WBTC_ETH' ? 'WBTC/WETH 0.05%' : poolPair === 'WBTC_USDC' ? 'WBTC/USDC 0.05%' : 'WETH/USDC 0.05%';
+    const effLabel = efficiencyMode === 'high' ? `压缩提效 (${alloc.stable}/${alloc.hedgedLp}/${alloc.hlMargin})` : `标准稳健 (${alloc.stable}/${alloc.hedgedLp}/${alloc.hlMargin})`;
+    const barbellLabel = barbell.enabled
+      ? `杠铃 ${barbell.allocPct}% ${barbell.coin} ${barbell.leverage}x`
+      : '杠铃策略关闭';
+
+    res.json({
+      ok: true,
+      requiresRestart,
+      message: requiresRestart
+        ? `已保存为「${pairLabel} · ${effLabel} · ${barbellLabel}」，检测到链上已有其他池子持仓，请点击「一键全面部署并重启」完成换池建仓。`
+        : `已保存为「${pairLabel} · ${effLabel} · ${barbellLabel}」（bot.py 下轮巡检自动热加载，如需立刻清仓重开可点击「一键全面部署并重启」）。`,
+      config: {
+        lpPoolPair: poolPair,
+        lpCapitalEfficiency: efficiencyMode,
+        allocPcts: alloc,
+        downOorConfirmSeconds,
+        barbell,
+      },
+    });
+  });
+
+  // Authenticated action status & single-flight Python ops launcher (zero shell interpolation)
+  app.get('/api/actions/status', requireAuth, (_req, res) => {
+    res.json({ task: currentTask });
+  });
+
+  app.post('/api/actions/run', requireAuth, (req, res) => {
+    const rawAction = typeof req.body?.action === 'string' ? req.body.action.trim() : '';
+    if (!ALLOWED_ACTIONS.has(rawAction as AllowedAction)) {
+      res.status(400).json({ error: '无效的操作指令，仅允许 deploy / emergency / restart / full_deploy_restart' });
+      return;
+    }
+    spawnOpsTask(rawAction as AllowedAction, res);
+  });
+
+  app.post('/api/actions/full-deploy-restart', requireAuth, (req, res) => {
+    if (currentTask && currentTask.status === 'running') {
+      res.status(409).json({ error: `当前正在执行「${currentTask.action}」任务，请等待其完成后再操作` });
+      return;
+    }
+
+    const opsScript = path.resolve(__dirname, 'ops.py');
+    if (!fs.existsSync(opsScript)) {
+      res.status(500).json({ error: '服务器缺少 ops.py 控制脚本' });
+      return;
+    }
+
+    const validated = validateProfileRequestBody(req.body as Record<string, unknown> | undefined, {
+      switchToLpHedge: true,
+    });
+    if (!validated.ok) {
+      res.status(400).json({ error: validated.error });
+      return;
+    }
+
+    writeEnvUpdates(validated.updates);
+
+    spawnOpsTask('full_deploy_restart', res, {
+      config: {
+        lpPoolPair: validated.poolPair,
+        lpCapitalEfficiency: validated.efficiencyMode,
+        allocPcts: validated.alloc,
+        downOorConfirmSeconds: validated.downOorConfirmSeconds,
+        barbell: validated.barbell,
+      },
+    });
   });
 
   const isProd = process.env.NODE_ENV === 'production';

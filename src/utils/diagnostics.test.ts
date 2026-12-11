@@ -25,6 +25,13 @@ test('sanitizeEnvForDiagnostics masks RPC keys and redacts private keys/tokens/p
     ALLOC_STABLE_PCT: '10',
     ALLOC_HEDGED_LP_PCT: '65',
     ALLOC_HL_MARGIN_PCT: '25',
+    LP_POOL_PAIR: 'WBTC_ETH',
+    LP_CAPITAL_EFFICIENCY: 'high',
+    DOWN_OOR_CONFIRM_SECONDS: '7200',
+    BARBELL_ENABLED: 'true',
+    BARBELL_ALLOC_PCT: '20',
+    BARBELL_COIN: 'SOL',
+    BARBELL_LEVERAGE: '5',
     ARBITRUM_RPC_URL: 'https://arb-mainnet.g.alchemy.com/v2/super-secret-api-key',
     ARBITRUM_PRIVATE_KEY: '0x' + 'a'.repeat(64),
     HL_AGENT_PRIVATE_KEY: '',
@@ -34,6 +41,12 @@ test('sanitizeEnvForDiagnostics masks RPC keys and redacts private keys/tokens/p
   });
 
   assert.equal(sanitized.ALLOC_HEDGED_LP_PCT, '65');
+  assert.equal(sanitized.LP_POOL_PAIR, 'WBTC_ETH');
+  assert.equal(sanitized.LP_CAPITAL_EFFICIENCY, 'high');
+  assert.equal(sanitized.DOWN_OOR_CONFIRM_SECONDS, '7200');
+  assert.equal(sanitized.BARBELL_ENABLED, 'true');
+  assert.equal(sanitized.BARBELL_COIN, 'SOL');
+  assert.equal(sanitized.BARBELL_LEVERAGE, '5');
   assert.equal(sanitized.ARBITRUM_RPC_URL, 'https://arb-mainnet.g.alchemy.com/***');
   assert.equal(sanitized.HAS_ARBITRUM_PRIVATE_KEY, 'true (redacted)');
   assert.equal(sanitized.HAS_HL_AGENT_PRIVATE_KEY, 'false');

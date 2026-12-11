@@ -28,6 +28,7 @@ from hyperliquid.utils import constants
 
 from univ3_helpers import (
     ARB_CHAIN_ID,
+    ARB_WBTC,
     ARB_USDC,
     ARB_USDT,
     ARB_WETH,
@@ -42,11 +43,14 @@ from univ3_helpers import (
     swap_exact_input_single,
     mint_v3_position,
     get_uniswap_position_details,
+    extract_lp_pool_metrics,
+    extract_hl_market_ctx_map,
     update_env_file,
     write_state_atomic,
     get_hl_combined_account_state,
 )
 from risk_engine import (
+    get_lp_pool_spec,
     fetch_adaptive_eth_range_bounds,
     compute_capital_reserves,
     resolve_alloc_pcts_config,
@@ -55,6 +59,7 @@ from risk_engine import (
     resolve_idle_reserve_config,
     compute_adaptive_idle_reserve_usd,
 )
+from barbell_engine import compute_barbell_capital_split, normalize_barbell_coin
 
 logging.basicConfig(
     level=logging.INFO,
@@ -159,10 +164,14 @@ def full_autonomous_allocate() -> None:
     hl_account_val = hl_combo["account_val"]
     hl_withdrawable = hl_combo["withdrawable"]
 
-    universe = meta_and_ctxs[0]["universe"]
-    eth_idx = next(i for i, a in enumerate(universe) if a["name"] == "ETH")
-    eth_sz_decimals = int(universe[eth_idx]["szDecimals"])
-    hl_mark_px = float(meta_and_ctxs[1][eth_idx]["markPx"])
+    mkt_map = extract_hl_market_ctx_map(meta_and_ctxs, ("ETH", "BTC"))
+    eth_sz_decimals = mkt_map["ETH"]["sz_decimals"]
+    hl_mark_px = mkt_map["ETH"]["mark_px"]
+    btc_sz_decimals = mkt_map["BTC"]["sz_decimals"]
+    btc_mark_px = mkt_map["BTC"]["mark_px"]
+
+    pool_spec = get_lp_pool_spec(os.getenv("LP_POOL_PAIR", "ETH_USDC"))
+    lp_efficiency_mode = (os.getenv("LP_CAPITAL_EFFICIENCY", "standard").strip() or "standard").lower()
 
     auto_gas_topup = os.getenv("AUTO_GAS_TOPUP", "true").lower() == "true"
     gas_min_usd = float(os.getenv("GAS_MIN_USD", "5.0"))
@@ -174,8 +183,12 @@ def full_autonomous_allocate() -> None:
     arb_gas_usd = arb_eth_bal * hl_mark_px
 
     logger.info(f"运行模式: {'模拟 (DRY_RUN=true)' if dry_run else '实盘真实资金 (DRY_RUN=false)'}")
+    logger.info(f"目标策略池: {pool_spec['label']} ({pool_spec['pair_id']}) | 资金效率模式: {lp_efficiency_mode}")
     logger.info(f"Arbitrum 钱包 ({arb_account.address}): {arb_eth_bal:.5f} ETH (${arb_gas_usd:.2f} Gas) | {arb_usdc_bal:.2f} USDC")
-    logger.info(f"Hyperliquid 账户 ({hl_main_addr}): 净值=${hl_account_val:.2f} | 可提现=${hl_withdrawable:.2f} | ETH标价=${hl_mark_px:.2f}")
+    logger.info(
+        f"Hyperliquid 账户 ({hl_main_addr}): 净值=${hl_account_val:.2f} | 可提现=${hl_withdrawable:.2f} | "
+        f"ETH=${hl_mark_px:.2f} | BTC=${btc_mark_px:.2f}"
+    )
 
     if not dry_run:
         if auto_gas_topup and arb_eth_bal < 0.00008:
@@ -188,13 +201,21 @@ def full_autonomous_allocate() -> None:
             logger.error("❌ Arbitrum 钱包 ETH Gas 不足 0.0005 ETH（约 $1.2）。请先转入至少 $3~$5 ETH 作为链上交易手续费！")
             sys.exit(1)
 
-    # 读取并自动校准比例与全仓杠杆（默认集中高收益：0/68/32 + auto 3x~5x）
+    # 读取并自动校准比例与全仓杠杆（standard: 0/68/32；high: 0/78/22 单币 或 0/72/28 双币）
     raw_st, raw_lp, raw_hl, alloc_migrated = resolve_alloc_pcts_config(
         os.getenv("ALLOC_STABLE_PCT"),
         os.getenv("ALLOC_HEDGED_LP_PCT"),
         os.getenv("ALLOC_HL_MARGIN_PCT"),
+        efficiency_mode=lp_efficiency_mode,
+        pool_pair=pool_spec["pair_id"],
     )
-    stable_pct, hedged_pct, margin_pct, alloc_safety_note = validate_and_balance_alloc_pcts(raw_st, raw_lp, raw_hl)
+    stable_pct, hedged_pct, margin_pct, alloc_safety_note = validate_and_balance_alloc_pcts(
+        raw_st,
+        raw_lp,
+        raw_hl,
+        efficiency_mode=lp_efficiency_mode,
+        pool_pair=pool_spec["pair_id"],
+    )
     if alloc_safety_note:
         logger.warning(f"🛡️ [比例安全自适应] {alloc_safety_note}")
     if (alloc_migrated or alloc_safety_note) and not dry_run and os.path.exists(".env"):
@@ -228,10 +249,9 @@ def full_autonomous_allocate() -> None:
         try:
             d = get_uniswap_position_details(w3, existing_eth_id)
             if d["liquidity"] > 0:
-                eth_amt = d["amount0"] if d["token0"] == ARB_WETH else d["amount1"]
-                usdc_amt = d["amount1"] if d["token0"] == ARB_WETH else d["amount0"]
-                deployed_eth_usd = eth_amt * hl_mark_px + usdc_amt
-                logger.info(f"ℹ️ 检测到已存在活跃 ETH/USDC LP NFT #{existing_eth_id} (~${deployed_eth_usd:.2f})，将跳过重复建仓。")
+                lp_m = extract_lp_pool_metrics(d, eth_mark_px=hl_mark_px, btc_mark_px=btc_mark_px)
+                deployed_eth_usd = lp_m["lp_value_usd"]
+                logger.info(f"ℹ️ 检测到已存在活跃主池 {lp_m['label']} NFT #{existing_eth_id} (~${deployed_eth_usd:.2f})，将跳过重复建仓。")
                 need_eth_mint = False
         except Exception:
             pass
@@ -258,29 +278,54 @@ def full_autonomous_allocate() -> None:
 
     hl_cross_lev_cfg = os.getenv("HL_CROSS_LEVERAGE", "auto").strip() or "auto"
     hl_cross_lev, hl_lev_reason = compute_adaptive_hl_cross_leverage(
-        hl_cross_lev_cfg, hedged_pct=hedged_pct, margin_pct=margin_pct
+        hl_cross_lev_cfg,
+        hedged_pct=hedged_pct,
+        margin_pct=margin_pct,
+        is_dual_volatile=bool(pool_spec["is_dual_volatile"]),
     )
 
-    target_stable_usd = deployable_capital * (stable_pct / 100.0)
-    target_hedged_lp_usd = deployable_capital * (hedged_pct / 100.0)
-    target_hl_margin_usd = deployable_capital * (margin_pct / 100.0)
+    barbell_enabled = os.getenv("BARBELL_ENABLED", "false").lower() == "true"
+    barbell_alloc_pct = float(os.getenv("BARBELL_ALLOC_PCT", "20") or "20")
+    barbell_coin = normalize_barbell_coin(os.getenv("BARBELL_COIN", "SOL"))
+    barbell_leverage = max(2, min(8, int(float(os.getenv("BARBELL_LEVERAGE", "5") or "5"))))
+
+    split = compute_barbell_capital_split(
+        total_capital_usd=deployable_capital,
+        barbell_enabled=barbell_enabled,
+        barbell_alloc_pct=barbell_alloc_pct,
+        cash_cow_stable_pct=stable_pct,
+        cash_cow_hedged_pct=hedged_pct,
+        cash_cow_hl_pct=margin_pct,
+    )
+
+    target_stable_usd = deployable_capital * (split["effective_stable_pct"] / 100.0)
+    target_hedged_lp_usd = deployable_capital * (split["effective_hedged_lp_pct"] / 100.0)
+    target_cash_cow_hl_usd = deployable_capital * (split["effective_cash_cow_hl_pct"] / 100.0)
+    barbell_budget_usd = float(split["barbell_budget_usd"])
+    target_hl_margin_usd = target_cash_cow_hl_usd + barbell_budget_usd
 
     stable_plan_line = (
-        f"   1. USDC/USDT 极窄区间 LP ({stable_pct:g}%): ${target_stable_usd:.2f}"
+        f"   1. USDC/USDT 极窄区间 LP ({split['effective_stable_pct']:g}%): ${target_stable_usd:.2f}"
         if stable_pct > 0
-        else "   1. USDC/USDT 稳健池 (0%): 已关闭，资金集中投入 ETH 主池与 HL 保证金"
+        else f"   1. USDC/USDT 稳健池 (0%): 已关闭，资金集中投入 {pool_spec['label']} 主池与 HL 保证金"
+    )
+    barbell_plan_line = (
+        f"\n   4. 杠铃高倍趋势突破进攻腿 ({split['barbell_alloc_pct']:g}% · {barbell_coin} {barbell_leverage}x 逐仓预算): ${barbell_budget_usd:.2f} (留在 HL 保证金等待 4h 唐奇安突破)"
+        if split["barbell_enabled"] > 0
+        else ""
     )
     logger.info(
-        f"📊 全自动资金分配计划 (账户总 USDC ≈ ${total_capital:.2f} | {hl_lev_reason}):\n"
+        f"📊 全自动资金分配计划 (账户总 USDC ≈ ${total_capital:.2f} | {hl_lev_reason} | {lp_efficiency_mode}效率):\n"
         f"   0. 自动护盘预留 ({idle_reserve_reason}): Gas 补齐 ${gas_topup_plan_usd:.2f} + 钱包追保备用金 ${reserve_usdc_usd:.2f} USDC\n"
         f"{stable_plan_line}\n"
-        f"   2. WETH/USDC 自适应集中对冲 LP ({hedged_pct:g}%): ${target_hedged_lp_usd:.2f}\n"
-        f"   3. Hyperliquid 空单保证金 ({margin_pct:g}%): ${target_hl_margin_usd:.2f}"
+        f"   2. {pool_spec['label']} 自适应集中对冲 LP ({split['effective_hedged_lp_pct']:g}%): ${target_hedged_lp_usd:.2f}\n"
+        f"   3. Hyperliquid 空单+杠铃保证金总额 ({split['effective_total_hl_pct']:g}%): ${target_hl_margin_usd:.2f} (对冲 ${target_cash_cow_hl_usd:.2f} + 杠铃 ${barbell_budget_usd:.2f})"
+        f"{barbell_plan_line}"
     )
 
     if target_hedged_lp_usd / 2.0 < 11.0:
         logger.error(
-            f"❌ 当前 WETH/USDC LP 的单边 ETH 价值仅 ${target_hedged_lp_usd/2:.2f}，"
+            f"❌ 当前 {pool_spec['label']} LP 的单边敞口价值仅 ${target_hedged_lp_usd/2:.2f}，"
             f"低于 Hyperliquid $10 最小下单门槛！请增加总本金或调高 ALLOC_HEDGED_LP_PCT。"
         )
         sys.exit(1)
@@ -443,81 +488,128 @@ def full_autonomous_allocate() -> None:
         update_env_file({"USDC_USDT_NFT_ID": ""})
         stable_nft_id = 0
 
-    # ================= 策略二：WETH/USDC 自适应宽区间带对冲做市 LP =================
+    # ================= 策略二：主流动性池（ETH/USDC | WBTC/USDC | WBTC/WETH）自适应区间建仓 =================
     eth_nft_id = existing_eth_id
-    target_short_eth = 0.0
+    target_shorts: dict = {"BTC": 0.0, "ETH": 0.0}
     if need_eth_mint:
         logger.info("----------------------------------------------------------")
-        logger.info(f"⚡ [策略二] 开始部署 WETH/USDC 自适应宽区间做市 LP (${target_hedged_lp_usd:.2f})")
-        pool_eth = get_pool_state(w3, ARB_WETH, ARB_USDC, 500)
-        uni_eth_px = pool_eth["price_1_per_0"]
-        div = abs(uni_eth_px - hl_mark_px) / hl_mark_px
+        logger.info(f"⚡ [策略二] 开始部署 {pool_spec['label']} 自适应区间做市 LP (${target_hedged_lp_usd:.2f})")
+        token_a = ARB_WBTC if pool_spec["base_coin"] == "BTC" else ARB_WETH
+        token_b = ARB_WETH if pool_spec["is_dual_volatile"] else ARB_USDC
+        pool_main = get_pool_state(w3, token_a, token_b, 500)
+        uni_disp_px = pool_main["price_1_per_0"]
+        ext_ref_px = (
+            (btc_mark_px / hl_mark_px)
+            if pool_spec["is_dual_volatile"]
+            else (btc_mark_px if pool_spec["base_coin"] == "BTC" else hl_mark_px)
+        )
+        div = abs(uni_disp_px - ext_ref_px) / ext_ref_px if ext_ref_px > 0 else 0.0
         max_div = float(os.getenv("MAX_PRICE_DIVERGENCE", "0.02"))
         if div > max_div:
-            logger.error(f"❌ 价差熔断！Uniswap=${uni_eth_px:.2f} vs Hyperliquid=${hl_mark_px:.2f} (偏差 {div*100:.2f}% > {max_div*100:.1f}%)")
+            logger.error(f"❌ 价差熔断！Uniswap={uni_disp_px:.5g} vs Hyperliquid={ext_ref_px:.5g} (偏差 {div*100:.2f}% > {max_div*100:.1f}%)")
             sys.exit(1)
 
         eth_range_cfg = os.getenv("ETH_RANGE_PCT", "auto").strip()
         eth_range_profile = (os.getenv("ETH_RANGE_PROFILE", "turbo").strip() or "turbo").lower()
         funding_guard_enabled = os.getenv("ETH_RANGE_FUNDING_GUARD", "true").lower() == "true"
-        cur_funding_ann = float(meta_and_ctxs[1][eth_idx].get("funding", 0.0) or 0.0) * 24.0 * 365.0 * 100.0
+        if pool_spec["is_dual_volatile"]:
+            cur_funding_ann = (mkt_map["BTC"]["annual_funding"] + mkt_map["ETH"]["annual_funding"]) * 50.0
+        else:
+            cur_funding_ann = mkt_map[pool_spec["base_coin"]]["annual_funding"] * 100.0
         range_bounds = fetch_adaptive_eth_range_bounds(
             eth_range_cfg,
             profile=eth_range_profile,
             annual_funding_pct=cur_funding_ann,
             funding_guard_enabled=funding_guard_enabled,
+            pool_pair=pool_spec["pair_id"],
         )
         eth_range_reason = str(range_bounds["reason"])
-        logger.info(f"📐 策略二 ETH LP 区间决策: {eth_range_reason}")
+        logger.info(f"📐 策略二 {pool_spec['label']} LP 区间决策: {eth_range_reason}")
 
         tick_l, tick_u = compute_ticks_for_asymmetric_range(
-            pool_eth["current_tick"],
-            pool_eth["tick_spacing"],
+            pool_main["current_tick"],
+            pool_main["tick_spacing"],
             float(range_bounds["lower_pct"]),
             float(range_bounds["upper_pct"]),
         )
-        frac_weth = compute_optimal_token0_value_fraction(pool_eth["sqrt_p"], tick_l, tick_u)
+        frac_token0 = compute_optimal_token0_value_fraction(pool_main["sqrt_p"], tick_l, tick_u)
 
         cur_usdc_raw, _ = get_erc20_balance(w3, ARB_USDC, arb_account.address)
-        target_eth_raw = int(target_hedged_lp_usd * (10 ** usdc_dec))
-        total_eth_lp_usdc_raw = target_eth_raw if dry_run else min(target_eth_raw, cur_usdc_raw)
+        target_lp_raw = int(target_hedged_lp_usd * (10 ** usdc_dec))
+        total_lp_usdc_raw = target_lp_raw if dry_run else min(target_lp_raw, cur_usdc_raw)
 
-        usdc_to_weth_raw = int(total_eth_lp_usdc_raw * frac_weth)
-        usdc_keep_raw = total_eth_lp_usdc_raw - usdc_to_weth_raw
+        if pool_spec["is_dual_volatile"]:
+            usdc_for_0_raw = int(total_lp_usdc_raw * frac_token0)
+            usdc_for_1_raw = total_lp_usdc_raw - usdc_for_0_raw
+            amt0_raw = swap_exact_input_single(
+                w3,
+                arb_account,
+                ARB_USDC,
+                pool_main["token0"],
+                500,
+                usdc_for_0_raw,
+                max_slippage=0.005,
+                dry_run=dry_run,
+                external_ref_eth_usd=hl_mark_px,
+                external_ref_btc_usd=btc_mark_px,
+            )
+            amt1_raw = swap_exact_input_single(
+                w3,
+                arb_account,
+                ARB_USDC,
+                pool_main["token1"],
+                500,
+                usdc_for_1_raw,
+                max_slippage=0.005,
+                dry_run=dry_run,
+                external_ref_eth_usd=hl_mark_px,
+                external_ref_btc_usd=btc_mark_px,
+            )
+        else:
+            usdc_to_0_raw = int(total_lp_usdc_raw * frac_token0)
+            amt1_raw = total_lp_usdc_raw - usdc_to_0_raw
+            amt0_raw = swap_exact_input_single(
+                w3,
+                arb_account,
+                ARB_USDC,
+                pool_main["token0"],
+                500,
+                usdc_to_0_raw,
+                max_slippage=0.005,
+                dry_run=dry_run,
+                external_ref_eth_usd=hl_mark_px,
+                external_ref_btc_usd=btc_mark_px,
+            )
 
-        weth_received_raw = swap_exact_input_single(
-            w3,
-            arb_account,
-            ARB_USDC,
-            ARB_WETH,
-            500,
-            usdc_to_weth_raw,
-            max_slippage=0.005,
-            dry_run=dry_run,
-            external_ref_eth_usd=hl_mark_px,
-        )
         eth_nft_id = mint_v3_position(
             w3,
             arb_account,
-            pool_eth["token0"],
-            pool_eth["token1"],
+            pool_main["token0"],
+            pool_main["token1"],
             500,
             tick_l,
             tick_u,
-            weth_received_raw,
-            usdc_keep_raw,
+            amt0_raw,
+            amt1_raw,
             dry_run=dry_run,
         )
         if not dry_run:
             update_env_file({"ETH_USDC_NFT_ID": str(eth_nft_id)})
-            logger.info(f"💾 已自动保存 ETH_USDC_NFT_ID={eth_nft_id} 到 .env")
+            logger.info(f"💾 已自动保存主池 NFT_ID={eth_nft_id} 到 .env (ETH_USDC_NFT_ID)")
             lp_details = get_uniswap_position_details(w3, eth_nft_id)
-            target_short_eth = lp_details["amount0"] if lp_details["token0"] == ARB_WETH else lp_details["amount1"]
+            lp_m = extract_lp_pool_metrics(lp_details, eth_mark_px=hl_mark_px, btc_mark_px=btc_mark_px)
+            target_shorts = lp_m["target_shorts"]
         else:
-            target_short_eth = weth_received_raw / 1e18
+            if pool_spec["is_dual_volatile"]:
+                target_shorts = {"BTC": amt0_raw / (10 ** pool_main["dec0"]), "ETH": amt1_raw / (10 ** pool_main["dec1"])}
+            elif pool_spec["base_coin"] == "BTC":
+                target_shorts = {"BTC": amt0_raw / (10 ** pool_main["dec0"]), "ETH": 0.0}
+            else:
+                target_shorts = {"BTC": 0.0, "ETH": amt0_raw / (10 ** pool_main["dec0"])}
     else:
         lp_details = get_uniswap_position_details(w3, eth_nft_id)
-        target_short_eth = lp_details["amount0"] if lp_details["token0"] == ARB_WETH else lp_details["amount1"]
+        lp_m = extract_lp_pool_metrics(lp_details, eth_mark_px=hl_mark_px, btc_mark_px=btc_mark_px)
+        target_shorts = lp_m["target_shorts"]
 
     # 记录初始投入总本金到 .env（扣除转入原生 Gas ETH 的费用，确保未计算 Gas 余额时的盈亏基准准确）
     if not dry_run and not os.getenv("INITIAL_CAPITAL_USD", "").strip():
@@ -525,41 +617,74 @@ def full_autonomous_allocate() -> None:
         update_env_file({"INITIAL_CAPITAL_USD": f"{net_init_cap:.2f}"})
         logger.info(f"💾 已记录初始总本金 INITIAL_CAPITAL_USD={net_init_cap:.2f} 到 .env (钱包已额外预留 ~${reserve_usdc_usd:.0f} USDC + Gas)")
 
-    # ================= 策略二后半段：Hyperliquid 1:1 空单对冲 =================
+    # ================= 策略二后半段：Hyperliquid 1:1 空单对冲 (单币或双币双腿) =================
     logger.info("----------------------------------------------------------")
-    logger.info(f"🛡️ [策略二对冲] 正在检查并对齐 Hyperliquid ETH 空单 (目标: -{target_short_eth:.4f} ETH)...")
-    current_szi = 0.0
-    for p in user_state.get("assetPositions", []):
-        pos = p.get("position", {})
-        if pos.get("coin") == "ETH":
-            current_szi = float(pos.get("szi", 0.0))
-            break
+    for coin in ("BTC", "ETH"):
+        target_amt = float(target_shorts.get(coin, 0.0) or 0.0)
+        coin_mark = mkt_map[coin]["mark_px"]
+        coin_sz_dec = mkt_map[coin]["sz_decimals"]
+        current_szi = 0.0
+        for p in user_state.get("assetPositions", []):
+            pos = p.get("position", {})
+            if pos.get("coin") == coin:
+                current_szi = float(pos.get("szi", 0.0))
+                break
 
-    delta_eth = (-target_short_eth) - current_szi
-    delta_usd = abs(delta_eth) * hl_mark_px
-    if delta_usd >= 10.5:
-        is_buy = delta_eth > 0
-        sz = round_sz(abs(delta_eth), eth_sz_decimals)
-        raw_px = hl_mark_px * 1.005 if is_buy else hl_mark_px * 0.995
-        limit_px = format_hl_px(raw_px, eth_sz_decimals)
-        if dry_run:
-            logger.info(f"[DRY_RUN] 将在 Hyperliquid 设置 {hl_cross_lev}x 全仓杠杆并下单: {'买入平空' if is_buy else '卖出做空'} {sz} ETH (~${sz*hl_mark_px:.2f})")
+        if target_amt <= 0.0 and abs(current_szi) * coin_mark < 10.5:
+            continue
+
+        logger.info(f"🛡️ [策略二对冲 · {coin}] 检查并对齐 HL 空单 (目标: -{target_amt:.5f} {coin}, 当前: {current_szi:+.5f})...")
+        delta_coin = (-target_amt) - current_szi
+        delta_usd = abs(delta_coin) * coin_mark
+        if delta_usd >= 10.5:
+            is_buy = delta_coin > 0
+            sz = round_sz(abs(delta_coin), coin_sz_dec)
+            raw_px = coin_mark * 1.005 if is_buy else coin_mark * 0.995
+            limit_px = format_hl_px(raw_px, coin_sz_dec)
+            if dry_run:
+                logger.info(
+                    f"[DRY_RUN] 将在 Hyperliquid 设置 {coin} {hl_cross_lev}x 全仓杠杆并下单: "
+                    f"{'买入平空' if is_buy else '卖出做空'} {sz} {coin} (~${sz * coin_mark:.2f})"
+                )
+            else:
+                exchange.update_leverage(hl_cross_lev, coin, is_cross=True)
+                res = exchange.order(coin, is_buy, sz, limit_px, {"limit": {"tif": "Ioc"}}, reduce_only=is_buy)
+                logger.info(f"✅ Hyperliquid {coin} 初始空单对冲结果: {res}")
         else:
-            exchange.update_leverage(hl_cross_lev, "ETH", is_cross=True)
-            res = exchange.order("ETH", is_buy, sz, limit_px, {"limit": {"tif": "Ioc"}}, reduce_only=is_buy)
-            logger.info(f"✅ Hyperliquid 初始空单对冲结果: {res}")
-    else:
-        logger.info(f"✅ Hyperliquid 空单已基本对齐 (偏差仅 ${delta_usd:.2f} < $10.5 最小单阈值)")
+            logger.info(f"✅ Hyperliquid {coin} 空单已基本对齐 (偏差仅 ${delta_usd:.2f} < $10.5 最小单阈值)")
+
+    if barbell_enabled and barbell_coin not in pool_spec["hedge_coins"]:
+        if dry_run:
+            logger.info(f"[DRY_RUN] 将在 Hyperliquid 预配置杠铃进攻币种 {barbell_coin} 为 {barbell_leverage}x 逐仓模式 (预算 ${barbell_budget_usd:.2f})")
+        else:
+            try:
+                exchange.update_leverage(barbell_leverage, barbell_coin, is_cross=False)
+                logger.info(f"⚔️ 已预先同步杠铃进攻腿 {barbell_coin} 为 {barbell_leverage}x 逐仓模式 (预算 ${barbell_budget_usd:.2f})")
+            except Exception as lev_err:
+                logger.warning(f"⚠️ 同步杠铃 {barbell_coin} 逐仓杠杆提示: {lev_err}")
 
     write_state_atomic(
         {
             "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "strategy_mode": "lp_hedge",
             "mode": "DRY_RUN" if dry_run else "LIVE",
             "status": "allocated",
             "wallet_address": hl_main_addr,
+            "lp_pool_pair": pool_spec["pair_id"],
             "eth_usdc_nft_id": eth_nft_id,
             "usdc_usdt_nft_id": stable_nft_id,
-            "target_short_eth": target_short_eth,
+            "target_short_eth": float(target_shorts.get("ETH", 0.0) or 0.0),
+            "target_short_btc": float(target_shorts.get("BTC", 0.0) or 0.0),
+            "barbell": {
+                "enabled": barbell_enabled,
+                "coin": barbell_coin,
+                "alloc_pct": float(split["barbell_alloc_pct"]),
+                "budget_usd": barbell_budget_usd,
+                "leverage": barbell_leverage,
+                "status": "WAIT_BREAKOUT" if barbell_enabled else "DISABLED",
+                "action": "INITIALIZED" if barbell_enabled else "DISABLED",
+                "reason": "资金配比已就位，等待 bot.py 巡检突破信号" if barbell_enabled else "未开启杠铃进攻腿",
+            },
         }
     )
 

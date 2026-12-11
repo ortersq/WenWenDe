@@ -6,8 +6,11 @@ import type {
   ActionName,
   ActionTaskState,
   AuthStateResponse,
+  FullDeployRestartResponse,
   LiveHlResponse,
   LogDiagnosticsReport,
+  LpProfileUpdatePayload,
+  LpProfileUpdateResponse,
   MarketCoin,
   MarketRange,
   MarketTrendResponse,
@@ -334,6 +337,81 @@ export default function App() {
     }
   };
 
+  const handleUpdateLpProfile = useCallback(
+    async (payload: LpProfileUpdatePayload): Promise<LpProfileUpdateResponse> => {
+      if (!authToken) {
+        throw new Error('请先登录后再修改策略配置');
+      }
+      const res = await fetch('/api/config/lp-profile', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify(payload),
+      });
+      if (res.status === 401) {
+        handleLogout();
+        throw new Error('登录已过期，请重新登录');
+      }
+      const data = (await res.json().catch(() => null)) as
+        | (LpProfileUpdateResponse & { error?: string })
+        | null;
+      if (!res.ok || !data?.ok) {
+        throw new Error(data?.error || `保存策略配置失败 (${res.status})`);
+      }
+      await fetchDashboardData(undefined, { isManual: true });
+      return data;
+    },
+    [authToken, fetchDashboardData, handleLogout],
+  );
+
+  const handleFullDeployAndRestart = useCallback(
+    async (payload: LpProfileUpdatePayload): Promise<FullDeployRestartResponse> => {
+      if (!authToken) {
+        throw new Error('请先登录后再执行一键全面部署并重启');
+      }
+      setActionSubmitting(true);
+      setActionError(null);
+      try {
+        const res = await fetch('/api/actions/full-deploy-restart', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${authToken}`,
+          },
+          body: JSON.stringify(payload),
+        });
+        if (res.status === 401) {
+          handleLogout();
+          throw new Error('登录已过期，请重新登录');
+        }
+        const data = (await res.json().catch(() => null)) as
+          | (FullDeployRestartResponse & { error?: string })
+          | null;
+        if (!res.ok || !data?.task) {
+          const msg = data?.error || `触发一键全面部署失败 (${res.status})`;
+          setActionError(msg);
+          throw new Error(msg);
+        }
+        setActionTask(data.task);
+        await fetchDashboardData(undefined, { isManual: true });
+        return data;
+      } catch (err) {
+        if (err instanceof Error && err.message) {
+          setActionError(err.message);
+          throw err;
+        }
+        const fallbackMsg = '无法连接后端执行服务';
+        setActionError(fallbackMsg);
+        throw new Error(fallbackMsg);
+      } finally {
+        setActionSubmitting(false);
+      }
+    },
+    [authToken, fetchDashboardData, handleLogout],
+  );
+
   const triggerAuthenticatedDownload = useCallback(
     async (endpoint: string, fallbackFilename: string): Promise<{ filename: string; sizeBytes: number }> => {
       if (!authToken) {
@@ -453,6 +531,8 @@ export default function App() {
           actionError={actionError}
           onClearActionError={() => setActionError(null)}
           onTriggerAction={handleTriggerAction}
+          onUpdateLpProfile={handleUpdateLpProfile}
+          onFullDeployAndRestart={handleFullDeployAndRestart}
           trendCoin={trendCoin}
           trendRange={trendRange}
           marketTrend={marketTrend}

@@ -1103,6 +1103,230 @@ class TestRiskEngine(unittest.TestCase):
             if injected_stub:
                 sys.modules.pop("web3", None)
 
+    def test_step1_capital_efficiency_and_downside_lock_hold(self):
+        from risk_engine import (
+            compute_adaptive_hl_cross_leverage,
+            get_lp_pool_spec,
+            resolve_alloc_pcts_config,
+            validate_and_balance_alloc_pcts,
+        )
+
+        self.assertEqual(get_lp_pool_spec("WBTC/USDC")["pair_id"], "WBTC_USDC")
+        self.assertEqual(get_lp_pool_spec("WBTC_WETH")["pair_id"], "WBTC_ETH")
+        self.assertTrue(get_lp_pool_spec("WBTC_ETH")["is_dual_volatile"])
+        self.assertEqual(get_lp_pool_spec("ETH_USDC")["base_coin"], "ETH")
+
+        # High efficiency allocation presets & migration
+        self.assertEqual(
+            resolve_alloc_pcts_config("", "", "", efficiency_mode="high", pool_pair="WBTC_USDC"),
+            (0.0, 78.0, 22.0, False),
+        )
+        self.assertEqual(
+            resolve_alloc_pcts_config("", "", "", efficiency_mode="high", pool_pair="WBTC_ETH"),
+            (0.0, 72.0, 28.0, False),
+        )
+        self.assertEqual(
+            resolve_alloc_pcts_config("10", "65", "25", efficiency_mode="high", pool_pair="WBTC_USDC"),
+            (0.0, 78.0, 22.0, True),
+        )
+
+        # Validation allows 0/78/22 and 0/72/28 in high-efficiency mode
+        self.assertEqual(
+            validate_and_balance_alloc_pcts(0.0, 78.0, 22.0, efficiency_mode="high"),
+            (0.0, 78.0, 22.0, None),
+        )
+        self.assertEqual(
+            validate_and_balance_alloc_pcts(0.0, 72.0, 28.0, efficiency_mode="high", pool_pair="WBTC_ETH"),
+            (0.0, 72.0, 28.0, None),
+        )
+
+        # Auto 5x cross leverage at compressed margin (22%) / dual-volatile higher leverage
+        lev_hi, _ = compute_adaptive_hl_cross_leverage(
+            "auto", hedged_pct=78.0, margin_pct=22.0, notional_leverage=2.2
+        )
+        self.assertEqual(lev_hi, 5)
+        lev_dual, _ = compute_adaptive_hl_cross_leverage(
+            "auto", hedged_pct=72.0, margin_pct=28.0, notional_leverage=1.8, is_dual_volatile=True
+        )
+        self.assertGreaterEqual(lev_dual, 4)
+
+        # Downside Zero-IL Lock-Hold: DOWN holds for 7200s while UP recenters at 600s
+        common = dict(
+            lp_in_range=False,
+            lp_val_usd=1000.0,
+            delta_usd=5.0,
+            effective_threshold_usd=50.0,
+            stable_present=False,
+            stable_in_range=True,
+            stable_price=1.0,
+            price_divergence=0.002,
+            margin_ratio=0.45,
+            arb_idle_usdc=40.0,
+            out_of_range_since=1000.0,
+            stable_oor_since=None,
+            severe_depeg_streak=0,
+            severe_div_since=None,
+            last_recenter_ts=0.0,
+            recenter_count_24h=0,
+            last_trade_ts=0.0,
+            trades_24h_count=0,
+            price_move_30m_pct=0.01,
+            oor_edge_distance_pct=0.015,
+            downside_oor_confirm_sec=7200,
+        )
+        d_down_wait = evaluate_autonomous_risk(now_ts=2800.0, oor_direction="DOWN", **common)
+        self.assertFalse(d_down_wait["recenter_eth"])
+        self.assertTrue(d_down_wait["downside_lock_hold"])
+        self.assertEqual(d_down_wait["effective_oor_confirm_sec"], 7200)
+
+        d_down_ready = evaluate_autonomous_risk(now_ts=8250.0, oor_direction="DOWN", **common)
+        self.assertTrue(d_down_ready["recenter_eth"])
+
+        d_up_ready = evaluate_autonomous_risk(now_ts=1650.0, oor_direction="UP", **common)
+        self.assertTrue(d_up_ready["recenter_eth"])
+        self.assertFalse(d_up_ready["downside_lock_hold"])
+        self.assertEqual(d_up_ready["effective_oor_confirm_sec"], 600)
+
+        # High-efficiency leverage cutoff raised to 3.6x
+        d_lev_ok = evaluate_autonomous_risk(
+            now_ts=3000.0,
+            lp_in_range=True,
+            lp_val_usd=1000.0,
+            delta_usd=5.0,
+            effective_threshold_usd=50.0,
+            stable_present=False,
+            stable_in_range=True,
+            stable_price=1.0,
+            price_divergence=0.002,
+            margin_ratio=0.45,
+            notional_leverage=3.2,
+            liq_distance_pct=0.40,
+            arb_idle_usdc=40.0,
+            out_of_range_since=None,
+            stable_oor_since=None,
+            severe_depeg_streak=0,
+            severe_div_since=None,
+            last_recenter_ts=0.0,
+            recenter_count_24h=0,
+            last_trade_ts=0.0,
+            trades_24h_count=0,
+            max_notional_leverage=3.6,
+        )
+        self.assertIsNone(d_lev_ok["emergency_reason"])
+
+        d_lev_crit = evaluate_autonomous_risk(
+            now_ts=3000.0,
+            lp_in_range=True,
+            lp_val_usd=1000.0,
+            delta_usd=5.0,
+            effective_threshold_usd=50.0,
+            stable_present=False,
+            stable_in_range=True,
+            stable_price=1.0,
+            price_divergence=0.002,
+            margin_ratio=0.45,
+            notional_leverage=3.7,
+            liq_distance_pct=0.40,
+            arb_idle_usdc=40.0,
+            out_of_range_since=None,
+            stable_oor_since=None,
+            severe_depeg_streak=0,
+            severe_div_since=None,
+            last_recenter_ts=0.0,
+            recenter_count_24h=0,
+            last_trade_ts=0.0,
+            trades_24h_count=0,
+            max_notional_leverage=3.6,
+        )
+        self.assertIn("LEVERAGE_CRITICAL", d_lev_crit["emergency_reason"])
+
+    def test_step2_wbtc_eth_dual_pool_ratio_bands_and_metrics(self):
+        import importlib
+        import sys
+        import types
+        from risk_engine import build_ratio_candles, compute_idle_sweep_plan
+
+        btc_candles = [{"t": 1000 + i * 3600, "h": str(90000 + (i % 3) * 150), "l": str(89800 - (i % 3) * 150), "c": str(89950 + (i % 4) * 50)} for i in range(42)]
+        eth_candles = [{"t": 1000 + i * 3600, "h": str(3005 + (i % 3) * 5), "l": str(2995 - (i % 3) * 5), "c": str(3000 + (i % 4) * 1.5)} for i in range(42)]
+        ratio_candles = build_ratio_candles(btc_candles, eth_candles)
+        self.assertEqual(len(ratio_candles), 42)
+        sym_dual, reason_dual = compute_adaptive_eth_range_from_candles(ratio_candles, "auto", profile="dual_pair")
+        self.assertIn(sym_dual, (0.04, 0.05, 0.065, 0.085))
+        self.assertIn("4%", reason_dual)
+
+        sweep_btc = compute_idle_sweep_plan(
+            arb_idle_usdc=45.0,
+            arb_idle_usdt=0.0,
+            arb_idle_weth=0.0,
+            eth_mark_px=3000.0,
+            idle_usdc_reserve_target=40.0,
+            arb_idle_wbtc=0.0002,
+            btc_mark_px=90000.0,
+        )
+        self.assertAlmostEqual(sweep_btc["sweep_wbtc_usd"], 18.0)
+        self.assertAlmostEqual(sweep_btc["eth_lp_sweep_usd"], 23.0)
+
+        injected_stub = False
+        if "web3" not in sys.modules:
+            fake_web3_mod = types.ModuleType("web3")
+
+            class _FakeWeb3:
+                @staticmethod
+                def to_checksum_address(addr):
+                    return addr
+
+            fake_web3_mod.Web3 = _FakeWeb3
+            sys.modules["web3"] = fake_web3_mod
+            injected_stub = True
+
+        try:
+            univ3 = importlib.import_module("univ3_helpers")
+            lp_dual = {
+                "token0": univ3.ARB_WBTC,
+                "token1": univ3.ARB_WETH,
+                "dec0": 8,
+                "dec1": 18,
+                "amount0": 0.008,
+                "amount1": 0.24,
+                "price_lower": 28.5,
+                "price_upper": 31.5,
+                "pool_price": 30.0,
+                "fees0": 0.00001,
+                "fees1": 0.0003,
+            }
+            m_dual = univ3.extract_lp_pool_metrics(lp_dual, eth_mark_px=3000.0, btc_mark_px=90000.0)
+            self.assertEqual(m_dual["pair_id"], "WBTC_ETH")
+            self.assertTrue(m_dual["is_dual_volatile"])
+            self.assertEqual(m_dual["hedge_coins"], ("BTC", "ETH"))
+            self.assertAlmostEqual(m_dual["target_shorts"]["BTC"], 0.008)
+            self.assertAlmostEqual(m_dual["target_shorts"]["ETH"], 0.24)
+            self.assertAlmostEqual(m_dual["lp_value_usd"], 0.008 * 90000.0 + 0.24 * 3000.0)
+            self.assertAlmostEqual(m_dual["ext_ref_display"], 30.0)
+
+            lp_wbtc = {
+                "token0": univ3.ARB_WBTC,
+                "token1": univ3.ARB_USDC,
+                "dec0": 8,
+                "dec1": 6,
+                "amount0": 0.01,
+                "amount1": 450.0,
+                "price_lower": 85000.0,
+                "price_upper": 95000.0,
+                "pool_price": 90000.0,
+                "fees0": 0.00002,
+                "fees1": 1.5,
+            }
+            m_wbtc = univ3.extract_lp_pool_metrics(lp_wbtc, eth_mark_px=3000.0, btc_mark_px=90000.0)
+            self.assertEqual(m_wbtc["pair_id"], "WBTC_USDC")
+            self.assertFalse(m_wbtc["is_dual_volatile"])
+            self.assertEqual(m_wbtc["hedge_coins"], ("BTC",))
+            self.assertAlmostEqual(m_wbtc["target_shorts"]["BTC"], 0.01)
+            self.assertAlmostEqual(m_wbtc["target_shorts"]["ETH"], 0.0)
+            self.assertAlmostEqual(m_wbtc["lp_value_usd"], 1350.0)
+        finally:
+            if injected_stub:
+                sys.modules.pop("web3", None)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -21,6 +21,7 @@ from hyperliquid.utils import constants
 from web3 import Web3
 
 from grid_engine import (
+    advance_active_rung_offset,
     analyze_grid_regime,
     build_desired_grid_orders,
     compute_dynamic_grid_params,
@@ -135,6 +136,8 @@ class AutonomousMakerGridBot:
             logger.warning(f"Arbitrum 只读钱包余额连接跳过（不影响 HL 网格交易）: {e}")
 
         self.anchor_px: Optional[float] = None
+        self.active_rung_offset: int = 0
+        self.prev_szi: Optional[float] = None
         self.peak_equity_usd: float = 0.0
         self.out_of_band_since: Optional[float] = None
         self.last_recenter_ts: float = 0.0
@@ -170,6 +173,7 @@ class AutonomousMakerGridBot:
                     anc = float(g.get("anchor_px") or 0.0)
                     if anc > 0:
                         self.anchor_px = anc
+                    self.active_rung_offset = int(g.get("active_rung_offset") or 0)
         except Exception:
             pass
 
@@ -412,7 +416,7 @@ class AutonomousMakerGridBot:
 
         if not self._lev_synced and not self.dry_run:
             try:
-                lev_to_set = max(2, min(int(self.max_asset_lev), 3))
+                lev_to_set = max(3, min(int(self.max_asset_lev), 5))
                 self.exchange.update_leverage(lev_to_set, self.coin, is_cross=True)
                 self._lev_synced = True
             except Exception:
@@ -451,7 +455,7 @@ class AutonomousMakerGridBot:
         total_portfolio_usd = hl["account_val"] + arb_idle_total_usd
         baseline = self.initial_capital_usd if self.initial_capital_usd > 0 else total_portfolio_usd
         if self.peak_equity_usd <= 0:
-            self.peak_equity_usd = max(hl["account_val"], baseline - arb_idle_total_usd)
+            self.peak_equity_usd = hl["account_val"]
 
         risk = evaluate_grid_risk(
             now_ts=now_ts,
@@ -511,6 +515,8 @@ class AutonomousMakerGridBot:
             self._close_fraction_ioc(hl["szi"], mark_px, 1.0 if deep_break else 0.5, "BREAKOUT_DERISK")
             self.cooldown_until_ts = now_ts + 900.0
             self.anchor_px = mark_px
+            self.active_rung_offset = 0
+            self.prev_szi = None
             self.last_recenter_ts = now_ts
             self.rate_limited_alert(
                 "breakout_derisk",
@@ -520,11 +526,14 @@ class AutonomousMakerGridBot:
         elif now_ts < self.cooldown_until_ts:
             guard_status = "BREAKOUT_COOLDOWN"
             self._cancel_all_coin_orders(hl["open_orders"])
+            self.prev_szi = hl["szi"]
             logger.info(f"⏸️ 网格破网冷却中，剩余 {int(self.cooldown_until_ts - now_ts)}s...")
         else:
             if action == "RECENTER_GRID":
                 logger.info(f"🔄 [重锚网格中心] {risk['reason']}")
                 self.anchor_px = mark_px
+                self.active_rung_offset = 0
+                self.prev_szi = None
                 self.last_recenter_ts = now_ts
                 grid_params = compute_dynamic_grid_params(
                     anchor_px=self.anchor_px,
@@ -535,6 +544,23 @@ class AutonomousMakerGridBot:
                 )
             elif risk["shock_hold"]:
                 guard_status = "SHOCK_BRAKE"
+
+            prev_rung_offset = self.active_rung_offset
+            self.active_rung_offset = advance_active_rung_offset(
+                prev_offset=self.active_rung_offset,
+                anchor_px=self.anchor_px,
+                buy_step_pct=grid_params["buy_step_pct"],
+                sell_step_pct=grid_params["sell_step_pct"],
+                mark_px=mark_px,
+                prev_szi=self.prev_szi,
+                current_szi=hl["szi"],
+                min_szi_delta=max(10 ** (-self.sz_decimals), 0.002),
+            )
+            if self.active_rung_offset != prev_rung_offset:
+                logger.info(
+                    f"📶 [网格跨档推进] 中心档位 {prev_rung_offset:+d} -> {self.active_rung_offset:+d} "
+                    f"(现价=${mark_px:.2f}, 持仓={hl['szi']:+.4f} {self.coin})"
+                )
 
             desired_orders = build_desired_grid_orders(
                 account_val_usd=hl["account_val"],
@@ -547,6 +573,7 @@ class AutonomousMakerGridBot:
                 max_leverage=self.max_leverage,
                 halt_buy_open=risk["halt_buy_open"],
                 halt_sell_open=risk["halt_sell_open"],
+                active_rung_offset=self.active_rung_offset,
             )
 
             diff = reconcile_grid_orders(
@@ -561,9 +588,12 @@ class AutonomousMakerGridBot:
                         f"| 趋势={grid_params['trend_bias']} 格距={grid_params['buy_step_pct']*100:.2f}%/{grid_params['sell_step_pct']*100:.2f}%"
                     )
             else:
+                canceled_ok = 0
+                placed_ok = 0
                 for c in diff["to_cancel"]:
                     try:
                         self.exchange.cancel(self.coin, int(c["oid"]))
+                        canceled_ok += 1
                     except Exception:
                         pass
                 for p in diff["to_place"]:
@@ -580,8 +610,17 @@ class AutonomousMakerGridBot:
                             st = (res.get("response", {}).get("data", {}).get("statuses") or [{}])[0]
                             if isinstance(st, dict) and "error" in st:
                                 logger.debug(f"网格 ALO 挂单跳过 ({p['side']} @ {p['px']}): {st['error']}")
+                            else:
+                                placed_ok += 1
                     except Exception as ord_err:
                         logger.debug(f"网格 ALO 下单提示: {ord_err}")
+                if canceled_ok or placed_ok:
+                    logger.info(
+                        f"[网格挂单 · {self.coin}] 保留={len(diff['matched'])} | 撤单={canceled_ok}/{len(diff['to_cancel'])} | "
+                        f"新挂ALO={placed_ok}/{len(diff['to_place'])} | 档位={self.active_rung_offset:+d}"
+                    )
+
+            self.prev_szi = hl["szi"]
 
         fills_24h, realized_24h_usd, maker_fees_24h_usd, funding_24h_usd = self._fetch_24h_fills_and_funding()
         net_pnl_usd = total_portfolio_usd - baseline
@@ -639,6 +678,7 @@ class AutonomousMakerGridBot:
                 "grid": {
                     "coin": self.coin,
                     "anchor_px": round(float(self.anchor_px), 4),
+                    "active_rung_offset": int(self.active_rung_offset),
                     "band_lower": grid_params["band_lower"],
                     "band_upper": grid_params["band_upper"],
                     "base_step_pct": round(grid_params["base_step_pct"] * 100.0, 2),
