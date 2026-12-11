@@ -25,10 +25,7 @@ import type {
   ServerStatusResponse,
 } from '../types/terminal';
 import { MarketTrendSection } from './MarketTrendSection';
-import { RebalanceFrequencyChart } from './RebalanceFrequencyChart';
 import { PnlAttributionChart } from './PnlAttributionChart';
-import { DailyNetReturnChart } from './DailyNetReturnChart';
-import { StrategyHealthMatrix } from './StrategyHealthMatrix';
 
 interface MonitorViewProps {
   status: ServerStatusResponse | null;
@@ -56,10 +53,10 @@ interface MonitorViewProps {
   onDownloadDiagnostics: () => Promise<{ filename: string; sizeBytes: number }>;
   onDownloadLogPart: (part: number) => Promise<{ filename: string; sizeBytes: number }>;
   logDiagnostics?: LogDiagnosticsReport | null;
-  diagDays: 3 | 7 | 14;
-  diagLoading: boolean;
-  diagError: string | null;
-  onSelectDiagDays: (days: 3 | 7 | 14) => void;
+  diagDays?: 3 | 7 | 14;
+  diagLoading?: boolean;
+  diagError?: string | null;
+  onSelectDiagDays?: (days: 3 | 7 | 14) => void;
 }
 
 const ACTION_META: Record<
@@ -116,11 +113,6 @@ export function MonitorView({
   onRefreshTrend,
   onDownloadDiagnostics,
   onDownloadLogPart,
-  logDiagnostics,
-  diagDays,
-  diagLoading,
-  diagError,
-  onSelectDiagDays,
 }: MonitorViewProps) {
   const [addressError, setAddressError] = useState<string | null>(null);
   const [logFilter, setLogFilter] = useState<'all' | 'alerts'>('all');
@@ -527,32 +519,6 @@ export function MonitorView({
             </div>
           )}
         </section>
-      )}
-
-      {/* 过去 7 天每日调仓次数可视化与正常/频繁区间建议 */}
-      {!isGridMode && (
-        <RebalanceFrequencyChart
-          analytics={status?.analytics}
-          onJumpToLogs={() => document.getElementById('logs')?.scrollIntoView({ behavior: 'smooth' })}
-        />
-      )}
-
-      {/* 后端日志诊断 · 自动重开频率、Gas/滑点磨损与每日净收益曲线 */}
-      <DailyNetReturnChart
-        report={logDiagnostics}
-        selectedDays={diagDays}
-        loading={diagLoading}
-        error={diagError}
-        onSelectDays={onSelectDiagDays}
-      />
-
-      {/* 收益摩擦健康矩阵与区间宽度回本模拟 */}
-      {!isGridMode && (
-        <StrategyHealthMatrix
-          status={status}
-          liveHl={liveHl}
-          logDiagnostics={logDiagnostics ?? null}
-        />
       )}
 
       {/* 一键策略调度与极端行情控制面板 */}
