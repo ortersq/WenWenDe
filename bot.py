@@ -79,6 +79,7 @@ from risk_engine import (
     summarize_hl_funding_entries,
     parse_hl_order_fill_delta,
     should_tighten_inrange_band,
+    compute_lp_hedge_margin_metrics,
 )
 from barbell_engine import (
     compute_barbell_capital_split,
@@ -621,17 +622,40 @@ class AutonomousHedgedLPBot:
             except Exception as uf_err:
                 logger.debug(f"读取 userFunding 流水忽略非致命异常: {uf_err}")
 
-        # 区分 LP 对冲仓位名义价值与独立杠铃逐仓仓位名义价值，防止高倍逐仓杠铃腿误触发 LP 黑天鹅杠杆强平
+        # 区分 LP 对冲仓位名义价值/保证金占用与独立杠铃逐仓仓位，防止高倍逐仓杠铃腿虚高全仓占保率或误触发强平/避险撤离
         lp_notional = 0.0
         for sym in ("ETH", "BTC"):
+            pos_lev_type = str(positions[sym].get("lev_type") or "").strip().lower()
+            if pos_lev_type == "isolated" and sym not in hedge_coins:
+                continue
             if sym in hedge_coins or not (self.barbell_enabled and sym == barbell_sym):
                 lp_notional += positions[sym]["notional_usd"]
-        notional_leverage = (lp_notional / account_val) if account_val > 0 else 0.0
+
+        margin_base = (
+            account_val
+            if hl_combo.get("is_unified", True)
+            else (float(hl_combo.get("perp_val", 0.0) or 0.0) or account_val)
+        )
+        lp_margin_metrics = compute_lp_hedge_margin_metrics(
+            margin_base=margin_base,
+            total_margin_used=margin_used,
+            asset_positions=user_state.get("assetPositions", []),
+            hedge_coins=hedge_coins,
+            lp_notional_usd=lp_notional,
+        )
+        lp_margin_ratio = lp_margin_metrics["lp_margin_ratio"]
+        total_margin_ratio = lp_margin_metrics["total_margin_ratio"]
+        isolated_margin_used = lp_margin_metrics["isolated_margin_used"]
+        lp_account_val = lp_margin_metrics["lp_account_val"]
+        notional_leverage = lp_margin_metrics["lp_notional_leverage"]
+
         total_unrealized_pnl = sum(positions[sym]["unrealized_pnl"] for sym in positions)
         active_dists = [
             positions[sym]["liq_distance_pct"]
             for sym in ("ETH", "BTC")
-            if positions[sym]["liq_distance_pct"] is not None and (sym in hedge_coins or not (self.barbell_enabled and sym == barbell_sym))
+            if positions[sym]["liq_distance_pct"] is not None
+            and not (str(positions[sym].get("lev_type") or "").strip().lower() == "isolated" and sym not in hedge_coins)
+            and (sym in hedge_coins or not (self.barbell_enabled and sym == barbell_sym))
         ]
         min_liq_dist = min(active_dists) if active_dists else None
 
@@ -641,9 +665,13 @@ class AutonomousHedgedLPBot:
 
         return {
             "account_val": account_val,
+            "lp_account_val": lp_account_val,
             "withdrawable": withdrawable,
             "margin_used": margin_used,
-            "margin_ratio": margin_ratio,
+            "lp_margin_used": lp_margin_metrics["lp_margin_used"],
+            "isolated_margin_used": isolated_margin_used,
+            "margin_ratio": lp_margin_ratio,
+            "total_margin_ratio": total_margin_ratio,
             "notional_leverage": notional_leverage,
             "liq_distance_pct": min_liq_dist,
             "eth_szi": eth_p["szi"],
@@ -728,9 +756,11 @@ class AutonomousHedgedLPBot:
             return "PRICE_DIVERGENCE_HALT"
 
         if hl_state["margin_ratio"] > self.margin_usage_alert or hl_state.get("notional_leverage", 0.0) >= warn_lev_cap:
+            iso_used = float(hl_state.get("isolated_margin_used", 0.0) or 0.0)
+            iso_note = f" (含逐仓=${iso_used:.0f}总占 {hl_state.get('total_margin_ratio', hl_state['margin_ratio'])*100:.1f}%)" if iso_used > 1.0 else ""
             msg = (
                 f"⚠️ <b>Hyperliquid 保证金/杠杆预警</b>\n"
-                f"保证金占用: {hl_state['margin_ratio']*100:.1f}% | 真实杠杆: {hl_state.get('notional_leverage', 0.0):.2f}x | "
+                f"LP对冲保证金占用: {hl_state['margin_ratio']*100:.1f}%{iso_note} | 真实杠杆: {hl_state.get('notional_leverage', 0.0):.2f}x | "
                 f"账户净值: ${hl_state['account_val']:.2f}"
             )
             logger.warning(msg)
@@ -1690,10 +1720,15 @@ class AutonomousHedgedLPBot:
             short_desc = f"{cur_eth_szi:.4f} ETH"
             bias_desc = f"{delta_eth:+.4f} ETH (${delta_usd:.2f}"
 
+        margin_note = (
+            f"{hl['margin_ratio']*100:.1f}% (总含逐仓${hl['isolated_margin_used']:.0f}={hl['total_margin_ratio']*100:.1f}%)"
+            if hl.get("isolated_margin_used", 0.0) > 1.0
+            else f"{hl['margin_ratio']*100:.1f}%"
+        )
         logger.info(
             f"[巡检 · {pool_spec['label']}] 总资产=${total_portfolio_usd:.2f} (净盈亏 {net_pnl_usd:+.2f} / {net_pnl_pct:+.2f}%) | "
             f"LP={lp_desc} (InRange={lp['in_range']}, 区间={range_desc}) | "
-            f"HL空单={short_desc} (净值=${hl['account_val']:.2f}, 保证金={hl['margin_ratio']*100:.1f}%) | "
+            f"HL空单={short_desc} (净值=${hl['account_val']:.2f}, 保证金={margin_note}) | "
             f"偏差={bias_desc}, 阈值=${effective_threshold:.2f})"
         )
 
@@ -2397,7 +2432,10 @@ class AutonomousHedgedLPBot:
                 "stable_pool": stable_state,
                 "hyperliquid": {
                     "account_val": round(hl["account_val"], 2),
+                    "lp_account_val": round(hl.get("lp_account_val", hl["account_val"]), 2),
                     "margin_ratio_pct": round(hl["margin_ratio"] * 100, 2),
+                    "total_margin_ratio_pct": round(hl.get("total_margin_ratio", hl["margin_ratio"]) * 100, 2),
+                    "isolated_margin_usd": round(hl.get("isolated_margin_used", 0.0), 2),
                     "notional_leverage": round(hl["notional_leverage"], 2),
                     "cross_leverage_cap": primary_hl.get("lev_val") or self.hl_cross_leverage,
                     "liq_distance_pct": round(hl["liq_distance_pct"] * 100, 1) if hl["liq_distance_pct"] is not None else None,

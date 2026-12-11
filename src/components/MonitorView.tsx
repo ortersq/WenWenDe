@@ -1455,6 +1455,10 @@ export function MonitorView({
                               ? `${(hlShortBtc ?? 0).toFixed(5)} BTC`
                               : `${(hlShortEth ?? 0).toFixed(4)} ETH`
                       } · 保证金 ${(hlSummary?.marginRatioPct ?? botState?.hyperliquid?.margin_ratio_pct ?? 0).toFixed(1)}%${
+                        (hlSummary?.isolatedMarginUsd ?? botState?.hyperliquid?.isolated_margin_usd ?? 0) > 1
+                          ? ` (含逐仓 ${(hlSummary?.totalMarginRatioPct ?? botState?.hyperliquid?.total_margin_ratio_pct ?? 0).toFixed(1)}%)`
+                          : ''
+                      }${
                         botState?.hyperliquid?.notional_leverage !== undefined
                           ? ` · 杠杆 ${botState.hyperliquid.notional_leverage.toFixed(2)}x`
                           : ''

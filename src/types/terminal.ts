@@ -276,7 +276,10 @@ export interface BotStatePayload {
   };
   hyperliquid?: {
     account_val: number;
+    lp_account_val?: number;
     margin_ratio_pct: number;
+    total_margin_ratio_pct?: number;
+    isolated_margin_usd?: number;
     notional_leverage?: number;
     cross_leverage_cap?: number;
     liq_distance_pct?: number | null;
@@ -465,6 +468,8 @@ export interface LiveHlResponse {
   accountValue?: number;
   marginUsed?: number;
   marginRatioPct?: number;
+  totalMarginRatioPct?: number;
+  isolatedMarginUsd?: number;
   withdrawable?: number;
   ethMarkPx?: number;
   btcMarkPx?: number;

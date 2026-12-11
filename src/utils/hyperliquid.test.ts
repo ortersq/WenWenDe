@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { computeHlCombinedEquity } from './hyperliquid';
+import { computeHlCombinedEquity, computeLpHedgeMarginMetrics } from './hyperliquid';
 
 test('unifiedAccount avoids double-counting perp accountValue inside spot USDC total', () => {
   const userState = {
@@ -55,3 +55,27 @@ test('segregated account adds perp and spot balances and computes margin ratio a
   assert.equal(res.marginRatioPct, 50);
   assert.equal(res.withdrawable, 220);
 });
+
+test('computeLpHedgeMarginMetrics excludes isolated Barbell margin from cash-cow LP margin ratio', () => {
+  const equity = computeHlCombinedEquity(
+    { marginSummary: { accountValue: '430.721415', totalMarginUsed: '429.464403' }, withdrawable: '282.292643' },
+    {
+      balances: [{ coin: 'USDC', total: '711.757046', hold: '429.464403' }],
+      tokenToAvailableAfterMaintenance: [[0, '690.0']],
+    },
+    'unifiedAccount',
+  );
+  const metrics = computeLpHedgeMarginMetrics({
+    equity,
+    assetPositions: [
+      { position: { coin: 'ETH', leverage: { type: 'cross' }, marginUsed: '87.2732' } },
+      { position: { coin: 'BTC', leverage: { type: 'cross' }, marginUsed: '76.884824' } },
+      { position: { coin: 'SOL', leverage: { type: 'isolated' }, marginUsed: '265.306379' } },
+    ],
+    hedgeCoins: ['BTC', 'ETH'],
+  });
+  assert.ok(Math.abs(metrics.isolatedMarginUsd - 265.306379) < 1e-4);
+  assert.ok(Math.abs(metrics.lpMarginRatioPct - 36.7696) < 0.05);
+  assert.ok(Math.abs(metrics.totalMarginRatioPct - 60.3386) < 0.05);
+});
+

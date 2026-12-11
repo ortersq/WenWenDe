@@ -21,7 +21,11 @@ import {
 } from './src/utils/diagnostics';
 import { buildTerminalAnalytics } from './src/utils/analytics';
 import { analyzeBackendLogs } from './src/utils/logDiagnostics';
-import { computeHlCombinedEquity, type HlSpotStatePayload } from './src/utils/hyperliquid';
+import {
+  computeHlCombinedEquity,
+  computeLpHedgeMarginMetrics,
+  type HlSpotStatePayload,
+} from './src/utils/hyperliquid';
 import {
   computePresetAllocForProfile,
   isValidBarbellCoin,
@@ -844,6 +848,8 @@ async function createServer() {
             entryPx?: string;
             unrealizedPnl?: string;
             liquidationPx?: string | null;
+            marginUsed?: string | number;
+            leverage?: { type?: string; value?: number };
           };
         }>;
       };
@@ -902,6 +908,20 @@ async function createServer() {
           : null;
 
       const equity = computeHlCombinedEquity(userData, spotData, abstraction);
+      const lpPoolPair = normalizeLpPoolPair(env.LP_POOL_PAIR);
+      const hedgeCoins =
+        strategyMode === 'hl_grid'
+          ? [activeCoin]
+          : lpPoolPair === 'WBTC_ETH'
+            ? ['BTC', 'ETH']
+            : lpPoolPair === 'WBTC_USDC'
+              ? ['BTC']
+              : ['ETH'];
+      const lpMargin = computeLpHedgeMarginMetrics({
+        equity,
+        assetPositions: userData.assetPositions,
+        hedgeCoins,
+      });
       const markPx = Number(ethCtx?.markPx || 0);
       const btcMarkPx = Number(btcCtx?.markPx || 0);
       const hourlyFunding = Number(ethCtx?.funding || 0);
@@ -925,7 +945,9 @@ async function createServer() {
         fetchedAt: new Date().toISOString(),
         accountValue: equity.accountValue,
         marginUsed: equity.marginUsed,
-        marginRatioPct: equity.marginRatioPct,
+        marginRatioPct: lpMargin.lpMarginRatioPct,
+        totalMarginRatioPct: lpMargin.totalMarginRatioPct,
+        isolatedMarginUsd: lpMargin.isolatedMarginUsd,
         withdrawable: equity.withdrawable,
         ethMarkPx: markPx,
         btcMarkPx,

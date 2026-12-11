@@ -1426,5 +1426,61 @@ def compute_hl_combined_equity(
     }
 
 
+def compute_lp_hedge_margin_metrics(
+    *,
+    margin_base: float,
+    total_margin_used: float,
+    asset_positions: Optional[List[Dict[str, Any]]] = None,
+    hedge_coins: Tuple[str, ...] = ("ETH",),
+    lp_notional_usd: float = 0.0,
+) -> Dict[str, float]:
+    """剔除独立逐仓仓位（如 20% 杠铃趋势突破腿）占用的保证金，真实核算现金牛全仓 LP 对冲保证金率与真实杠杆"""
+    safe_base = max(0.0, float(margin_base or 0.0))
+    safe_total_margin = max(0.0, float(total_margin_used or 0.0))
+    safe_lp_notional = max(0.0, float(lp_notional_usd or 0.0))
+    hedge_set = {str(c or "").strip().upper() for c in (hedge_coins or ()) if str(c or "").strip()}
+
+    isolated_margin_used = 0.0
+    for item in asset_positions or []:
+        if not isinstance(item, dict):
+            continue
+        pos = item.get("position") if isinstance(item.get("position"), dict) else item
+        coin = str(pos.get("coin") or "").strip().upper()
+        if not coin or coin in hedge_set:
+            continue
+        lev_info = pos.get("leverage") if isinstance(pos.get("leverage"), dict) else {}
+        lev_type = str(lev_info.get("type") or pos.get("lev_type") or "").strip().lower()
+        if lev_type != "isolated":
+            continue
+        try:
+            m_used = max(0.0, float(pos.get("marginUsed", pos.get("margin_used", 0.0)) or 0.0))
+        except (TypeError, ValueError):
+            m_used = 0.0
+        if m_used > 0.0:
+            isolated_margin_used += m_used
+
+    isolated_margin_used = min(isolated_margin_used, safe_total_margin)
+    lp_margin_used = max(0.0, safe_total_margin - isolated_margin_used)
+    lp_account_val = max(0.0, safe_base - isolated_margin_used)
+
+    total_margin_ratio = (safe_total_margin / safe_base) if safe_base > 0 else 0.0
+    if lp_account_val > 0.0:
+        lp_margin_ratio = lp_margin_used / lp_account_val
+        lp_notional_leverage = safe_lp_notional / lp_account_val
+    else:
+        lp_margin_ratio = 1.0 if lp_margin_used > 1e-6 else 0.0
+        lp_notional_leverage = 99.0 if safe_lp_notional > 1e-6 else 0.0
+
+    return {
+        "isolated_margin_used": round(isolated_margin_used, 6),
+        "lp_account_val": round(lp_account_val, 6),
+        "lp_margin_used": round(lp_margin_used, 6),
+        "lp_margin_ratio": lp_margin_ratio,
+        "total_margin_ratio": total_margin_ratio,
+        "lp_notional_leverage": lp_notional_leverage,
+    }
+
+
+
 
 

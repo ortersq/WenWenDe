@@ -104,3 +104,71 @@ export function computeHlCombinedEquity(
     withdrawable: round6(withdrawable),
   };
 }
+
+export interface HlAssetPositionItem {
+  position?: {
+    coin?: string;
+    marginUsed?: string | number;
+    leverage?: {
+      type?: string;
+    };
+  };
+  coin?: string;
+  marginUsed?: string | number;
+  leverage?: {
+    type?: string;
+  };
+}
+
+export interface LpHedgeMarginMetrics {
+  isolatedMarginUsd: number;
+  lpAccountVal: number;
+  lpMarginUsed: number;
+  lpMarginRatioPct: number;
+  totalMarginRatioPct: number;
+}
+
+export function computeLpHedgeMarginMetrics(params: {
+  equity: HlCombinedEquityResult;
+  assetPositions?: HlAssetPositionItem[] | null;
+  hedgeCoins: string[];
+}): LpHedgeMarginMetrics {
+  const { equity, assetPositions, hedgeCoins } = params;
+  const marginBase = equity.isUnified
+    ? equity.accountValue
+    : equity.perpVal > 0
+      ? equity.perpVal
+      : equity.accountValue;
+  const totalMarginUsed = Math.max(0, equity.marginUsed);
+  const hedgeSet = new Set(hedgeCoins.map((c) => c.trim().toUpperCase()).filter(Boolean));
+
+  let isolatedMarginUsd = 0;
+  for (const item of assetPositions ?? []) {
+    const pos = item?.position ?? item;
+    if (!pos) continue;
+    const coin = String(pos.coin ?? '').trim().toUpperCase();
+    if (!coin || hedgeSet.has(coin)) continue;
+    const levType = String(pos.leverage?.type ?? '').trim().toLowerCase();
+    if (levType !== 'isolated') continue;
+    const mUsed = toNonNegativeNumber(pos.marginUsed);
+    if (mUsed > 0) {
+      isolatedMarginUsd += mUsed;
+    }
+  }
+
+  isolatedMarginUsd = Math.min(isolatedMarginUsd, totalMarginUsed);
+  const lpMarginUsed = Math.max(0, totalMarginUsed - isolatedMarginUsd);
+  const lpAccountVal = Math.max(0, marginBase - isolatedMarginUsd);
+  const totalMarginRatioPct = marginBase > 0 ? (totalMarginUsed / marginBase) * 100 : 0;
+  const lpMarginRatioPct =
+    lpAccountVal > 0 ? (lpMarginUsed / lpAccountVal) * 100 : lpMarginUsed > 1e-6 ? 100 : 0;
+
+  return {
+    isolatedMarginUsd: round6(isolatedMarginUsd),
+    lpAccountVal: round6(lpAccountVal),
+    lpMarginUsed: round6(lpMarginUsed),
+    lpMarginRatioPct,
+    totalMarginRatioPct,
+  };
+}
+

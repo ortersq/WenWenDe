@@ -1327,8 +1327,106 @@ class TestRiskEngine(unittest.TestCase):
             if injected_stub:
                 sys.modules.pop("web3", None)
 
+    def test_isolated_barbell_margin_exclusion_prevents_false_emergency(self):
+        from risk_engine import compute_hl_combined_equity, compute_lp_hedge_margin_metrics
+
+        # Replicate live diagnostic snapshot (2026-12-11 22:55):
+        # WBTC/ETH cross hedges ($87.27 + $76.88 = $164.16 marginUsed, $820.79 notional)
+        # + SOL 5x isolated Barbell (-22.97 SOL, $265.31 marginUsed) on $711.76 unifiedAccount
+        user_state = {
+            "marginSummary": {"accountValue": "430.721415", "totalMarginUsed": "429.464403"},
+            "withdrawable": "282.292643",
+            "assetPositions": [
+                {
+                    "position": {
+                        "coin": "ETH",
+                        "leverage": {"type": "cross", "value": 5},
+                        "marginUsed": "87.2732",
+                    }
+                },
+                {
+                    "position": {
+                        "coin": "BTC",
+                        "leverage": {"type": "cross", "value": 5},
+                        "marginUsed": "76.884824",
+                    }
+                },
+                {
+                    "position": {
+                        "coin": "SOL",
+                        "leverage": {"type": "isolated", "value": 5},
+                        "marginUsed": "265.306379",
+                    }
+                },
+            ],
+        }
+        spot_state = {
+            "balances": [{"coin": "USDC", "total": "711.757046", "hold": "429.464403"}],
+            "tokenToAvailableAfterMaintenance": [[0, "690.0"]],
+        }
+        combo = compute_hl_combined_equity(user_state, spot_state, abstraction="unifiedAccount")
+        # Naive account-wide ratio was 60.34% (dangerously close to 65% alert / 68% rescue)
+        self.assertGreater(combo["margin_ratio"], 0.60)
+
+        metrics = compute_lp_hedge_margin_metrics(
+            margin_base=combo["account_val"],
+            total_margin_used=combo["margin_used"],
+            asset_positions=user_state["assetPositions"],
+            hedge_coins=("BTC", "ETH"),
+            lp_notional_usd=436.366 + 384.42412,
+        )
+        self.assertAlmostEqual(metrics["isolated_margin_used"], 265.306379, places=4)
+        self.assertAlmostEqual(metrics["lp_account_val"], 711.757046 - 265.306379, places=4)
+        self.assertAlmostEqual(metrics["lp_margin_used"], 164.158024, places=4)
+        # True LP cross margin ratio is ~36.77%, true cash-cow leverage is ~1.84x
+        self.assertAlmostEqual(metrics["lp_margin_ratio"], 0.367696, places=4)
+        self.assertAlmostEqual(metrics["lp_notional_leverage"], 1.838479, places=3)
+
+        # High efficiency (0/72/28) + 25% Barbell stress test: total_margin_ratio >= 78%,
+        # yet true LP cross margin ratio remains ~45% -> MUST NOT trigger MARGIN_RESCUE or MARGIN_CRITICAL
+        stress = compute_lp_hedge_margin_metrics(
+            margin_base=650.0,
+            total_margin_used=520.0,  # 80.0% naive -> would false-trigger MARGIN_CRITICAL (>=78%)!
+            asset_positions=[
+                {"position": {"coin": "ETH", "leverage": {"type": "cross", "value": 5}, "marginUsed": "95.0"}},
+                {"position": {"coin": "BTC", "leverage": {"type": "cross", "value": 5}, "marginUsed": "85.0"}},
+                {"position": {"coin": "SOL", "leverage": {"type": "isolated", "value": 5}, "marginUsed": "340.0"}},
+            ],
+            hedge_coins=("BTC", "ETH"),
+            lp_notional_usd=900.0,
+        )
+        self.assertGreater(stress["total_margin_ratio"], 0.78)
+        self.assertLess(stress["lp_margin_ratio"], 0.60)
+        d = evaluate_autonomous_risk(
+            now_ts=5000.0,
+            lp_in_range=True,
+            lp_val_usd=900.0,
+            delta_usd=10.0,
+            effective_threshold_usd=49.0,
+            stable_present=False,
+            stable_in_range=True,
+            stable_price=1.0,
+            price_divergence=0.001,
+            margin_ratio=stress["lp_margin_ratio"],
+            notional_leverage=stress["lp_notional_leverage"],
+            liq_distance_pct=0.55,
+            arb_idle_usdc=40.0,
+            out_of_range_since=None,
+            stable_oor_since=None,
+            severe_depeg_streak=0,
+            severe_div_since=None,
+            last_recenter_ts=0.0,
+            recenter_count_24h=0,
+            last_trade_ts=4000.0,
+            trades_24h_count=2,
+            max_notional_leverage=3.6,
+        )
+        self.assertIsNone(d["emergency_reason"])
+        self.assertEqual(d["rescue_deposit_usdc"], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()
+
 
 

@@ -1,0 +1,494 @@
+============================================================
+WenWenDe AI 诊断数据包 (已自动脱敏 · 大小严格受控可直接发给 AI 分析)
+生成时间: 2026-12-11T14:55:53.850Z
+原始 bot.log 总大小: 4273.7 KB | 总行数: 19360 | 历史分片数(每片<=38KB): 116
+日志时间跨度: 2026-12-04 11:19:09 ~ 2026-12-11 22:55:37
+============================================================
+
+### [1/4] 脱敏运行配置 (.env)
+{
+  "PORT": "3005",
+  "NODE_ENV": "production",
+  "DRY_RUN": "false",
+  "POLL_INTERVAL_SECONDS": "30",
+  "ETH_USDC_NFT_ID": "5802502",
+  "INITIAL_CAPITAL_USD": "1566.28",
+  "ALLOC_STABLE_PCT": "0",
+  "ALLOC_HEDGED_LP_PCT": "68",
+  "ALLOC_HL_MARGIN_PCT": "32",
+  "HL_CROSS_LEVERAGE": "auto",
+  "REBALANCE_THRESHOLD_USD": "auto",
+  "MAX_SLIPPAGE": "0.005",
+  "MAX_PRICE_DIVERGENCE": "0.02",
+  "COOLDOWN_SECONDS": "300",
+  "MAX_DAILY_TRADES": "36",
+  "MARGIN_USAGE_ALERT": "0.65",
+  "ETH_RANGE_PCT": "auto",
+  "ETH_RANGE_PROFILE": "yield",
+  "STABLE_RANGE_PCT": "0.0004",
+  "AUTO_RECENTER": "true",
+  "OUT_OF_RANGE_CONFIRM_SECONDS": "600",
+  "STABLE_OOR_CONFIRM_SECONDS": "600",
+  "RECENTER_COOLDOWN_SECONDS": "3600",
+  "MAX_DAILY_RECENTERS": "5",
+  "AUTO_COMPOUND": "true",
+  "AUTO_COMPOUND_MIN_USD": "8",
+  "COMPOUND_COOLDOWN_SECONDS": "10800",
+  "AUTO_SWEEP_IDLE": "true",
+  "AUTO_BLACK_SWAN_EXIT": "true",
+  "AUTO_MARGIN_RESCUE_RATIO": "0.68",
+  "AUTO_MARGIN_EMERGENCY_RATIO": "0.78",
+  "AUTO_GAS_TOPUP": "true",
+  "GAS_MIN_USD": "5.0",
+  "GAS_TARGET_USD": "8.0",
+  "IDLE_USDC_RESERVE_USD": "auto",
+  "LP_POOL_PAIR": "WBTC_ETH",
+  "LP_CAPITAL_EFFICIENCY": "standard",
+  "DOWN_OOR_CONFIRM_SECONDS": "7200",
+  "BARBELL_ENABLED": "true",
+  "BARBELL_ALLOC_PCT": "20",
+  "BARBELL_COIN": "SOL",
+  "BARBELL_LEVERAGE": "5",
+  "HL_MAIN_ADDRESS": "[AUTO_FROM_PRIVATE_KEY_OR_EMPTY]",
+  "ARBITRUM_RPC_URL": "https://arb-mainnet.g.alchemy.com/***",
+  "HAS_ARBITRUM_PRIVATE_KEY": "true (redacted)",
+  "HAS_HL_AGENT_PRIVATE_KEY": "false",
+  "HAS_TG_BOT_TOKEN": "true (redacted)",
+  "HAS_TG_CHAT_ID": "true (redacted)",
+  "HAS_DASHBOARD_PASSWORD": "true (redacted)"
+}
+
+### [2/4] 实时状态快照 (bot_state.json)
+文件更新时间: 2026-12-11T14:55:37.389Z
+{
+  "timestamp": "2026-12-11T14:55:37Z",
+  "strategy_mode": "lp_hedge",
+  "lp_pool_pair": "WBTC_ETH",
+  "mode": "LIVE",
+  "wallet_address": "0x5e916C9B12694dA2098cD4F1dd7A97318Dd07cF3",
+  "guard_status": "OK",
+  "effective_threshold_usd": 49.41,
+  "trades_24h": 9,
+  "automation": {
+    "lp_pool_pair": "WBTC_ETH",
+    "lp_pool_label": "WBTC / WETH 0.05%",
+    "lp_capital_efficiency": "standard",
+    "down_oor_confirm_sec": 7200,
+    "effective_oor_confirm_sec": 600,
+    "downside_lock_hold": false,
+    "eth_range_cfg": "auto",
+    "eth_range_profile": "yield",
+    "eth_range_funding_guard": true,
+    "eth_range_trend_bias": "NEUTRAL",
+    "eth_range_lower_pct": 5,
+    "eth_range_upper_pct": 5,
+    "hl_maker_first": true,
+    "maker_orders_24h": 8,
+    "maker_saved_usd_24h": 0.4489,
+    "active_rpc_host": "https://arb-mainnet.g.alchemy.com",
+    "rebalance_threshold_cfg": "auto",
+    "effective_threshold_reason": "防锯齿自适应 $49.41 (总资产=$1572, ETH池=$819, 区间±5.0%, 震荡阻尼×1.20)",
+    "idle_reserve_cfg": "auto",
+    "adaptive_reserve_usd": 39.31,
+    "idle_reserve_reason": "按总资金自适应 $39.31 (总资产=$1572)",
+    "hl_cross_leverage_cfg": "auto",
+    "hl_lev_reason": "比例/杠杆自适应 5x 全仓 (预期峰值杠杆 2.12x，释放占保避免误报警)",
+    "auto_capital_adapt": true,
+    "alloc_pcts": {
+      "stable": 0,
+      "hedged_lp": 68,
+      "hl_margin": 32
+    },
+    "stable_range_pct": 0.04,
+    "auto_compound": true,
+    "auto_compound_min_usd": 8,
+    "auto_sweep_idle": true,
+    "auto_recenter": true,
+    "auto_black_swan_exit": true,
+    "anti_whipsaw_hold": false,
+    "anti_whipsaw_reason": "",
+    "oor_hysteresis_hold": false,
+    "pre_recenter_hold": false,
+    "required_threshold_usd": 71.64,
+    "last_trade_side": "SELL",
+    "shock_hold": false,
+    "price_move_30m_pct": 0.58,
+    "price_move_2h_pct": 0.83,
+    "out_of_range_seconds": 0,
+    "out_of_range_confirm_sec": 600,
+    "recenters_24h": 0,
+    "margin_rescue_ratio_pct": 68,
+    "margin_emergency_ratio_pct": 78
+  },
+  "barbell": {
+    "enabled": true,
+    "coin": "SOL",
+    "alloc_pct": 20,
+    "cash_cow_pct": 80,
+    "budget_usd": 306.63,
+    "leverage": 5,
+    "isolated_mode": true,
+    "status": "ACTIVE_SHORT",
+    "action": "HOLD",
+    "reason": "空头趋势持仓中 · 移动止损线 $59.243 (谷值 $56.108)",
+    "szi": -22.97,
+    "entry_px": 56.498,
+    "mark_px": 56.202,
+    "notional_usd": 1290.96,
+    "unrealized_pnl": 6.8,
+    "stop_px": 59.2432,
+    "peak_px": 0,
+    "trough_px": 56.108,
+    "cooldown_until_ts": 0,
+    "donchian_high": 63.223,
+    "donchian_low": 56.56,
+    "atr_pct": 2.79,
+    "trend_bias": "BEARISH"
+  },
+  "pnl": {
+    "initial_capital_usd": 1566.28,
+    "total_portfolio_usd": 1572.48,
+    "net_pnl_usd": 6.2,
+    "net_pnl_pct": 0.4,
+    "lp_realized_pnl_usd": -11.94,
+    "total_unclaimed_fees_usd": 0.134,
+    "eth_lp_fees_usd": 0.134,
+    "stable_pool_fees_usd": 0,
+    "hl_unrealized_pnl_usd": 18.14,
+    "barbell_unrealized_pnl_usd": 6.8,
+    "arb_gas_eth": 0.00516,
+    "arb_idle_usdc": 39.16,
+    "arb_idle_usdt": 0,
+    "arb_idle_weth": 0,
+    "arb_idle_wbtc": 0.00000441,
+    "arb_idle_total_usd": 39.37
+  },
+  "uniswap": {
+    "nft_id": 5802502,
+    "pair": "WBTC_ETH",
+    "label": "WBTC / WETH 0.05%",
+    "btc_amt": 0.0087259,
+    "eth_amt": 0.295834,
+    "usdc_amt": 0,
+    "lp_value_usd": 819.45,
+    "eth_price": 32.3156,
+    "price_lower": 30.6866,
+    "price_upper": 33.9477,
+    "in_range": true,
+    "unclaimed_fees_btc": 0.00000147,
+    "unclaimed_fees_eth": 0.000047,
+    "unclaimed_fees_usdc": 0
+  },
+  "stable_pool": {},
+  "hyperliquid": {
+    "account_val": 713.52,
+    "margin_ratio_pct": 60.28,
+    "notional_leverage": 1.15,
+    "cross_leverage_cap": 5,
+    "liq_distance_pct": 97.6,
+    "eth_szi": -0.3073,
+    "btc_szi": -0.00838,
+    "entry_px": 1437.28,
+    "unrealized_pnl": 18.14,
+    "liquidation_px": 2802.82,
+    "mark_px": 1418.69,
+    "btc_mark_px": 45812.6,
+    "annual_funding_pct": 5.92,
+    "avg_funding_24h_pct": 6.78,
+    "funding_24h_usd": 0.101,
+    "cum_funding_since_open": -0.034461,
+    "cum_funding_all_time": -0.273674,
+    "positions": {
+      "ETH": {
+        "szi": -0.3073,
+        "entry_px": 1437.28,
+        "mark_px": 1418.69,
+        "unrealized_pnl": 5.71,
+        "liquidation_px": 2802.82,
+        "annual_funding_pct": 5.43
+      },
+      "BTC": {
+        "szi": -0.00838,
+        "entry_px": 46484,
+        "mark_px": 45812.6,
+        "unrealized_pnl": 5.63,
+        "liquidation_px": 96945.47,
+        "annual_funding_pct": 6.41
+      }
+    }
+  },
+  "delta": {
+    "delta_eth": 0.01147,
+    "delta_btc": -0.000346,
+    "delta_usd": 32.11
+  }
+}
+
+### [2B] Hyperliquid 实时接口核验
+{
+  "address": "0x5e916C9B12694dA2098cD4F1dd7A97318Dd07cF3",
+  "abstraction": "unifiedAccount",
+  "isUnified": true,
+  "accountValue": "711.757046",
+  "perpAccountValue": "430.721415",
+  "spotUsdcTotal": "711.757046",
+  "totalMarginUsed": "429.464403",
+  "withdrawable": "282.292643",
+  "ethPosition": {
+    "coin": "ETH",
+    "szi": "-0.3073",
+    "leverage": {
+      "type": "cross",
+      "value": 5
+    },
+    "entryPx": "1437.28",
+    "positionValue": "436.366",
+    "unrealizedPnl": "5.31098",
+    "returnOnEquity": "0.060122898",
+    "liquidationPx": "2801.1567096087",
+    "marginUsed": "87.2732",
+    "maxLeverage": 25,
+    "cumFunding": {
+      "allTime": "-0.25953",
+      "sinceOpen": "-0.020317",
+      "sinceChange": "0.0"
+    }
+  },
+  "btcPosition": {
+    "coin": "BTC",
+    "szi": "-0.00838",
+    "leverage": {
+      "type": "cross",
+      "value": 5
+    },
+    "entryPx": "46484.0",
+    "positionValue": "384.42412",
+    "unrealizedPnl": "5.11236",
+    "returnOnEquity": "0.0656210684",
+    "liquidationPx": "96897.0761660626",
+    "marginUsed": "76.884824",
+    "maxLeverage": 40,
+    "cumFunding": {
+      "allTime": "-0.014144",
+      "sinceOpen": "-0.014144",
+      "sinceChange": "0.0"
+    }
+  },
+  "positions": {
+    "ETH": {
+      "coin": "ETH",
+      "szi": "-0.3073",
+      "leverage": {
+        "type": "cross",
+        "value": 5
+      },
+      "entryPx": "1437.28",
+      "positionValue": "436.366",
+      "unrealizedPnl": "5.31098",
+      "returnOnEquity": "0.060122898",
+      "liquidationPx": "2801.1567096087",
+      "marginUsed": "87.2732",
+      "maxLeverage": 25,
+      "cumFunding": {
+        "allTime": "-0.25953",
+        "sinceOpen": "-0.020317",
+        "sinceChange": "0.0"
+      }
+    },
+    "BTC": {
+      "coin": "BTC",
+      "szi": "-0.00838",
+      "leverage": {
+        "type": "cross",
+        "value": 5
+      },
+      "entryPx": "46484.0",
+      "positionValue": "384.42412",
+      "unrealizedPnl": "5.11236",
+      "returnOnEquity": "0.0656210684",
+      "liquidationPx": "96897.0761660626",
+      "marginUsed": "76.884824",
+      "maxLeverage": 40,
+      "cumFunding": {
+        "allTime": "-0.014144",
+        "sinceOpen": "-0.014144",
+        "sinceChange": "0.0"
+      }
+    }
+  }
+}
+
+### [3/4] 全量 bot.log 关键事件自动提炼 (扫描全部历史行)
+- 保证金预警次数 (MARGIN_USAGE_ALERT): 662
+- 其余警告汇总: [2x] [WARNING] Hyperliquid 状态读取第 1 次失败，正在重试: (502, '<html>\r\n<head><title>502 Bad Gateway</title></h | [1x] [WARNING] 🔁 主 RPC 异常 (hyperliquid 状态连续读取失败: (502, '<html>\r\n<head><title>502 bad gateway</titl
+- 净值关键节点 (样本=15610):
+  * 首条: 2026-12-04 11:47:50,908 [INFO] [巡检] 总资产=$99.20 (净盈亏 -1.15 / -1.15%) | LP=0.0122 ETH + 20.55 USDC (InRange=True, 区间=[$1438, $1758]) | HL空单=-0.0119 ETH (净值=$20.11, 保证金=47.2%) | 偏差=-0.0003 ETH ($0.55)
+  * 最低: 2026-12-04 13:07:27,841 [INFO] [巡检] 总资产=$99.17 (净盈亏 -1.18 / -1.18%) | LP=0.0141 ETH + 17.58 USDC (InRange=True, 区间=[$1438, $1758]) | HL空单=-0.0119 ETH (净值=$20.38, 保证金=46.0%) | 偏差=-0.0022 ETH ($3.50)
+  * 最高: 2026-12-10 17:38:12,126 [INFO] [巡检] 总资产=$1743.43 (净盈亏 +176.65 / +11.27%) | LP=0.3667 ETH + 609.68 USDC (InRange=True, 区间=[$1253, $1662]) | HL空单=-0.3670 ETH (净值=$556.16, 保证金=32.1%) | 偏差=+0.0003 ETH ($0.45, 阈值=$108.69)
+  * 最新: 2026-12-11 17:01:32,650 [INFO] [巡检] 总资产=$1567.09 (净盈亏 +0.31 / +0.02%) | LP=0.4072 ETH + 551.06 USDC (InRange=True, 区间=[$1253, $1662]) | HL空单=-0.3670 ETH (净值=$385.49, 保证金=45.6%) | 偏差=-0.0402 ETH ($57.77, 阈值=$107.93)
+- 最近报错/异常 (最多25条):
+  Traceback (most recent call last):
+  2026-12-10 17:28:32,331 [ERROR] 主循环发生异常: 请在 .env 中填入有效的 ETH_USDC_NFT_ID（或先运行 python3 allocate.py 自动建仓）
+  Traceback (most recent call last):
+  2026-12-10 17:29:02,332 [ERROR] 主循环发生异常: 请在 .env 中填入有效的 ETH_USDC_NFT_ID（或先运行 python3 allocate.py 自动建仓）
+  Traceback (most recent call last):
+  2026-12-10 17:29:32,333 [ERROR] 主循环发生异常: 请在 .env 中填入有效的 ETH_USDC_NFT_ID（或先运行 python3 allocate.py 自动建仓）
+  Traceback (most recent call last):
+  2026-12-10 17:30:02,333 [ERROR] 主循环发生异常: 请在 .env 中填入有效的 ETH_USDC_NFT_ID（或先运行 python3 allocate.py 自动建仓）
+  Traceback (most recent call last):
+  2026-12-10 17:30:33,051 [ERROR] 主循环发生异常: 请在 .env 中填入有效的 ETH_USDC_NFT_ID（或先运行 python3 allocate.py 自动建仓）
+  Traceback (most recent call last):
+  2026-12-10 17:31:03,051 [ERROR] 主循环发生异常: 请在 .env 中填入有效的 ETH_USDC_NFT_ID（或先运行 python3 allocate.py 自动建仓）
+  Traceback (most recent call last):
+  2026-12-10 17:31:33,052 [ERROR] 主循环发生异常: 请在 .env 中填入有效的 ETH_USDC_NFT_ID（或先运行 python3 allocate.py 自动建仓）
+  Traceback (most recent call last):
+  2026-12-10 17:31:51,360 [ERROR] 主循环发生异常: 请在 .env 中填入有效的 ETH_USDC_NFT_ID（或先运行 python3 allocate.py 自动建仓）
+  Traceback (most recent call last):
+  2026-12-10 17:32:22,074 [ERROR] 主循环发生异常: 请在 .env 中填入有效的 ETH_USDC_NFT_ID（或先运行 python3 allocate.py 自动建仓）
+  Traceback (most recent call last):
+  2026-12-10 17:32:52,075 [ERROR] 主循环发生异常: 请在 .env 中填入有效的 ETH_USDC_NFT_ID（或先运行 python3 allocate.py 自动建仓）
+  Traceback (most recent call last):
+  2026-12-10 17:33:22,076 [ERROR] 主循环发生异常: 请在 .env 中填入有效的 ETH_USDC_NFT_ID（或先运行 python3 allocate.py 自动建仓）
+  Traceback (most recent call last):
+  2026-12-10 17:33:52,077 [ERROR] 主循环发生异常: 请在 .env 中填入有效的 ETH_USDC_NFT_ID（或先运行 python3 allocate.py 自动建仓）
+  Traceback (most recent call last):
+- 关键实盘操作事件 (最多60条，按时间正序):
+  2026-12-09 23:32:46,473 [INFO] 🛡️ [边缘迟滞防抖] 当前仅贴边出圈 0.18% (< 0.30%)，暂缓计时以防临界摩擦误重开。
+  2026-12-09 23:33:25,776 [INFO] 🛡️ [边缘迟滞防抖] 当前仅贴边出圈 0.07% (< 0.30%)，暂缓计时以防临界摩擦误重开。
+  2026-12-09 23:34:05,080 [INFO] 🛡️ [边缘迟滞防抖] 当前仅贴边出圈 0.11% (< 0.30%)，暂缓计时以防临界摩擦误重开。
+  2026-12-09 23:34:44,533 [INFO] 🛡️ [边缘迟滞防抖] 当前仅贴边出圈 0.13% (< 0.30%)，暂缓计时以防临界摩擦误重开。
+  2026-12-09 23:45:55,016 [INFO] 🔄 正在执行【ETH LP 重置到新台阶】(持续出圈 10 分钟自动重开 | 极端风暴护盾(极速集中)临时放宽至 ±10% 降LVR与重开损耗 (7d振幅 35.7% / 年化波动 135%))...
+  2026-12-09 23:46:35,201 [INFO] 💱 Swap 完成: 收到 329683823030442099 最小单位代币 (0x82aF49447D8a07e3bd95BD0d56f35241523fBab1)
+  2026-12-09 23:46:49,982 [INFO] 🎉 成功铸造 Uniswap V3 LP NFT! Token ID = 5801128
+  2026-12-09 23:46:56,261 [INFO] ⚡ 发送真实订单 [RECENTER_ALIGN]: 卖出加空 (Short) 0.302 ETH (~$462.36), 限价=$1512.6 (滑点上限 1.20%)
+  2026-12-09 23:46:58,026 [INFO] 📊 [重开结算] NFT #5800554->#5801128 | 领取手续费=$2.9342 | 换币规模=$505.17 | 滑点与池费磨损=$0.4607 | Gas磨损=$0.0487 (0.000032 ETH) | 合计磨损=$0.5094 | 新区间=[$1378, $1686] (NEUTRAL)
+  2026-12-10 00:54:31,310 [INFO] ⚡ 发送真实订单 [IOC_FALLBACK]: 卖出加空 (Short) 0.0527 ETH (~$79.54), 限价=$1501.8 (滑点上限 0.50%)
+  2026-12-10 05:01:09,678 [INFO] ⚡ 发送真实订单 [IOC_FALLBACK]: 买入平空 (Reduce) 0.0695 ETH (~$104.72), 限价=$1524.8 (滑点上限 1.20%)
+  2026-12-10 09:36:56,301 [INFO] ⚡ 发送真实订单 [IOC_FALLBACK]: 卖出加空 (Short) 0.0535 ETH (~$79.43), 限价=$1477.3 (滑点上限 0.50%)
+  2026-12-10 14:59:33,019 [ERROR] 🚨 [黑天鹅全自动避险触发] 原因: MARGIN_CRITICAL (100.0% >= 78%)
+  2026-12-10 14:59:38,241 [INFO] 💱 Swap 完成: 收到 651836803 最小单位代币 (0xaf88d065e77c8cC2239327C5EDb3A432268e5831)
+  2026-12-10 16:45:52,494 [INFO] 🔄 执行模式 3：【一键重新开始（安全清仓 + 重建新仓: lp_hedge）】
+  2026-12-10 16:45:56,676 [INFO] 运行模式: 实盘真实资金 (DRY_RUN=false)
+     0. 自动护盘预留 (按总资金自适应 $27.21 (总资产=$1088)): Gas 补齐 $0.00 + 钱包追保备用金 $27.21 USDC
+  2026-12-10 16:53:39,153 [INFO] 🚀 执行模式 1：【一键智能建仓 / 启动守护 (lp_hedge)】
+  2026-12-10 16:53:42,514 [INFO] 运行模式: 实盘真实资金 (DRY_RUN=false)
+     0. 自动护盘预留 (按总资金自适应 $25.00 (总资产=$749)): Gas 补齐 $0.00 + 钱包追保备用金 $25.00 USDC
+  2026-12-10 17:01:50,367 [INFO] 运行模式: 实盘真实资金 (DRY_RUN=false)
+     0. 自动护盘预留 (按总资金自适应 $25.00 (总资产=$517)): Gas 补齐 $0.00 + 钱包追保备用金 $25.00 USDC
+  2026-12-10 17:06:53,690 [INFO] 🔄 执行模式 3：【一键重新开始（安全清仓 + 重建新仓: lp_hedge）】
+  2026-12-10 17:06:58,135 [INFO] 运行模式: 实盘真实资金 (DRY_RUN=false)
+     0. 自动护盘预留 (按总资金自适应 $39.24 (总资产=$1570)): Gas 补齐 $0.00 + 钱包追保备用金 $39.24 USDC
+  2026-12-10 17:10:56,666 [INFO] 💱 Swap 完成: 收到 332835180244173240 最小单位代币 (0x82aF49447D8a07e3bd95BD0d56f35241523fBab1)
+  2026-12-10 17:10:58,886 [INFO] 🎉 成功铸造 Uniswap V3 LP NFT! Token ID = 5801792
+  2026-12-10 17:10:59,034 [INFO] 💾 已记录初始总本金 INITIAL_CAPITAL_USD=1569.71 到 .env (钱包已额外预留 ~$39 USDC + Gas)
+  2026-12-10 17:11:00,692 [INFO] ✅ Hyperliquid 初始空单对冲结果: {'status': 'ok', 'response': {'type': 'order', 'data': {'statuses': [{'filled': {'totalSz': '0.3328', 'avgPx': '1455.4', 'oid': 631151319751}}]}}}
+  2026-12-10 17:11:04,910 [ERROR] 🚨 [黑天鹅全自动避险触发] 原因: MARGIN_CRITICAL (100.0% >= 78%)
+  2026-12-10 17:11:10,410 [INFO] 💱 Swap 完成: 收到 482283717 最小单位代币 (0xaf88d065e77c8cC2239327C5EDb3A432268e5831)
+  2026-12-10 17:14:35,239 [INFO] 🔄 执行模式 3：【一键重新开始（安全清仓 + 重建新仓: lp_hedge）】
+  2026-12-10 17:14:39,370 [INFO] 运行模式: 实盘真实资金 (DRY_RUN=false)
+     0. 自动护盘预留 (按总资金自适应 $39.20 (总资产=$1568)): Gas 补齐 $0.00 + 钱包追保备用金 $39.20 USDC
+  2026-12-10 17:14:45,099 [INFO] 💱 Swap 完成: 收到 332950139088446945 最小单位代币 (0x82aF49447D8a07e3bd95BD0d56f35241523fBab1)
+  2026-12-10 17:14:47,377 [INFO] 🎉 成功铸造 Uniswap V3 LP NFT! Token ID = 5801793
+  2026-12-10 17:14:47,541 [INFO] 💾 已记录初始总本金 INITIAL_CAPITAL_USD=1567.80 到 .env (钱包已额外预留 ~$39 USDC + Gas)
+  2026-12-10 17:14:49,066 [INFO] ✅ Hyperliquid 初始空单对冲结果: {'status': 'ok', 'response': {'type': 'order', 'data': {'statuses': [{'filled': {'totalSz': '0.3329', 'avgPx': '1455.8', 'oid': 631153846515}}]}}}
+  2026-12-10 17:14:52,803 [ERROR] 🚨 [黑天鹅全自动避险触发] 原因: MARGIN_CRITICAL (100.0% >= 78%)
+  2026-12-10 17:14:57,703 [INFO] 💱 Swap 完成: 收到 484489695 最小单位代币 (0xaf88d065e77c8cC2239327C5EDb3A432268e5831)
+  2026-12-10 17:34:06,256 [INFO] 🔄 执行模式 3：【一键重新开始（安全清仓 + 重建新仓: lp_hedge）】
+  2026-12-10 17:34:11,439 [INFO] 运行模式: 实盘真实资金 (DRY_RUN=false)
+     0. 自动护盘预留 (按总资金自适应 $39.17 (总资产=$1567)): Gas 补齐 $0.00 + 钱包追保备用金 $39.17 USDC
+  2026-12-10 17:34:13,451 [INFO] 💱 Swap 完成: 收到 331420105497249296 最小单位代币 (0x82aF49447D8a07e3bd95BD0d56f35241523fBab1)
+  2026-12-10 17:34:15,931 [INFO] 🎉 成功铸造 Uniswap V3 LP NFT! Token ID = 5801806
+  2026-12-10 17:34:16,074 [INFO] 💾 已记录初始总本金 INITIAL_CAPITAL_USD=1566.78 到 .env (钱包已额外预留 ~$39 USDC + Gas)
+  2026-12-10 17:34:17,584 [INFO] ✅ Hyperliquid 初始空单对冲结果: {'status': 'ok', 'response': {'type': 'order', 'data': {'statuses': [{'filled': {'totalSz': '0.3314', 'avgPx': '1457.4', 'oid': 631166432713}}]}}}
+  2026-12-10 17:38:01,625 [INFO] 💱 Swap 完成: 收到 33924520382755571 最小单位代币 (0x82aF49447D8a07e3bd95BD0d56f35241523fBab1)
+  2026-12-10 17:38:03,850 [INFO] ℹ️ 本次补投/合并为内部存量资金重分配，维持初始本金基准 INITIAL_CAPITAL_USD=$1566.78 不变
+  2026-12-11 17:08:18,884 [INFO] 🚀 执行模式 4：【一键全面部署并重启 (WBTC_ETH · standard + 杠铃 20.0% SOL 5x)】
+  2026-12-11 17:08:26,639 [INFO] 💱 Swap 完成: 收到 586814820 最小单位代币 (0xaf88d065e77c8cC2239327C5EDb3A432268e5831)
+  2026-12-11 17:08:27,983 [INFO] 运行模式: 实盘真实资金 (DRY_RUN=false)
+     0. 自动护盘预留 (按总资金自适应 $39.16 (总资产=$1566)): Gas 补齐 $0.00 + 钱包追保备用金 $39.16 USDC
+  2026-12-11 17:08:51,448 [INFO] 💱 Swap 完成: 收到 868459 最小单位代币 (0x2f2a2543B76A4166549F7aaB2e75Bef0aefC5B0f)
+  2026-12-11 17:08:53,158 [INFO] 💱 Swap 完成: 收到 297311198061227591 最小单位代币 (0x82aF49447D8a07e3bd95BD0d56f35241523fBab1)
+  2026-12-11 17:08:55,425 [INFO] 🎉 成功铸造 Uniswap V3 LP NFT! Token ID = 5802502
+  2026-12-11 17:08:55,583 [INFO] 💾 已记录初始总本金 INITIAL_CAPITAL_USD=1566.28 到 .env (钱包已额外预留 ~$39 USDC + Gas)
+  2026-12-11 17:08:57,198 [INFO] ✅ Hyperliquid BTC 初始空单对冲结果: {'status': 'ok', 'response': {'type': 'order', 'data': {'statuses': [{'filled': {'totalSz': '0.00868', 'avgPx': '46440.0', 'oid': 632234595948}}]}}}
+  2026-12-11 17:08:58,799 [INFO] ✅ Hyperliquid ETH 初始空单对冲结果: {'status': 'ok', 'response': {'type': 'order', 'data': {'statuses': [{'filled': {'totalSz': '0.2973', 'avgPx': '1438.0', 'oid': 632234619236}}]}}}
+  2026-12-11 18:35:01,414 [INFO] ⚡ 发送真实订单 [IOC_FALLBACK · ETH]: 买入平空 (Reduce) 0.0151 ETH (~$21.97), 限价=$1472.5 (滑点上限 1.20%)
+
+### [4/4] 最新原始 bot.log 流水 (倒序：最新在最前)
+2026-12-11 22:55:37,388 [INFO] [巡检 · WBTC / WETH 0.05%] 总资产=$1572.48 (净盈亏 +6.20 / +0.40%) | LP=0.00873 BTC + 0.2958 ETH (InRange=True, 区间=[30.687, 33.948] BTC/ETH) | HL空单=-0.00838 BTC / -0.3073 ETH (净值=$713.52, 保证金=60.3%) | 偏差=-0.00035 BTC / +0.0115 ETH ($32.11, 阈值=$49.41)
+2026-12-11 22:55:06,752 [INFO] [巡检 · WBTC / WETH 0.05%] 总资产=$1572.18 (净盈亏 +5.90 / +0.38%) | LP=0.00872 BTC + 0.2961 ETH (InRange=True, 区间=[30.687, 33.948] BTC/ETH) | HL空单=-0.00838 BTC / -0.3073 ETH (净值=$713.39, 保证金=60.2%) | 偏差=-0.00034 BTC / +0.0112 ETH ($31.32, 阈值=$49.40)
+2026-12-11 22:54:35,815 [INFO] [巡检 · WBTC / WETH 0.05%] 总资产=$1571.64 (净盈亏 +5.36 / +0.34%) | LP=0.00864 BTC + 0.2986 ETH (InRange=True, 区间=[30.687, 33.948] BTC/ETH) | HL空单=-0.00838 BTC / -0.3073 ETH (净值=$712.86, 保证金=60.2%) | 偏差=-0.00026 BTC / +0.0087 ETH ($24.18, 阈值=$49.40)
+2026-12-11 22:54:05,142 [INFO] [巡检 · WBTC / WETH 0.05%] 总资产=$1574.65 (净盈亏 +8.37 / +0.53%) | LP=0.00869 BTC + 0.2969 ETH (InRange=True, 区间=[30.687, 33.948] BTC/ETH) | HL空单=-0.00838 BTC / -0.3073 ETH (净值=$716.78, 保证金=60.3%) | 偏差=-0.00031 BTC / +0.0104 ETH ($28.96, 阈值=$49.35)
+2026-12-11 22:53:34,215 [INFO] [巡检 · WBTC / WETH 0.05%] 总资产=$1574.33 (净盈亏 +8.05 / +0.51%) | LP=0.00869 BTC + 0.2969 ETH (InRange=True, 区间=[30.687, 33.948] BTC/ETH) | HL空单=-0.00838 BTC / -0.3073 ETH (净值=$716.03, 保证金=60.3%) | 偏差=-0.00031 BTC / +0.0104 ETH ($28.98, 阈值=$49.37)
+2026-12-11 22:53:03,427 [INFO] [巡检 · WBTC / WETH 0.05%] 总资产=$1570.91 (净盈亏 +4.63 / +0.30%) | LP=0.00876 BTC + 0.2949 ETH (InRange=True, 区间=[30.687, 33.948] BTC/ETH) | HL空单=-0.00838 BTC / -0.3073 ETH (净值=$709.94, 保证金=60.4%) | 偏差=-0.00038 BTC / +0.0124 ETH ($34.89, 阈值=$49.53)
+2026-12-11 22:52:32,624 [INFO] [巡检 · WBTC / WETH 0.05%] 总资产=$1570.52 (净盈亏 +4.24 / +0.27%) | LP=0.00876 BTC + 0.2949 ETH (InRange=True, 区间=[30.687, 33.948] BTC/ETH) | HL空单=-0.00838 BTC / -0.3073 ETH (净值=$709.33, 保证金=60.4%) | 偏差=-0.00038 BTC / +0.0124 ETH ($34.90, 阈值=$49.55)
+2026-12-11 22:52:01,983 [INFO] [巡检 · WBTC / WETH 0.05%] 总资产=$1569.86 (净盈亏 +3.58 / +0.23%) | LP=0.00875 BTC + 0.2952 ETH (InRange=True, 区间=[30.687, 33.948] BTC/ETH) | HL空单=-0.00838 BTC / -0.3073 ETH (净值=$708.59, 保证金=60.4%) | 偏差=-0.00037 BTC / +0.0121 ETH ($34.07, 阈值=$49.55)
+2026-12-11 22:51:31,318 [INFO] [巡检 · WBTC / WETH 0.05%] 总资产=$1570.35 (净盈亏 +4.07 / +0.26%) | LP=0.00879 BTC + 0.2938 ETH (InRange=True, 区间=[30.687, 33.948] BTC/ETH) | HL空单=-0.00838 BTC / -0.3073 ETH (净值=$708.95, 保证金=60.4%) | 偏差=-0.00041 BTC / +0.0135 ETH ($37.96, 阈值=$49.56)
+2026-12-11 22:51:00,492 [INFO] [巡检 · WBTC / WETH 0.05%] 总资产=$1569.64 (净盈亏 +3.36 / +0.21%) | LP=0.00884 BTC + 0.2921 ETH (InRange=True, 区间=[30.687, 33.948] BTC/ETH) | HL空单=-0.00838 BTC / -0.3073 ETH (净值=$708.18, 保证金=60.4%) | 偏差=-0.00046 BTC / +0.0152 ETH ($42.70, 阈值=$49.56)
+2026-12-11 22:50:29,622 [INFO] [巡检 · WBTC / WETH 0.05%] 总资产=$1569.29 (净盈亏 +3.01 / +0.19%) | LP=0.00884 BTC + 0.2921 ETH (InRange=True, 区间=[30.687, 33.948] BTC/ETH) | HL空单=-0.00838 BTC / -0.3073 ETH (净值=$708.17, 保证金=60.4%) | 偏差=-0.00046 BTC / +0.0152 ETH ($42.76, 阈值=$49.54)
+2026-12-11 22:49:58,852 [INFO] [巡检 · WBTC / WETH 0.05%] 总资产=$1571.64 (净盈亏 +5.36 / +0.34%) | LP=0.00882 BTC + 0.2928 ETH (InRange=True, 区间=[30.687, 33.948] BTC/ETH) | HL空单=-0.00838 BTC / -0.3073 ETH (净值=$711.81, 保证金=60.3%) | 偏差=-0.00044 BTC / +0.0145 ETH ($40.78, 阈值=$49.47)
+2026-12-11 22:49:28,231 [INFO] [巡检 · WBTC / WETH 0.05%] 总资产=$1571.24 (净盈亏 +4.96 / +0.32%) | LP=0.00874 BTC + 0.2953 ETH (InRange=True, 区间=[30.687, 33.948] BTC/ETH) | HL空单=-0.00838 BTC / -0.3073 ETH (净值=$711.00, 保证金=60.4%) | 偏差=-0.00036 BTC / +0.0120 ETH ($33.73, 阈值=$49.49)
+2026-12-11 22:48:57,371 [INFO] [巡检 · WBTC / WETH 0.05%] 总资产=$1572.02 (净盈亏 +5.74 / +0.37%) | LP=0.00874 BTC + 0.2953 ETH (InRange=True, 区间=[30.687, 33.948] BTC/ETH) | HL空单=-0.00838 BTC / -0.3073 ETH (净值=$712.28, 保证金=60.3%) | 偏差=-0.00036 BTC / +0.0120 ETH ($33.71, 阈值=$49.46)
+2026-12-11 22:48:26,338 [INFO] [巡检 · WBTC / WETH 0.05%] 总资产=$1572.09 (净盈亏 +5.81 / +0.37%) | LP=0.00874 BTC + 0.2953 ETH (InRange=True, 区间=[30.687, 33.948] BTC/ETH) | HL空单=-0.00838 BTC / -0.3073 ETH (净值=$713.01, 保证金=60.3%) | 偏差=-0.00036 BTC / +0.0120 ETH ($33.68, 阈值=$49.42)
+2026-12-11 22:47:55,744 [INFO] [巡检 · WBTC / WETH 0.05%] 总资产=$1570.64 (净盈亏 +4.36 / +0.28%) | LP=0.00874 BTC + 0.2953 ETH (InRange=True, 区间=[30.687, 33.948] BTC/ETH) | HL空单=-0.00838 BTC / -0.3073 ETH (净值=$710.34, 保证金=60.3%) | 偏差=-0.00036 BTC / +0.0120 ETH ($33.73, 阈值=$49.49)
+2026-12-11 22:47:25,122 [INFO] [巡检 · WBTC / WETH 0.05%] 总资产=$1568.64 (净盈亏 +2.36 / +0.15%) | LP=0.00874 BTC + 0.2953 ETH (InRange=True, 区间=[30.687, 33.948] BTC/ETH) | HL空单=-0.00838 BTC / -0.3073 ETH (净值=$706.71, 保证金=60.4%) | 偏差=-0.00036 BTC / +0.0120 ETH ($33.80, 阈值=$49.59)
+2026-12-11 22:46:53,790 [INFO] [巡检 · WBTC / WETH 0.05%] 总资产=$1570.54 (净盈亏 +4.26 / +0.27%) | LP=0.00874 BTC + 0.2953 ETH (InRange=True, 区间=[30.687, 33.948] BTC/ETH) | HL空单=-0.00838 BTC / -0.3073 ETH (净值=$710.14, 保证金=60.3%) | 偏差=-0.00036 BTC / +0.0120 ETH ($33.74, 阈值=$49.50)
+2026-12-11 22:46:22,858 [INFO] [巡检 · WBTC / WETH 0.05%] 总资产=$1571.48 (净盈亏 +5.20 / +0.33%) | LP=0.00870 BTC + 0.2965 ETH (InRange=True, 区间=[30.687, 33.948] BTC/ETH) | HL空单=-0.00838 BTC / -0.3073 ETH (净值=$711.30, 保证金=60.4%) | 偏差=-0.00032 BTC / +0.0108 ETH ($30.13, 阈值=$49.49)
+2026-12-11 22:45:52,003 [INFO] [巡检 · WBTC / WETH 0.05%] 总资产=$1571.98 (净盈亏 +5.70 / +0.36%) | LP=0.00859 BTC + 0.3004 ETH (InRange=True, 区间=[30.687, 33.948] BTC/ETH) | HL空单=-0.00838 BTC / -0.3073 ETH (净值=$711.87, 保证金=60.4%) | 偏差=-0.00021 BTC / +0.0069 ETH ($19.29, 阈值=$49.48)
+2026-12-11 22:45:21,363 [INFO] [巡检 · WBTC / WETH 0.05%] 总资产=$1573.20 (净盈亏 +6.92 / +0.44%) | LP=0.00853 BTC + 0.3021 ETH (InRange=True, 区间=[30.687, 33.948] BTC/ETH) | HL空单=-0.00838 BTC / -0.3073 ETH (净值=$713.19, 保证金=60.4%) | 偏差=-0.00015 BTC / +0.0052 ETH ($14.27, 阈值=$49.48)
+2026-12-11 22:44:50,531 [INFO] [巡检 · WBTC / WETH 0.05%] 总资产=$1572.42 (净盈亏 +6.14 / +0.39%) | LP=0.00849 BTC + 0.3033 ETH (InRange=True, 区间=[30.687, 33.948] BTC/ETH) | HL空单=-0.00838 BTC / -0.3073 ETH (净值=$712.23, 保证金=60.4%) | 偏差=-0.00011 BTC / +0.0040 ETH ($10.89, 阈值=$49.49)
+2026-12-11 22:44:19,732 [INFO] [巡检 · WBTC / WETH 0.05%] 总资产=$1573.47 (净盈亏 +7.19 / +0.46%) | LP=0.00849 BTC + 0.3033 ETH (InRange=True, 区间=[30.687, 33.948] BTC/ETH) | HL空单=-0.00838 BTC / -0.3073 ETH (净值=$713.88, 保证金=60.4%) | 偏差=-0.00011 BTC / +0.0040 ETH ($10.88, 阈值=$49.45)
+2026-12-11 22:43:48,659 [INFO] [巡检 · WBTC / WETH 0.05%] 总资产=$1571.39 (净盈亏 +5.11 / +0.33%) | LP=0.00841 BTC + 0.3061 ETH (InRange=True, 区间=[30.687, 33.948] BTC/ETH) | HL空单=-0.00838 BTC / -0.3073 ETH (净值=$710.78, 保证金=60.4%) | 偏差=-0.00003 BTC / +0.0012 ETH ($3.04, 阈值=$49.51)
+2026-12-11 22:43:18,054 [INFO] [巡检 · WBTC / WETH 0.05%] 总资产=$1569.83 (净盈亏 +3.55 / +0.23%) | LP=0.00840 BTC + 0.3065 ETH (InRange=True, 区间=[30.687, 33.948] BTC/ETH) | HL空单=-0.00838 BTC / -0.3073 ETH (净值=$707.75, 保证金=60.5%) | 偏差=-0.00002 BTC / +0.0008 ETH ($1.87, 阈值=$49.60)
+2026-12-11 22:42:47,394 [INFO] [巡检 · WBTC / WETH 0.05%] 总资产=$1569.25 (净盈亏 +2.97 / +0.19%) | LP=0.00832 BTC + 0.3089 ETH (InRange=True, 区间=[30.687, 33.948] BTC/ETH) | HL空单=-0.00838 BTC / -0.3073 ETH (净值=$707.00, 保证金=60.5%) | 偏差=+0.00006 BTC / -0.0016 ETH ($4.85, 阈值=$49.61)
+2026-12-11 22:42:16,332 [INFO] [巡检 · WBTC / WETH 0.05%] 总资产=$1568.24 (净盈亏 +1.96 / +0.13%) | LP=0.00831 BTC + 0.3094 ETH (InRange=True, 区间=[30.687, 33.948] BTC/ETH) | HL空单=-0.00838 BTC / -0.3073 ETH (净值=$705.42, 保证金=60.5%) | 偏差=+0.00007 BTC / -0.0021 ETH ($6.24, 阈值=$49.65)
+2026-12-11 22:41:45,646 [INFO] [巡检 · WBTC / WETH 0.05%] 总资产=$1570.58 (净盈亏 +4.30 / +0.27%) | LP=0.00830 BTC + 0.3096 ETH (InRange=True, 区间=[30.687, 33.948] BTC/ETH) | HL空单=-0.00838 BTC / -0.3073 ETH (净值=$709.25, 保证金=60.4%) | 偏差=+0.00008 BTC / -0.0023 ETH ($6.98, 阈值=$49.56)
+2026-12-11 22:41:13,558 [INFO] 🎯 Maker ALO 成交 [ETH]: 卖出加空 (Short) 0.0213 ETH (~$30.26), 成交价=$1420.70 | 省费 +$0.0091
+2026-12-11 22:41:02,335 [INFO] 🎯 挂出 ETH Maker ALO 被动单 (第 2 轮, 退让=0tick): 卖出加空 (Short) 0.0213 ETH @ $1420.7 (L2盘口 $1420.60/$1420.70)
+2026-12-11 22:40:51,098 [INFO] 🎯 挂出 ETH Maker ALO 被动单 (第 1 轮, 退让=0tick): 卖出加空 (Short) 0.0213 ETH @ $1423.5 (L2盘口 $1423.40/$1423.50)
+2026-12-11 22:40:48,405 [INFO] 🎯 Maker ALO 成交 [BTC]: 买入平空 (Reduce) 0.00066 BTC (~$30.39), 成交价=$46038.00 | 省费 +$0.0091
+2026-12-11 22:40:37,435 [INFO] 🎯 挂出 BTC Maker ALO 被动单 (第 1 轮, 退让=0tick): 买入平空 (Reduce) 0.00066 BTC @ $46038.0 (L2盘口 $46038.00/$46039.00)
+2026-12-11 22:40:37,328 [INFO] [巡检 · WBTC / WETH 0.05%] 总资产=$1570.90 (净盈亏 +4.62 / +0.30%) | LP=0.00837 BTC + 0.3073 ETH (InRange=True, 区间=[30.687, 33.948] BTC/ETH) | HL空单=-0.00904 BTC / -0.2860 ETH (净值=$708.57, 保证金=60.6%) | 偏差=+0.00067 BTC / -0.0213 ETH ($61.19, 阈值=$45.48)
+2026-12-11 22:40:06,370 [INFO] 偏差 $61.16 >= $45.46，等待冷却或限额保护。
+2026-12-11 22:40:06,370 [INFO] [巡检 · WBTC / WETH 0.05%] 总资产=$1570.96 (净盈亏 +4.68 / +0.30%) | LP=0.00837 BTC + 0.3073 ETH (InRange=True, 区间=[30.687, 33.948] BTC/ETH) | HL空单=-0.00904 BTC / -0.2860 ETH (净值=$709.01, 保证金=60.5%) | 偏差=+0.00067 BTC / -0.0213 ETH ($61.16, 阈值=$45.46)
+2026-12-11 22:39:35,274 [INFO] 偏差 $61.14 >= $45.52，等待冷却或限额保护。
+2026-12-11 22:39:35,274 [INFO] [巡检 · WBTC / WETH 0.05%] 总资产=$1568.15 (净盈亏 +1.87 / +0.12%) | LP=0.00837 BTC + 0.3073 ETH (InRange=True, 区间=[30.687, 33.948] BTC/ETH) | HL空单=-0.00904 BTC / -0.2860 ETH (净值=$705.20, 保证金=60.5%) | 偏差=+0.00067 BTC / -0.0213 ETH ($61.14, 阈值=$45.52)
+2026-12-11 22:39:04,496 [INFO] 偏差 $59.47 >= $45.55，等待冷却或限额保护。
+2026-12-11 22:39:04,495 [INFO] [巡检 · WBTC / WETH 0.05%] 总资产=$1568.55 (净盈亏 +2.27 / +0.14%) | LP=0.00839 BTC + 0.3067 ETH (InRange=True, 区间=[30.687, 33.948] BTC/ETH) | HL空单=-0.00904 BTC / -0.2860 ETH (净值=$704.94, 保证金=60.6%) | 偏差=+0.00065 BTC / -0.0207 ETH ($59.47, 阈值=$45.55)
+2026-12-11 22:38:33,160 [INFO] 🛡️ [震荡防锯齿缓冲] 插针去噪连续确认中 (154s/180s) | 偏差=$58.51 (本次执行门槛=$45.44)
+2026-12-11 22:38:33,159 [INFO] [巡检 · WBTC / WETH 0.05%] 总资产=$1570.83 (净盈亏 +4.55 / +0.29%) | LP=0.00840 BTC + 0.3064 ETH (InRange=True, 区间=[30.687, 33.948] BTC/ETH) | HL空单=-0.00904 BTC / -0.2860 ETH (净值=$709.25, 保证金=60.5%) | 偏差=+0.00064 BTC / -0.0204 ETH ($58.51, 阈值=$45.44)
+2026-12-11 22:38:02,321 [INFO] 🛡️ [震荡防锯齿缓冲] 插针去噪连续确认中 (123s/180s) | 偏差=$51.44 (本次执行门槛=$45.49)
+2026-12-11 22:38:02,320 [INFO] [巡检 · WBTC / WETH 0.05%] 总资产=$1570.31 (净盈亏 +4.03 / +0.26%) | LP=0.00848 BTC + 0.3039 ETH (InRange=True, 区间=[30.687, 33.948] BTC/ETH) | HL空单=-0.00904 BTC / -0.2860 ETH (净值=$707.82, 保证金=60.6%) | 偏差=+0.00056 BTC / -0.0179 ETH ($51.44, 阈值=$45.49)
+2026-12-11 22:37:31,518 [INFO] 🛡️ [震荡防锯齿缓冲] 插针去噪连续确认中 (92s/180s) | 偏差=$55.12 (本次执行门槛=$45.50)
+2026-12-11 22:37:31,517 [INFO] [巡检 · WBTC / WETH 0.05%] 总资产=$1570.36 (净盈亏 +4.08 / +0.26%) | LP=0.00844 BTC + 0.3052 ETH (InRange=True, 区间=[30.687, 33.948] BTC/ETH) | HL空单=-0.00904 BTC / -0.2860 ETH (净值=$707.68, 保证金=60.6%) | 偏差=+0.00060 BTC / -0.0192 ETH ($55.12, 阈值=$45.50)
+2026-12-11 22:37:00,724 [INFO] 🛡️ [震荡防锯齿缓冲] 插针去噪连续确认中 (61s/180s) | 偏差=$69.19 (本次执行门槛=$45.59)
+2026-12-11 22:37:00,724 [INFO] [巡检 · WBTC / WETH 0.05%] 总资产=$1568.82 (净盈亏 +2.54 / +0.16%) | LP=0.00829 BTC + 0.3101 ETH (InRange=True, 区间=[30.687, 33.948] BTC/ETH) | HL空单=-0.00904 BTC / -0.2860 ETH (净值=$704.51, 保证金=60.7%) | 偏差=+0.00075 BTC / -0.0241 ETH ($69.19, 阈值=$45.59)
+2026-12-11 22:36:30,084 [INFO] 🛡️ [震荡防锯齿缓冲] 插针去噪连续确认中 (31s/180s) | 偏差=$69.69 (本次执行门槛=$45.66)
+2026-12-11 22:36:30,084 [INFO] [巡检 · WBTC / WETH 0.05%] 总资产=$1566.87 (净盈亏 +0.59 / +0.04%) | LP=0.00828 BTC + 0.3102 ETH (InRange=True, 区间=[30.687, 33.948] BTC/ETH) | HL空单=-0.00904 BTC / -0.2860 ETH (净值=$701.40, 保证金=60.7%) | 偏差=+0.00076 BTC / -0.0242 ETH ($69.69, 阈值=$45.66)
+2026-12-11 22:35:58,867 [INFO] 🛡️ [震荡防锯齿缓冲] 插针去噪连续确认中 (0s/180s) | 偏差=$69.35 (本次执行门槛=$45.79)
+2026-12-11 22:35:58,867 [INFO] [巡检 · WBTC / WETH 0.05%] 总资产=$1563.45 (净盈亏 -2.83 / -0.18%) | LP=0.00829 BTC + 0.3100 ETH (InRange=True, 区间=[30.687, 33.948] BTC/ETH) | HL空单=-0.00904 BTC / -0.2860 ETH (净值=$695.48, 保证金=60.8%) | 偏差=+0.00075 BTC / -0.0240 ETH ($69.35, 阈值=$45.79)
+2026-12-11 22:35:26,333 [INFO] 🎯 Maker ALO 成交 [SOL]: 卖出加空 (Short) 22.9700 SOL (~$1297.76), 成交价=$56.50 | 省费 +$0.3893
+2026-12-11 22:35:15,355 [INFO] 🎯 挂出 SOL Maker ALO 被动单 (第 1 轮, 退让=0tick): 卖出加空 (Short) 22.97 SOL @ $56.498 (L2盘口 $56.50/$56.50)
+2026-12-11 22:35:15,222 [INFO] ⚔️ [杠铃突破腿 · SOL] OPEN_SHORT: 向下跌破 20 周期唐奇安低点 ($56.492 < $56.560) 且 EMA8<EMA24，开 5x 逐仓追空
+2026-12-11 22:35:14,341 [INFO] 🛡️ [震荡防锯齿缓冲] 插针去噪连续确认中 (61s/180s) | 偏差=$74.52 (本次执行门槛=$43.60)
+2026-12-11 22:35:14,340 [INFO] [巡检 · WBTC / WETH 0.05%] 总资产=$1565.86 (净盈亏 -0.42 / -0.03%) | LP=0.00823 BTC + 0.3119 ETH (InRange=True, 区间=[30.687, 33.948] BTC/ETH) | HL空单=-0.00904 BTC / -0.2860 ETH (净值=$699.99, 保证金=23.6%) | 偏差=+0.00081 BTC / -0.0259 ETH ($74.52, 阈值=$43.60)
+2026-12-11 22:34:43,595 [INFO] 🛡️ [震荡防锯齿缓冲] 插针去噪连续确认中 (30s/180s) | 偏差=$52.42 (本次执行门槛=$43.75)
+2026-12-11 22:34:43,595 [INFO] [巡检 · WBTC / WETH 0.05%] 总资产=$1565.91 (净盈亏 -0.37 / -0.02%) | LP=0.00847 BTC + 0.3041 ETH (InRange=True, 区间=[30.687, 33.948] BTC/ETH) | HL空单=-0.00904 BTC / -0.2860 ETH (净值=$697.18, 保证金=23.8%) | 偏差=+0.00057 BTC / -0.0181 ETH ($52.42, 阈值=$43.75)
+2026-12-11 22:34:12,895 [INFO] 🛡️ [震荡防锯齿缓冲] 插针去噪连续确认中 (0s/180s) | 偏差=$44.79 (本次执行门槛=$43.80)
+2026-12-11 22:34:12,894 [INFO] [巡检 · WBTC / WETH 0.05%] 总资产=$1565.91 (净盈亏 -0.37 / -0.02%) | LP=0.00855 BTC + 0.3014 ETH (InRange=True, 区间=[30.687, 33.948] BTC/ETH) | HL空单=-0.00904 BTC / -0.2860 ETH (净值=$696.34, 保证金=23.9%) | 偏差=+0.00049 BTC / -0.0154 ETH ($44.79, 阈值=$43.80)
+2026-12-11 22:33:41,989 [INFO] [巡检 · WBTC / WETH 0.05%] 总资产=$1565.93 (净盈亏 -0.35 / -0.02%) | LP=0.00864 BTC + 0.2987 ETH (InRange=True, 区间=[30.687, 33.948] BTC/ETH) | HL空单=-0.00904 BTC / -0.2860 ETH (净值=$695.37, 保证金=23.9%) | 偏差=+0.00040 BTC / -0.0127 ETH ($36.96, 阈值=$43.85)
+2026-12-11 22:33:11,389 [INFO] [巡检 · WBTC / WETH 0.05%] 总资产=$1565.93 (净盈亏 -0.35 / -0.02%) | LP=0.00867 BTC + 0.2977 ETH (InRange=True, 区间=[30.687, 33.948] BTC/ETH) | HL空单=-0.00904 BTC / -0.2860 ETH (净值=$696.12, 保证金=23.9%) | 偏差=+0.00037 BTC / -0.0117 ETH ($34.02, 阈值=$43.81)
+2026-12-11 22:32:40,505 [INFO] [巡检 · WBTC / WETH 0.05%] 总资产=$1565.93 (净盈亏 -0.35 / -0.02%) | LP=0.00867 BTC + 0.2977 ETH (InRange=True, 区间=[30.687, 33.948] BTC/ETH) | HL空单=-0.00904 BTC / -0.2860 ETH (净值=$697.03, 保证金=23.8%) | 偏差=+0.00037 BTC / -0.0117 ETH ($33.98, 阈值=$43.76)
+2026-12-11 22:32:09,446 [INFO] [巡检 · WBTC / WETH 0.05%] 总资产=$1565.94 (净盈亏 -0.34 / -0.02%) | LP=0.00874 BTC + 0.2954 ETH (InRange=True, 区间=[30.687, 33.948] BTC/ETH) | HL空单=-0.00904 BTC / -0.2860 ETH (净值=$696.44, 保证金=23.8%) | 偏差=+0.00030 BTC / -0.0094 ETH ($27.33, 阈值=$43.79)
+2026-12-11 22:31:38,036 [INFO] [巡检 · WBTC / WETH 0.05%] 总资产=$1565.94 (净盈亏 -0.34 / -0.02%) | LP=0.00874 BTC + 0.2954 ETH (InRange=True, 区间=[30.687, 33.948] BTC/ETH) | HL空单=-0.00904 BTC / -0.2860 ETH (净值=$695.65, 保证金=23.9%) | 偏差=+0.00030 BTC / -0.0094 ETH ($27.35, 阈值=$43.84)
+2026-12-11 22:31:07,384 [INFO] [巡检 · WBTC / WETH 0.05%] 总资产=$1565.94 (净盈亏 -0.34 / -0.02%) | LP=0.00874 BTC + 0.2954 ETH (InRange=True, 区间=[30.687, 33.948] BTC/ETH) | HL空单=-0.00904 BTC / -0.2860 ETH (净值=$695.03, 保证金=23.9%) | 偏差=+0.00030 BTC / -0.0094 ETH ($27.37, 阈值=$43.87)
+2026-12-11 22:30:36,686 [INFO] [巡检 · WBTC / WETH 0.05%] 总资产=$1565.94 (净盈亏 -0.34 / -0.02%) | LP=0.00884 BTC + 0.2923 ETH (InRange=True, 区间=[30.687, 33.948] BTC/ETH) | HL空单=-0.00904 BTC / -0.2860 ETH (净值=$693.18, 保证金=24.1%) | 偏差=+0.00020 BTC / -0.0063 ETH ($18.48, 阈值=$43.97)
+2026-12-11 22:30:05,937 [INFO] [巡检 · WBTC / WETH 0.05%] 总资产=$1565.95 (净盈亏 -0.33 / -0.02%) | LP=0.00895 BTC + 0.2886 ETH (InRange=True, 区间=[30.687, 33.948] BTC/ETH) | HL空单=-0.00904 BTC / -0.2860 ETH (净值=$694.20, 保证金=24.0%) | 偏差=+0.00009 BTC / -0.0026 ETH ($7.80, 阈值=$43.91)
+2026-12-11 22:29:34,346 [INFO] [巡检 · WBTC / WETH 0.05%] 总资产=$1565.95 (净盈亏 -0.33 / -0.02%) | LP=0.00896 BTC + 0.2883 ETH (InRange=True, 区间=[30.687, 33.948] BTC/ETH) | HL空单=-0.00904 BTC / -0.2860 ETH (净值=$694.21, 保证金=24.0%) | 偏差=+0.00008 BTC / -0.0023 ETH ($6.94, 阈值=$43.91)
+2026-12-11 22:29:03,614 [INFO] [巡检 · WBTC / WETH 0.05%] 总资产=$1565.95 (净盈亏 -0.33 / -0.02%) | LP=0.00896 BTC + 0.2883 ETH (InRange=True, 区间=[30.687, 33.948] BTC/ETH) | HL空单=-0.00904 BTC / -0.2860 ETH (净值=$694.29, 保证金=24.0%) | 偏差=+0.00008 BTC / -0.0023 ETH ($6.94, 阈值=$43.91)
+2026-12-11 22:28:32,962 [INFO] [巡检 · WBTC / WETH 0.05%] 总资产=$1565.95 (净盈亏 -0.33 / -0.02%) | LP=0.00896 BTC + 0.2882 ETH (InRange=True, 区间=[30.687, 33.948] BTC/ETH) | HL空单=-0.00904 BTC / -0.2860 ETH (净值=$695.07, 保证金=23.9%) | 偏差=+0.00008 BTC / -0.0022 ETH ($6.87, 阈值=$43.87)
+2026-12-11 22:28:02,376 [INFO] [巡检 · WBTC / WETH 0.05%] 总资产=$1565.95 (净盈亏 -0.33 / -0.02%) | LP=0.00896 BTC + 0.2882 ETH (InRange=True, 区间=[30.687, 33.948] BTC/ETH) | HL空单=-0.00904 BTC / -0.2860 ETH (净值=$695.58, 保证金=23.9%) | 偏差=+0.00008 BTC / -0.0022 ETH ($6.87, 阈值=$43.84)
+2026-12-11 22:27:31,454 [INFO] [巡检 · WBTC / WETH 0.05%] 总资产=$1565.95 (净盈亏 -0.33 / -0.02%) | LP=0.00908 BTC + 0.2844 ETH (InRange=True, 区间=[30.687, 33.948] BTC/ETH) | HL空单=-0.00904 BTC / -0.2860 ETH (净值=$692.98, 保证金=24.1%) | 偏差=-0.00004 BTC / +0.0016 ETH ($4.18, 阈值=$43.98)
+2026-12-11 22:27:00,639 [INFO] [巡检 · WBTC / WETH 0.05%] 总资产=$1565.94 (净盈亏 -0.34 / -0.02%) | LP=0.00908 BTC + 0.2844 ETH (InRange=True, 区间=[30.687, 33.948] BTC/ETH) | HL空单=-0.00904 BTC / -0.2860 ETH (净值=$692.61, 保证金=24.1%) | 偏差=-0.00004 BTC / +0.0016 ETH ($4.18, 阈值=$44.00)
+2026-12-11 22:26:30,065 [INFO] [巡检 · WBTC / WETH 0.05%] 总资产=$1565.94 (净盈亏 -0.34 / -0.02%) | LP=0.00908 BTC + 0.2844 ETH (InRange=True, 区间=[30.687, 33.948] BTC/ETH) | HL空单=-0.00904 BTC / -0.2860 ETH (净值=$692.38, 保证金=24.1%) | 偏差=-0.00004 BTC / +0.0016 ETH ($4.18, 阈值=$44.01)
+... [已自动截取最新 76/19360 行，保证单文件 <= 41.0 KB；如需更早原始流水可在
