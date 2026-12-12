@@ -12,6 +12,11 @@ interface PnlAttributionChartProps {
 
 type SeriesKey = 'lpRealizedPnl' | 'hlUnrealizedPnl' | 'netPnl';
 
+function formatSignedUsd(val: number): string {
+  const prefix = val > 0 ? '+' : '';
+  return `${prefix}$${val.toFixed(2)}`;
+}
+
 export function PnlAttributionChart({
   data,
   isGridMode,
