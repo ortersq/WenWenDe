@@ -104,6 +104,24 @@ export interface FullDeployRestartResponse {
   config: LpProfileUpdateResponse['config'];
 }
 
+export interface DeployGridPayload {
+  coin?: string;
+  levels?: number;
+  maxLeverage?: number;
+  maxDrawdownPct?: number;
+}
+
+export interface DeployGridResponse {
+  task: ActionTaskState;
+  message: string;
+  gridConfig: {
+    coin: string;
+    levels: number;
+    maxLeverage: number;
+    maxDrawdownPct: number;
+  };
+}
+
 export interface GridOrderSummary {
   side: string;
   px: number;

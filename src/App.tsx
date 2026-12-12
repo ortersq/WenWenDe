@@ -6,6 +6,8 @@ import type {
   ActionName,
   ActionTaskState,
   AuthStateResponse,
+  DeployGridPayload,
+  DeployGridResponse,
   FullDeployRestartResponse,
   LiveHlResponse,
   LogDiagnosticsReport,
@@ -412,6 +414,52 @@ export default function App() {
     [authToken, fetchDashboardData, handleLogout],
   );
 
+  const handleDeployGrid = useCallback(
+    async (payload: DeployGridPayload): Promise<DeployGridResponse> => {
+      if (!authToken) {
+        throw new Error('请先登录后再执行纯 Maker 动态网格部署');
+      }
+      setActionSubmitting(true);
+      setActionError(null);
+      try {
+        const res = await fetch('/api/actions/deploy-grid', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${authToken}`,
+          },
+          body: JSON.stringify(payload),
+        });
+        if (res.status === 401) {
+          handleLogout();
+          throw new Error('登录已过期，请重新登录');
+        }
+        const data = (await res.json().catch(() => null)) as
+          | (DeployGridResponse & { error?: string })
+          | null;
+        if (!res.ok || !data?.task) {
+          const msg = data?.error || `触发网格部署失败 (${res.status})`;
+          setActionError(msg);
+          throw new Error(msg);
+        }
+        setActionTask(data.task);
+        await fetchDashboardData(undefined, { isManual: true });
+        return data;
+      } catch (err) {
+        if (err instanceof Error && err.message) {
+          setActionError(err.message);
+          throw err;
+        }
+        const fallbackMsg = '无法连接后端执行服务';
+        setActionError(fallbackMsg);
+        throw new Error(fallbackMsg);
+      } finally {
+        setActionSubmitting(false);
+      }
+    },
+    [authToken, fetchDashboardData, handleLogout],
+  );
+
   const triggerAuthenticatedDownload = useCallback(
     async (endpoint: string, fallbackFilename: string): Promise<{ filename: string; sizeBytes: number }> => {
       if (!authToken) {
@@ -533,6 +581,7 @@ export default function App() {
           onTriggerAction={handleTriggerAction}
           onUpdateLpProfile={handleUpdateLpProfile}
           onFullDeployAndRestart={handleFullDeployAndRestart}
+          onDeployGrid={handleDeployGrid}
           trendCoin={trendCoin}
           trendRange={trendRange}
           marketTrend={marketTrend}

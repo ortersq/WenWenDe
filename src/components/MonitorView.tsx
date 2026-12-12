@@ -21,6 +21,8 @@ import type {
   ActionName,
   ActionTaskState,
   BarbellCoin,
+  DeployGridPayload,
+  DeployGridResponse,
   FullDeployRestartResponse,
   LiveHlResponse,
   LogDiagnosticsReport,
@@ -53,6 +55,7 @@ interface MonitorViewProps {
   onTriggerAction: (action: ActionName) => Promise<void>;
   onUpdateLpProfile?: (payload: LpProfileUpdatePayload) => Promise<LpProfileUpdateResponse>;
   onFullDeployAndRestart?: (payload: LpProfileUpdatePayload) => Promise<FullDeployRestartResponse>;
+  onDeployGrid?: (payload: DeployGridPayload) => Promise<DeployGridResponse>;
   trendCoin: MarketCoin;
   trendRange: MarketRange;
   marketTrend: MarketTrendResponse | null;
@@ -157,6 +160,13 @@ const BARBELL_COIN_OPTIONS: Array<{ coin: BarbellCoin; label: string; desc: stri
   { coin: 'HYPE', label: 'HYPE', desc: '生态高波趋势' },
 ];
 
+const GRID_COIN_OPTIONS: Array<{ coin: string; label: string; desc: string }> = [
+  { coin: 'ETH', label: 'ETH 稳健做市', desc: '主流首选 · 波动平滑 · 深度极佳 · 最适合稳步日结' },
+  { coin: 'HYPE', label: 'HYPE 生态高波', desc: 'Hyperliquid 原生币 · 振幅大换手高 · 日成交频繁' },
+  { coin: 'BTC', label: 'BTC 蓝筹之王', desc: '最低极端插针 · 强平距离最远 · 稳健低回撤' },
+  { coin: 'SOL', label: 'SOL 高弹性', desc: '公链龙头 · 宽幅震荡 · 波动率充足' },
+];
+
 export function MonitorView({
   status,
   liveHl,
@@ -174,6 +184,7 @@ export function MonitorView({
   onTriggerAction,
   onUpdateLpProfile,
   onFullDeployAndRestart,
+  onDeployGrid,
   trendCoin,
   trendRange,
   marketTrend,
@@ -234,6 +245,39 @@ export function MonitorView({
     text: string;
     requiresRestart?: boolean;
   } | null>(null);
+
+  const [activeStrategyMode, setActiveStrategyMode] = useState<'lp_hedge' | 'hl_grid'>(
+    isGridMode ? 'hl_grid' : 'lp_hedge',
+  );
+  const [selectedGridCoin, setSelectedGridCoin] = useState<string>(
+    grid?.coin || cfg?.gridConfig?.coin || 'ETH',
+  );
+  const [selectedGridLevels, setSelectedGridLevels] = useState<number>(
+    cfg?.gridConfig?.levels || 4,
+  );
+  const [selectedGridMaxLev, setSelectedGridMaxLev] = useState<number>(
+    cfg?.gridConfig?.maxLeverage || 1.5,
+  );
+  const [selectedGridMaxDd, setSelectedGridMaxDd] = useState<number>(
+    cfg?.gridConfig?.maxDrawdownPct || 6.0,
+  );
+  const [pendingDeployGrid, setPendingDeployGrid] = useState<boolean>(false);
+
+  const handleConfirmDeployGrid = async () => {
+    if (!onDeployGrid) return;
+    setPendingDeployGrid(false);
+    onClearActionError();
+    try {
+      await onDeployGrid({
+        coin: selectedGridCoin,
+        levels: selectedGridLevels,
+        maxLeverage: selectedGridMaxLev,
+        maxDrawdownPct: selectedGridMaxDd,
+      });
+    } catch {
+      // error handled in App.tsx
+    }
+  };
 
   useEffect(() => {
     setSelectedPoolPair(configuredPoolPair);
@@ -921,60 +965,221 @@ export function MonitorView({
         </div>
 
         {/* LP_POOL_PAIR 与高收益杠铃策略统一配置 & 一键全面部署重启面板 */}
-        {(onUpdateLpProfile || onFullDeployAndRestart) && (
+        {(onUpdateLpProfile || onFullDeployAndRestart || onDeployGrid) && (
           <div className="rounded-lg border border-slate-800 bg-slate-950/90 p-5 space-y-5">
             <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 pb-3 border-b border-slate-800/80">
               <div className="flex items-start gap-2.5">
                 <SlidersHorizontal className="h-4 w-4 text-emerald-400 shrink-0 mt-0.5" />
                 <div>
                   <h3 className="text-sm font-semibold text-slate-100">
-                    LP_POOL_PAIR 与高收益杠铃策略 · 一键全面部署与重启中心
+                    全自动策略调度与一键部署中心
                   </h3>
                   <p className="text-xs text-slate-400 mt-0.5">
-                    当前已保存：{configuredPoolMeta.label} · {configuredEfficiency === 'high' ? '压缩提效' : '标准稳健'} · 下破锁死{' '}
-                    {Math.round(configuredDownOor / 60)}分 ·{' '}
-                    {configuredBarbell.enabled
-                      ? `杠铃 ${configuredBarbell.allocPct}% ${configuredBarbell.coin} ${configuredBarbell.leverage}x`
-                      : '杠铃已关闭 (100% 现金牛)'}
-                    {isGridMode ? ' · ⚠️ 当前处于网格模式，点击一键全面部署将自动切回 LP + 杠铃组合' : ''}
+                    当前实盘策略：{' '}
+                    <span className="text-emerald-400 font-mono font-medium">
+                      {isGridMode
+                        ? `Hyperliquid 纯 Maker 动态网格 (${gridCoin})`
+                        : `${configuredPoolMeta.label} · ${configuredEfficiency === 'high' ? '压缩提效' : '标准稳健'}`}
+                    </span>
                   </p>
                 </div>
               </div>
 
-              <div className="flex flex-wrap items-center gap-2 shrink-0">
-                {onUpdateLpProfile && (
-                  <button
-                    type="button"
-                    disabled={savingProfile || isTaskRunning}
-                    onClick={handleSaveLpProfile}
-                    className="px-3.5 py-2 rounded-lg border border-slate-700 hover:bg-slate-800 text-slate-200 text-xs font-medium transition-colors whitespace-nowrap disabled:opacity-50"
-                  >
-                    {savingProfile ? '保存中...' : profileHasUnsavedChanges ? '仅保存配置 (.env)' : '重新保存 .env'}
-                  </button>
-                )}
-                {onFullDeployAndRestart && (
-                  <button
-                    type="button"
-                    disabled={isTaskRunning || savingProfile}
-                    onClick={() => {
-                      onClearActionError();
-                      setPendingConfirm(null);
-                      setPendingFullDeploy(true);
-                    }}
-                    className="px-4 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-semibold transition-colors inline-flex items-center gap-1.5 whitespace-nowrap disabled:opacity-50"
-                  >
-                    <Zap className="h-3.5 w-3.5" />
-                    一键全面部署并重启
-                  </button>
-                )}
+              {/* 顶部两模式切换 Tab */}
+              <div className="inline-flex rounded-lg border border-slate-800 bg-slate-900/90 p-1 self-start lg:self-auto">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveStrategyMode('lp_hedge');
+                    setProfileNotice(null);
+                  }}
+                  className={`px-3 py-1.5 rounded-md text-xs transition-colors ${
+                    activeStrategyMode === 'lp_hedge'
+                      ? 'bg-emerald-500 text-slate-950 font-semibold shadow-sm'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  对冲做市现金牛 (Uniswap V3 + HL)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveStrategyMode('hl_grid');
+                    setProfileNotice(null);
+                  }}
+                  className={`px-3 py-1.5 rounded-md text-xs transition-colors inline-flex items-center gap-1.5 ${
+                    activeStrategyMode === 'hl_grid'
+                      ? 'bg-emerald-500 text-slate-950 font-semibold shadow-sm'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <Zap className="h-3 w-3" />
+                  🔥 纯 Maker 动态网格 (日结现金)
+                </button>
               </div>
             </div>
 
-            {/* 资金总分配预览条 */}
-            <div className="rounded-lg border border-slate-800/90 bg-slate-900/70 px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
-              <span className="text-slate-300 font-medium">实时总资金分配模型预览：</span>
-              <span className="font-mono tabular-nums text-emerald-300">{combinedPreview.summaryText}</span>
-            </div>
+            {activeStrategyMode === 'hl_grid' ? (
+              /* ================= 纯 Maker 动态网格控制区 ================= */
+              <div className="space-y-4">
+                <div className="rounded-lg border border-emerald-500/30 bg-emerald-950/20 px-3.5 py-2.5 text-xs text-emerald-200 leading-relaxed flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <span>
+                    💡 <b>方向 1：纯 Maker 动态网格特点</b>：资金 100% 在 Hyperliquid 挂限价单（ALO），<b>0 链上 Gas、0 换币滑点</b>，每成交一格利润直接实时到账可用 USDC；内置 7 层防损状态机（6% 峰值回撤硬止损、1.5x 杠杆封顶、EMA 趋势防飞刀与急涨急跌刹车）。
+                  </span>
+                  {onDeployGrid && (
+                    <button
+                      type="button"
+                      disabled={isTaskRunning}
+                      onClick={() => {
+                        onClearActionError();
+                        setPendingDeployGrid(true);
+                      }}
+                      className="px-4 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-semibold transition-colors inline-flex items-center gap-1.5 whitespace-nowrap self-start sm:self-auto disabled:opacity-50 shrink-0"
+                    >
+                      <Zap className="h-3.5 w-3.5" />
+                      一键切换并启动动态网格
+                    </button>
+                  )}
+                </div>
+
+                {/* 资金分配模型预览 */}
+                <div className="rounded-lg border border-slate-800/90 bg-slate-900/70 px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                  <span className="text-slate-300 font-medium">网格资金分层架构预览：</span>
+                  <span className="font-mono tabular-nums text-emerald-300">
+                    总资产 ≈ ${totalPortfolioUsd !== null ? totalPortfolioUsd.toFixed(0) : '1550'} → 32% (~${totalPortfolioUsd !== null ? (totalPortfolioUsd * 0.32).toFixed(0) : '495'}) Arbitrum 链上冷备安全垫 + 68% (~${totalPortfolioUsd !== null ? (totalPortfolioUsd * 0.68).toFixed(0) : '1055'}) Hyperliquid 动态挂单池 (每单 ~$110~$150)
+                  </span>
+                </div>
+
+                {/* 参数选配 */}
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+                  {/* 标的币选择 */}
+                  <div className="lg:col-span-6 space-y-2">
+                    <div className="text-xs font-medium text-slate-300">1. 做市标的币种 (GRID_COIN)</div>
+                    <div className="grid grid-cols-2 gap-2">
+                      {GRID_COIN_OPTIONS.map((opt) => (
+                        <button
+                          key={opt.coin}
+                          type="button"
+                          onClick={() => setSelectedGridCoin(opt.coin)}
+                          className={`text-left rounded-lg border px-3 py-2.5 transition-colors ${
+                            selectedGridCoin === opt.coin
+                              ? 'border-emerald-500 bg-emerald-500/10 text-slate-50'
+                              : 'border-slate-800 bg-slate-900 hover:border-slate-700 text-slate-300'
+                          }`}
+                        >
+                          <div className="text-xs font-semibold font-mono">{opt.label}</div>
+                          <div className="text-[11px] text-slate-400 mt-0.5 leading-snug">{opt.desc}</div>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* 网格参数 */}
+                  <div className="lg:col-span-6 space-y-2">
+                    <div className="text-xs font-medium text-slate-300">2. 动态风控参数配置</div>
+                    <div className="grid grid-cols-3 gap-2">
+                      <div className="rounded-lg border border-slate-800 bg-slate-900/80 p-2.5">
+                        <div className="text-[11px] text-slate-400">单边挂单档位</div>
+                        <div className="text-xs font-bold font-mono text-slate-100 mt-1">{selectedGridLevels} 档 (共 {selectedGridLevels * 2} 档)</div>
+                        <div className="text-[10px] text-slate-500 mt-0.5">自适应 0.6%~2.2% 格距</div>
+                      </div>
+                      <div className="rounded-lg border border-slate-800 bg-slate-900/80 p-2.5">
+                        <div className="text-[11px] text-slate-400">硬杠杆上限</div>
+                        <div className="text-xs font-bold font-mono text-emerald-400 mt-1">{selectedGridMaxLev}x 全仓</div>
+                        <div className="text-[10px] text-slate-500 mt-0.5">强平线距离 &gt; 60%</div>
+                      </div>
+                      <div className="rounded-lg border border-slate-800 bg-slate-900/80 p-2.5">
+                        <div className="text-[11px] text-slate-400">峰值回撤硬止损</div>
+                        <div className="text-xs font-bold font-mono text-rose-400 mt-1">-{selectedGridMaxDd}%</div>
+                        <div className="text-[10px] text-slate-500 mt-0.5">触及自动全平认小损</div>
+                      </div>
+                    </div>
+                    <div className="text-[11px] text-slate-400 bg-slate-900/50 rounded-lg p-2.5 border border-slate-800/80 leading-relaxed">
+                      🛡️ <b>全自动无人值守保障</b>：挂单严格位于盘口后方（Pure-Maker ALO），随市价推进自动跨档推进中心档位并挂出 +1 格止盈单；急涨急跌（30m &ge; 5.5%）自动刹车冻结逆向加仓。
+                    </div>
+                  </div>
+                </div>
+
+                {/* 网格二次确认弹窗 */}
+                {pendingDeployGrid && (
+                  <div
+                    role="region"
+                    aria-label="一键切换并启动纯 Maker 网格确认"
+                    className="rounded-lg border border-emerald-500/50 bg-emerald-950/40 p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4"
+                  >
+                    <div className="space-y-1">
+                      <p className="text-sm font-semibold text-emerald-300">
+                        ⚠️ 确认切换：停止当前 LP 并全自动启动 Hyperliquid 纯 Maker 动态网格 ({selectedGridCoin})
+                      </p>
+                      <p className="text-xs text-slate-200 leading-relaxed font-mono">
+                        系统将自动执行：暂停当前机器人 → 市价平掉现有的 BTC/ETH 对冲空单 → 撤出 Uniswap V3 LP ({uni?.nft_id ? `#${uni.nft_id}` : '当前主池'}) 并领取全部手续费 → 将 WBTC/WETH 自动换回安全 USDC → 保留 Arbitrum 冷备并将剩余 USDC 划转至 Hyperliquid → 以 Pure-Maker 部署挂单并固化 PM2 24 小时守护！
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setPendingDeployGrid(false)}
+                        className="px-3.5 py-2 rounded-lg border border-slate-700 hover:bg-slate-800 text-slate-200 text-xs font-medium whitespace-nowrap"
+                      >
+                        取消
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isTaskRunning}
+                        onClick={handleConfirmDeployGrid}
+                        className="px-4 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-semibold whitespace-nowrap disabled:opacity-50"
+                      >
+                        确认切换并部署
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            ) : (
+              /* ================= 现有的 LP + Barbell 控制区 ================= */
+              <>
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <p className="text-xs text-slate-400">
+                    当前做市参数：{configuredPoolMeta.label} · {configuredEfficiency === 'high' ? '压缩提效' : '标准稳健'} · 下破锁死{' '}
+                    {Math.round(configuredDownOor / 60)}分 ·{' '}
+                    {configuredBarbell.enabled
+                      ? `杠铃 ${configuredBarbell.allocPct}% ${configuredBarbell.coin} ${configuredBarbell.leverage}x`
+                      : '杠铃已关闭 (100% 现金牛)'}
+                  </p>
+                  <div className="flex items-center gap-2 shrink-0">
+                    {onUpdateLpProfile && (
+                      <button
+                        type="button"
+                        disabled={savingProfile || isTaskRunning}
+                        onClick={handleSaveLpProfile}
+                        className="px-3.5 py-2 rounded-lg border border-slate-700 hover:bg-slate-800 text-slate-200 text-xs font-medium transition-colors whitespace-nowrap disabled:opacity-50"
+                      >
+                        {savingProfile ? '保存中...' : profileHasUnsavedChanges ? '仅保存配置 (.env)' : '重新保存 .env'}
+                      </button>
+                    )}
+                    {onFullDeployAndRestart && (
+                      <button
+                        type="button"
+                        disabled={isTaskRunning || savingProfile}
+                        onClick={() => {
+                          onClearActionError();
+                          setPendingConfirm(null);
+                          setPendingFullDeploy(true);
+                        }}
+                        className="px-4 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-semibold transition-colors inline-flex items-center gap-1.5 whitespace-nowrap disabled:opacity-50"
+                      >
+                        <Zap className="h-3.5 w-3.5" />
+                        一键全面部署并重启
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* 资金总分配预览条 */}
+                <div className="rounded-lg border border-slate-800/90 bg-slate-900/70 px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                  <span className="text-slate-300 font-medium">实时总资金分配模型预览：</span>
+                  <span className="font-mono tabular-nums text-emerald-300">{combinedPreview.summaryText}</span>
+                </div>
 
             {/* 第一部分：LP 主池、压缩比例与下破防线 */}
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
@@ -1260,6 +1465,8 @@ export function MonitorView({
                   </button>
                 )}
               </div>
+            )}
+            </>
             )}
           </div>
         )}

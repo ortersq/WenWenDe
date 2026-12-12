@@ -1483,6 +1483,47 @@ async function createServer() {
     });
   });
 
+  // Authenticated switch to Hyperliquid Pure Maker Dynamic Grid (safely unwinds LP & shorts, sets STRATEGY_MODE=hl_grid, and deploys grid_bot.py)
+  app.post('/api/actions/deploy-grid', requireAuth, (req, res) => {
+    if (currentTask && currentTask.status === 'running') {
+      res.status(409).json({ error: `当前正在执行「${currentTask.action}」任务，请等待其完成后再操作` });
+      return;
+    }
+
+    const opsScript = path.resolve(__dirname, 'ops.py');
+    if (!fs.existsSync(opsScript)) {
+      res.status(500).json({ error: '服务器缺少 ops.py 控制脚本' });
+      return;
+    }
+
+    const rawCoin = typeof req.body?.coin === 'string' ? req.body.coin.trim().toUpperCase() : 'ETH';
+    const gridCoin = ['ETH', 'BTC', 'HYPE', 'SOL', 'PAXG'].includes(rawCoin) ? rawCoin : 'ETH';
+    const rawLevels = Number(req.body?.levels);
+    const levels = Number.isFinite(rawLevels) && rawLevels >= 2 && rawLevels <= 8 ? Math.round(rawLevels) : 4;
+    const rawMaxLev = Number(req.body?.maxLeverage);
+    const maxLeverage = Number.isFinite(rawMaxLev) && rawMaxLev >= 0.5 && rawMaxLev <= 2.0 ? Math.round(rawMaxLev * 10) / 10 : 1.5;
+    const rawDd = Number(req.body?.maxDrawdownPct);
+    const maxDrawdownPct = Number.isFinite(rawDd) && rawDd >= 2.0 && rawDd <= 15.0 ? Math.round(rawDd * 10) / 10 : 6.0;
+
+    writeEnvUpdates({
+      STRATEGY_MODE: 'hl_grid',
+      GRID_COIN: gridCoin,
+      GRID_LEVELS: String(levels),
+      GRID_MAX_LEVERAGE: String(maxLeverage),
+      GRID_MAX_DRAWDOWN_PCT: String(maxDrawdownPct),
+    });
+
+    spawnOpsTask('deploy', res, {
+      message: `已切换为「Hyperliquid 纯 Maker 动态网格 (${gridCoin})」，正在平掉旧 LP 与空单、安全换回 USDC、充入 Hyperliquid 并启动网格守护进程...`,
+      gridConfig: {
+        coin: gridCoin,
+        levels,
+        maxLeverage,
+        maxDrawdownPct,
+      },
+    });
+  });
+
   const isProd = process.env.NODE_ENV === 'production';
   const distPath = path.resolve(__dirname, 'dist');
   const PORT = Number(process.env.PORT) || (isProd ? 3005 : 3000);
