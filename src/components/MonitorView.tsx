@@ -297,6 +297,22 @@ export function MonitorView({
     configuredBarbell.leverage,
   ]);
 
+  const syncedGridCoin = grid?.coin || cfg?.gridConfig?.coin || 'ETH';
+  const syncedGridLevels = cfg?.gridConfig?.levels || 4;
+  const syncedGridMaxLev = cfg?.gridConfig?.maxLeverage || 1.5;
+  const syncedGridMaxDd = cfg?.gridConfig?.maxDrawdownPct || 6.0;
+
+  useEffect(() => {
+    setActiveStrategyMode(isGridMode ? 'hl_grid' : 'lp_hedge');
+  }, [isGridMode]);
+
+  useEffect(() => {
+    setSelectedGridCoin(syncedGridCoin);
+    setSelectedGridLevels(syncedGridLevels);
+    setSelectedGridMaxLev(syncedGridMaxLev);
+    setSelectedGridMaxDd(syncedGridMaxDd);
+  }, [syncedGridCoin, syncedGridLevels, syncedGridMaxLev, syncedGridMaxDd]);
+
   const barbellState = botState?.barbell;
   const hlEquity = hlSummary?.accountValue ?? botState?.hyperliquid?.account_val ?? null;
   const hlEthLeg = hlSummary?.positions?.ETH ?? hlSummary?.ethPosition ?? null;

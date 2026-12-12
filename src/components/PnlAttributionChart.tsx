@@ -378,13 +378,17 @@ export function PnlAttributionChart({
                 <div className="font-semibold text-slate-200">{activePt.item.timeLabel}</div>
                 {visibleSeries.lpRealizedPnl && (
                   <div className="flex items-center justify-between gap-4">
-                    <span className="text-sky-300">LP 实现盈亏</span>
+                    <span className="text-sky-300">
+                      {isGridMode ? `网格已实现盈亏 (${gridCoin})` : 'LP 实现盈亏'}
+                    </span>
                     <span className="text-slate-100">{formatSignedUsd(activePt.item.lpRealizedPnl)}</span>
                   </div>
                 )}
                 {visibleSeries.hlUnrealizedPnl && (
                   <div className="flex items-center justify-between gap-4">
-                    <span className="text-amber-300">Hyperliquid 空单浮盈</span>
+                    <span className="text-amber-300">
+                      {isGridMode ? `网格持仓浮盈 (${gridCoin})` : 'Hyperliquid 空单浮盈'}
+                    </span>
                     <span className="text-slate-100">{formatSignedUsd(activePt.item.hlUnrealizedPnl)}</span>
                   </div>
                 )}
