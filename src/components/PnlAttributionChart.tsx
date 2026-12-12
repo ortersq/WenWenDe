@@ -3,6 +3,8 @@ import type { PnlAttributionPoint } from '../types/terminal';
 
 interface PnlAttributionChartProps {
   data: PnlAttributionPoint[];
+  isGridMode?: boolean;
+  gridCoin?: string;
   liveLpPnl?: number | null;
   liveHlPnl?: number | null;
   liveNetPnl?: number | null;
@@ -10,22 +12,29 @@ interface PnlAttributionChartProps {
 
 type SeriesKey = 'lpRealizedPnl' | 'hlUnrealizedPnl' | 'netPnl';
 
-const SERIES_META: Array<{ key: SeriesKey; label: string; color: string }> = [
-  { key: 'lpRealizedPnl', label: 'LP 实现盈亏', color: '#38bdf8' },
-  { key: 'hlUnrealizedPnl', label: 'Hyperliquid 空单浮盈', color: '#fbbf24' },
-  { key: 'netPnl', label: '总组合净盈亏', color: '#10b981' },
-];
-
-function formatSignedUsd(val: number): string {
-  return `${val >= 0 ? '+' : '-'}$${Math.abs(val).toFixed(2)}`;
-}
-
 export function PnlAttributionChart({
   data,
+  isGridMode,
+  gridCoin = 'ETH',
   liveLpPnl,
   liveHlPnl,
   liveNetPnl,
 }: PnlAttributionChartProps) {
+  const SERIES_META = useMemo(
+    () =>
+      isGridMode
+        ? [
+            { key: 'lpRealizedPnl' as SeriesKey, label: `网格已实现盈亏 (${gridCoin})`, color: '#38bdf8' },
+            { key: 'hlUnrealizedPnl' as SeriesKey, label: `网格持仓浮盈 (${gridCoin})`, color: '#fbbf24' },
+            { key: 'netPnl' as SeriesKey, label: '总组合净盈亏 (含Maker费)', color: '#10b981' },
+          ]
+        : [
+            { key: 'lpRealizedPnl' as SeriesKey, label: 'LP 实现盈亏', color: '#38bdf8' },
+            { key: 'hlUnrealizedPnl' as SeriesKey, label: 'Hyperliquid 空单浮盈', color: '#fbbf24' },
+            { key: 'netPnl' as SeriesKey, label: '总组合净盈亏', color: '#10b981' },
+          ],
+    [isGridMode, gridCoin],
+  );
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
   const [visibleSeries, setVisibleSeries] = useState<Record<SeriesKey, boolean>>({
     lpRealizedPnl: true,
@@ -126,10 +135,14 @@ export function PnlAttributionChart({
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
         <div>
           <h3 className="text-sm font-semibold text-slate-100">
-            盈亏来源归因趋势（LP 实现盈亏 / Hyperliquid 空单浮盈 / 总组合净盈亏）
+            {isGridMode
+              ? `动态网格盈亏来源归因（网格已实现盈亏 / 网格持仓浮盈 / 总组合净盈亏）`
+              : '盈亏来源归因趋势（LP 实现盈亏 / Hyperliquid 空单浮盈 / 总组合净盈亏）'}
           </h3>
           <p className="text-xs text-slate-400 mt-1">
-            三条曲线直观呈现双边对冲关系：LP 侧与 HL 空单涨跌互抵，总组合净盈亏平滑收拢手续费与资金费率。
+            {isGridMode
+              ? `实时追踪网格高抛低吸高频价差成交与持仓浮动盈亏，总组合实时收拢 Maker 费与资金费率。`
+              : '三条曲线直观呈现双边对冲关系：LP 侧与 HL 空单涨跌互抵，总组合净盈亏平滑收拢手续费与资金费率。'}
           </p>
         </div>
 
@@ -167,13 +180,17 @@ export function PnlAttributionChart({
       {/* 最新三曲线实时对照数值 */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs font-mono tabular-nums">
         <div className="rounded-lg border border-slate-800 bg-slate-950/70 px-3.5 py-2.5 flex items-center justify-between gap-2">
-          <span className="text-sky-300 font-sans">LP 实现盈亏 (含费与现货变动)</span>
+          <span className="text-sky-300 font-sans">
+            {isGridMode ? `网格已实现盈亏 (${gridCoin})` : 'LP 实现盈亏 (含费与现货变动)'}
+          </span>
           <span className="font-semibold text-slate-100">
             {displayLp !== null ? formatSignedUsd(displayLp) : '--'}
           </span>
         </div>
         <div className="rounded-lg border border-slate-800 bg-slate-950/70 px-3.5 py-2.5 flex items-center justify-between gap-2">
-          <span className="text-amber-300 font-sans">Hyperliquid 空单浮盈</span>
+          <span className="text-amber-300 font-sans">
+            {isGridMode ? `网格持仓浮盈 (${gridCoin})` : 'Hyperliquid 空单浮盈'}
+          </span>
           <span className="font-semibold text-slate-100">
             {displayHl !== null ? formatSignedUsd(displayHl) : '--'}
           </span>

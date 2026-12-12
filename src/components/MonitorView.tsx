@@ -1546,22 +1546,24 @@ export function MonitorView({
         )}
       </section>
 
-      {/* BTC / ETH 趋势查询与稳健策略参考 */}
-      <MarketTrendSection
-        coin={trendCoin}
-        range={trendRange}
-        data={marketTrend}
-        loading={trendLoading}
-        error={trendError}
-        activeEthRange={
-          uni && (!uni.pair || uni.pair === 'ETH_USDC')
-            ? { lower: uni.price_lower, upper: uni.price_upper, inRange: uni.in_range }
-            : null
-        }
-        onCoinChange={onTrendCoinChange}
-        onRangeChange={onTrendRangeChange}
-        onRefresh={onRefreshTrend}
-      />
+      {/* BTC / ETH 趋势查询与稳健策略参考 (仅 LP 对冲模式展示) */}
+      {!isGridMode && (
+        <MarketTrendSection
+          coin={trendCoin}
+          range={trendRange}
+          data={marketTrend}
+          loading={trendLoading}
+          error={trendError}
+          activeEthRange={
+            uni && (!uni.pair || uni.pair === 'ETH_USDC')
+              ? { lower: uni.price_lower, upper: uni.price_upper, inRange: uni.in_range }
+              : null
+          }
+          onCoinChange={onTrendCoinChange}
+          onRangeChange={onTrendRangeChange}
+          onRefresh={onRefreshTrend}
+        />
+      )}
 
       {/* 盈亏与仓位逐项拆解表 */}
       <section id="pnl" className="scroll-mt-20 rounded-xl border border-slate-800 bg-slate-900 p-6 space-y-4">
@@ -1734,6 +1736,8 @@ export function MonitorView({
 
         <PnlAttributionChart
           data={status?.analytics?.pnlHistory ?? []}
+          isGridMode={isGridMode}
+          gridCoin={gridCoin}
           liveLpPnl={
             pnl?.lp_realized_pnl_usd ??
             (netPnlUsd !== null && hlUnrealizedPnl !== null ? netPnlUsd - hlUnrealizedPnl : null)
