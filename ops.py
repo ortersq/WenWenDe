@@ -1004,8 +1004,35 @@ def _deploy_hl_grid() -> None:
         arb_account = ctx["arb_account"]
         info = ctx["info"]
     else:
-        # 若此前遗留与网格无关的旧 ETH 空单而准备换币，或保留归零开局，先核对平掉旧网格残余单
-        _close_hl_coin_position(ctx, grid_coin, slippage=0.01)
+        # 切换网格币种（如 HYPE -> ETH）或重启网格时，清理全币种遗留挂单与残余持仓，防止旧挂单锁死保证金
+        try:
+            open_orders = info.open_orders(hl_main_addr) or []
+            for o in open_orders:
+                sym = str(o.get("coin") or "").upper()
+                oid = o.get("oid")
+                if sym and oid:
+                    if dry_run:
+                        logger.info(f"[DRY_RUN] 将撤销遗留网格挂单 {sym} #{oid}")
+                    else:
+                        ctx["exchange"].cancel(sym, int(oid))
+            if open_orders and not dry_run:
+                logger.info(f"🧹 已清理 {len(open_orders)} 笔历史遗留 Hyperliquid 挂单，释放占用保证金。")
+        except Exception as cancel_err:
+            logger.warning(f"⚠️ 清理历史挂单提示: {cancel_err}")
+
+        stale_coins = {grid_coin}
+        try:
+            user_st = info.user_state(hl_main_addr)
+            for p in user_st.get("assetPositions", []):
+                pos = p.get("position", {})
+                c_name = str(pos.get("coin") or "").upper()
+                if c_name and abs(float(pos.get("szi", 0.0) or 0.0)) > 0:
+                    stale_coins.add(c_name)
+        except Exception:
+            pass
+
+        for sym in sorted(stale_coins):
+            _close_hl_coin_position(ctx, sym, slippage=0.01)
 
     usdc_raw, usdc_dec = get_erc20_balance(w3, ARB_USDC, arb_account.address)
     arb_usdc = usdc_raw / (10 ** usdc_dec)

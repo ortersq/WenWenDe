@@ -1,0 +1,447 @@
+============================================================
+WenWenDe AI 诊断数据包 (已自动脱敏 · 大小严格受控可直接发给 AI 分析)
+生成时间: 2026-12-12T14:46:31.189Z
+原始 bot.log 总大小: 5023.0 KB | 总行数: 21969 | 历史分片数(每片<=38KB): 136
+日志时间跨度: 2026-12-04 11:19:09 ~ 2026-12-12 17:08:42
+============================================================
+
+### [1/4] 脱敏运行配置 (.env)
+{
+  "PORT": "3005",
+  "NODE_ENV": "production",
+  "DRY_RUN": "false",
+  "POLL_INTERVAL_SECONDS": "30",
+  "INITIAL_CAPITAL_USD": "1548.84",
+  "ALLOC_STABLE_PCT": "0",
+  "ALLOC_HEDGED_LP_PCT": "68",
+  "ALLOC_HL_MARGIN_PCT": "32",
+  "HL_CROSS_LEVERAGE": "auto",
+  "REBALANCE_THRESHOLD_USD": "auto",
+  "MAX_SLIPPAGE": "0.005",
+  "MAX_PRICE_DIVERGENCE": "0.02",
+  "COOLDOWN_SECONDS": "300",
+  "MAX_DAILY_TRADES": "36",
+  "MARGIN_USAGE_ALERT": "0.65",
+  "ETH_RANGE_PCT": "auto",
+  "ETH_RANGE_PROFILE": "yield",
+  "STABLE_RANGE_PCT": "0.0004",
+  "AUTO_RECENTER": "true",
+  "OUT_OF_RANGE_CONFIRM_SECONDS": "600",
+  "STABLE_OOR_CONFIRM_SECONDS": "600",
+  "RECENTER_COOLDOWN_SECONDS": "3600",
+  "MAX_DAILY_RECENTERS": "5",
+  "AUTO_COMPOUND": "true",
+  "AUTO_COMPOUND_MIN_USD": "8",
+  "COMPOUND_COOLDOWN_SECONDS": "10800",
+  "AUTO_SWEEP_IDLE": "true",
+  "AUTO_BLACK_SWAN_EXIT": "true",
+  "AUTO_MARGIN_RESCUE_RATIO": "0.68",
+  "AUTO_MARGIN_EMERGENCY_RATIO": "0.78",
+  "AUTO_GAS_TOPUP": "true",
+  "GAS_MIN_USD": "5.0",
+  "GAS_TARGET_USD": "8.0",
+  "IDLE_USDC_RESERVE_USD": "auto",
+  "LP_POOL_PAIR": "WBTC_ETH",
+  "LP_CAPITAL_EFFICIENCY": "standard",
+  "DOWN_OOR_CONFIRM_SECONDS": "7200",
+  "BARBELL_ENABLED": "false",
+  "BARBELL_ALLOC_PCT": "20",
+  "BARBELL_COIN": "SOL",
+  "BARBELL_LEVERAGE": "5",
+  "HL_MAIN_ADDRESS": "[AUTO_FROM_PRIVATE_KEY_OR_EMPTY]",
+  "ARBITRUM_RPC_URL": "https://arb-mainnet.g.alchemy.com/***",
+  "HAS_ARBITRUM_PRIVATE_KEY": "true (redacted)",
+  "HAS_HL_AGENT_PRIVATE_KEY": "false",
+  "HAS_TG_BOT_TOKEN": "true (redacted)",
+  "HAS_TG_CHAT_ID": "true (redacted)",
+  "HAS_DASHBOARD_PASSWORD": "true (redacted)"
+}
+
+### [2/4] 实时状态快照 (bot_state.json)
+文件更新时间: 2026-12-12T09:08:42.969Z
+{
+  "timestamp": "2026-12-12T09:08:42Z",
+  "strategy_mode": "hl_grid",
+  "mode": "LIVE",
+  "wallet_address": "0x5e916C9B12694dA2098cD4F1dd7A97318Dd07cF3",
+  "guard_status": "OK",
+  "effective_threshold_usd": 0,
+  "trades_24h": 14,
+  "pnl": {
+    "initial_capital_usd": 1548.84,
+    "total_portfolio_usd": 1544.88,
+    "net_pnl_usd": -3.96,
+    "net_pnl_pct": -0.26,
+    "lp_realized_pnl_usd": -3.96,
+    "total_unclaimed_fees_usd": 0,
+    "eth_lp_fees_usd": 0,
+    "stable_pool_fees_usd": 0,
+    "hl_unrealized_pnl_usd": 0,
+    "grid_realized_24h_usd": -2.3842,
+    "arb_gas_eth": 0.00511,
+    "arb_idle_usdc": 494.36,
+    "arb_idle_total_usd": 494.36
+  },
+  "uniswap": null,
+  "stable_pool": {},
+  "hyperliquid": {
+    "account_val": 1050.52,
+    "margin_ratio_pct": 0,
+    "notional_leverage": 0,
+    "cross_leverage_cap": 1.5,
+    "liq_distance_pct": null,
+    "eth_szi": 0,
+    "entry_px": 0,
+    "unrealized_pnl": 0,
+    "liquidation_px": null,
+    "mark_px": 1465.4,
+    "annual_funding_pct": 10.95,
+    "funding_24h_usd": 0.0878
+  },
+  "grid": {
+    "coin": "ETH",
+    "anchor_px": 1465.3,
+    "active_rung_offset": 0,
+    "band_lower": 1398.7355,
+    "band_upper": 1531.8645,
+    "base_step_pct": 1.01,
+    "buy_step_pct": 1.01,
+    "sell_step_pct": 1.01,
+    "trend_bias": "NEUTRAL",
+    "annual_vol_pct": 92.77,
+    "atr_4h_pct": 1.84,
+    "max_leverage": 1.5,
+    "max_drawdown_pct": 6,
+    "peak_equity_usd": 1050.52,
+    "drawdown_pct": 0,
+    "open_buy_orders": 4,
+    "open_sell_orders": 4,
+    "fills_24h": 14,
+    "realized_pnl_24h_usd": -2.3842,
+    "maker_fees_24h_usd": 1.2022,
+    "status_note": "网格正常运行",
+    "orders": [
+      {
+        "side": "A",
+        "px": 1531.9,
+        "sz": 0.1681
+      },
+      {
+        "side": "A",
+        "px": 1513.4,
+        "sz": 0.1701
+      },
+      {
+        "side": "A",
+        "px": 1496.2,
+        "sz": 0.1721
+      },
+      {
+        "side": "A",
+        "px": 1480.2,
+        "sz": 0.174
+      },
+      {
+        "side": "B",
+        "px": 1398.7,
+        "sz": 0.1841
+      },
+      {
+        "side": "B",
+        "px": 1417.2,
+        "sz": 0.1817
+      },
+      {
+        "side": "B",
+        "px": 1434.4,
+        "sz": 0.1795
+      },
+      {
+        "side": "B",
+        "px": 1450.4,
+        "sz": 0.1775
+      }
+    ]
+  },
+  "delta": {
+    "delta_eth": 0,
+    "delta_usd": 0
+  }
+}
+
+### [2B] Hyperliquid 实时接口核验
+{
+  "address": "0x5e916C9B12694dA2098cD4F1dd7A97318Dd07cF3",
+  "abstraction": "unifiedAccount",
+  "isUnified": true,
+  "accountValue": "1050.515918",
+  "perpAccountValue": "415.958916",
+  "spotUsdcTotal": "1050.515918",
+  "totalMarginUsed": "0.0",
+  "withdrawable": "634.557002",
+  "ethPosition": null,
+  "btcPosition": null,
+  "positions": {
+    "ETH": null,
+    "BTC": null
+  }
+}
+
+### [3/4] 全量 bot.log 关键事件自动提炼 (扫描全部历史行)
+- 保证金预警次数 (MARGIN_USAGE_ALERT): 662
+- 其余警告汇总: [3x] [WARNING] Hyperliquid 状态读取第 1 次失败，正在重试: (502, '<html>\r\n<head><title>502 Bad Gateway</title></h | [3x] [WARNING] 🔁 主 RPC 异常 (hyperliquid 状态连续读取失败: (502, '<html>\r\n<head><title>502 bad gateway</titl | [1x] [WARNING] Hyperliquid 状态读取第 1 次失败，正在重试: (502, '<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Tran | [1x] [WARNING] ⚠️ 切换备用 RPC 后重试巡检仍失败: {'code': -16401, 'message': "Method 'eth_call' is available for  | [1x] [WARNING] Hyperliquid 状态读取第 1 次失败，正在重试: (504, '<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Tran | [1x] [WARNING] ⚠️ 切换备用 RPC 后重试巡检仍失败: Hyperliquid 状态连续读取失败: (504, '<!DOCTYPE HTML PUBLIC "-//W3C//DTD 
+- 净值关键节点 (样本=15610):
+  * 首条: 2026-12-04 11:47:50,908 [INFO] [巡检] 总资产=$99.20 (净盈亏 -1.15 / -1.15%) | LP=0.0122 ETH + 20.55 USDC (InRange=True, 区间=[$1438, $1758]) | HL空单=-0.0119 ETH (净值=$20.11, 保证金=47.2%) | 偏差=-0.0003 ETH ($0.55)
+  * 最低: 2026-12-04 13:07:27,841 [INFO] [巡检] 总资产=$99.17 (净盈亏 -1.18 / -1.18%) | LP=0.0141 ETH + 17.58 USDC (InRange=True, 区间=[$1438, $1758]) | HL空单=-0.0119 ETH (净值=$20.38, 保证金=46.0%) | 偏差=-0.0022 ETH ($3.50)
+  * 最高: 2026-12-10 17:38:12,126 [INFO] [巡检] 总资产=$1743.43 (净盈亏 +176.65 / +11.27%) | LP=0.3667 ETH + 609.68 USDC (InRange=True, 区间=[$1253, $1662]) | HL空单=-0.3670 ETH (净值=$556.16, 保证金=32.1%) | 偏差=+0.0003 ETH ($0.45, 阈值=$108.69)
+  * 最新: 2026-12-11 17:01:32,650 [INFO] [巡检] 总资产=$1567.09 (净盈亏 +0.31 / +0.02%) | LP=0.4072 ETH + 551.06 USDC (InRange=True, 区间=[$1253, $1662]) | HL空单=-0.3670 ETH (净值=$385.49, 保证金=45.6%) | 偏差=-0.0402 ETH ($57.77, 阈值=$107.93)
+- 最近报错/异常 (最多25条):
+  Traceback (most recent call last):
+  2026-12-10 17:32:52,075 [ERROR] 主循环发生异常: 请在 .env 中填入有效的 ETH_USDC_NFT_ID（或先运行 python3 allocate.py 自动建仓）
+  Traceback (most recent call last):
+  2026-12-10 17:33:22,076 [ERROR] 主循环发生异常: 请在 .env 中填入有效的 ETH_USDC_NFT_ID（或先运行 python3 allocate.py 自动建仓）
+  Traceback (most recent call last):
+  2026-12-10 17:33:52,077 [ERROR] 主循环发生异常: 请在 .env 中填入有效的 ETH_USDC_NFT_ID（或先运行 python3 allocate.py 自动建仓）
+  Traceback (most recent call last):
+  2026-12-12 16:03:30,295 [ERROR] 主循环发生异常: Hyperliquid 状态连续读取失败: (502, '<html>\r\n<head><title>502 Bad Gateway</title></head>\r\n<body>\r\n<center><h1>502 Bad Gateway</h1></center>\r\n<hr><center>nginx/1.30.6</center>\r\n</body>\r\n</html>\r\n')
+  Traceback (most recent call last):
+  2026-12-12 16:04:38,292 [ERROR] 主循环发生异常: Hyperliquid 状态连续读取失败: (502, '<html>\r\n<head><title>502 Bad Gateway</title></head>\r\n<body>\r\n<center><h1>502 Bad Gateway</h1></center>\r\n<hr><center>nginx/1.30.6</center>\r\n</body>\r\n</html>\r\n')
+  Traceback (most recent call last):
+  2026-12-12 17:04:02,606 [ERROR] 主循环发生异常: 请在 .env 中填入有效的 ETH_USDC_NFT_ID（或先运行 python3 allocate.py 自动建仓）
+  Traceback (most recent call last):
+  2026-12-12 17:04:33,382 [ERROR] 主循环发生异常: 请在 .env 中填入有效的 ETH_USDC_NFT_ID（或先运行 python3 allocate.py 自动建仓）
+  Traceback (most recent call last):
+  2026-12-12 17:05:03,383 [ERROR] 主循环发生异常: 请在 .env 中填入有效的 ETH_USDC_NFT_ID（或先运行 python3 allocate.py 自动建仓）
+  Traceback (most recent call last):
+  2026-12-12 17:05:33,383 [ERROR] 主循环发生异常: 请在 .env 中填入有效的 ETH_USDC_NFT_ID（或先运行 python3 allocate.py 自动建仓）
+  Traceback (most recent call last):
+  2026-12-12 17:06:03,384 [ERROR] 主循环发生异常: 请在 .env 中填入有效的 ETH_USDC_NFT_ID（或先运行 python3 allocate.py 自动建仓）
+  Traceback (most recent call last):
+  2026-12-12 17:06:33,385 [ERROR] 主循环发生异常: 请在 .env 中填入有效的 ETH_USDC_NFT_ID（或先运行 python3 allocate.py 自动建仓）
+  Traceback (most recent call last):
+  2026-12-12 17:07:03,386 [ERROR] 主循环发生异常: 请在 .env 中填入有效的 ETH_USDC_NFT_ID（或先运行 python3 allocate.py 自动建仓）
+  Traceback (most recent call last):
+- 关键实盘操作事件 (最多60条，按时间正序):
+  2026-12-10 16:53:42,514 [INFO] 运行模式: 实盘真实资金 (DRY_RUN=false)
+     0. 自动护盘预留 (按总资金自适应 $25.00 (总资产=$749)): Gas 补齐 $0.00 + 钱包追保备用金 $25.00 USDC
+  2026-12-10 17:01:50,367 [INFO] 运行模式: 实盘真实资金 (DRY_RUN=false)
+     0. 自动护盘预留 (按总资金自适应 $25.00 (总资产=$517)): Gas 补齐 $0.00 + 钱包追保备用金 $25.00 USDC
+  2026-12-10 17:06:53,690 [INFO] 🔄 执行模式 3：【一键重新开始（安全清仓 + 重建新仓: lp_hedge）】
+  2026-12-10 17:06:58,135 [INFO] 运行模式: 实盘真实资金 (DRY_RUN=false)
+     0. 自动护盘预留 (按总资金自适应 $39.24 (总资产=$1570)): Gas 补齐 $0.00 + 钱包追保备用金 $39.24 USDC
+  2026-12-10 17:10:56,666 [INFO] 💱 Swap 完成: 收到 332835180244173240 最小单位代币 (0x82aF49447D8a07e3bd95BD0d56f35241523fBab1)
+  2026-12-10 17:10:58,886 [INFO] 🎉 成功铸造 Uniswap V3 LP NFT! Token ID = 5801792
+  2026-12-10 17:10:59,034 [INFO] 💾 已记录初始总本金 INITIAL_CAPITAL_USD=1569.71 到 .env (钱包已额外预留 ~$39 USDC + Gas)
+  2026-12-10 17:11:00,692 [INFO] ✅ Hyperliquid 初始空单对冲结果: {'status': 'ok', 'response': {'type': 'order', 'data': {'statuses': [{'filled': {'totalSz': '0.3328', 'avgPx': '1455.4', 'oid': 631151319751}}]}}}
+  2026-12-10 17:11:04,910 [ERROR] 🚨 [黑天鹅全自动避险触发] 原因: MARGIN_CRITICAL (100.0% >= 78%)
+  2026-12-10 17:11:10,410 [INFO] 💱 Swap 完成: 收到 482283717 最小单位代币 (0xaf88d065e77c8cC2239327C5EDb3A432268e5831)
+  2026-12-10 17:14:35,239 [INFO] 🔄 执行模式 3：【一键重新开始（安全清仓 + 重建新仓: lp_hedge）】
+  2026-12-10 17:14:39,370 [INFO] 运行模式: 实盘真实资金 (DRY_RUN=false)
+     0. 自动护盘预留 (按总资金自适应 $39.20 (总资产=$1568)): Gas 补齐 $0.00 + 钱包追保备用金 $39.20 USDC
+  2026-12-10 17:14:45,099 [INFO] 💱 Swap 完成: 收到 332950139088446945 最小单位代币 (0x82aF49447D8a07e3bd95BD0d56f35241523fBab1)
+  2026-12-10 17:14:47,377 [INFO] 🎉 成功铸造 Uniswap V3 LP NFT! Token ID = 5801793
+  2026-12-10 17:14:47,541 [INFO] 💾 已记录初始总本金 INITIAL_CAPITAL_USD=1567.80 到 .env (钱包已额外预留 ~$39 USDC + Gas)
+  2026-12-10 17:14:49,066 [INFO] ✅ Hyperliquid 初始空单对冲结果: {'status': 'ok', 'response': {'type': 'order', 'data': {'statuses': [{'filled': {'totalSz': '0.3329', 'avgPx': '1455.8', 'oid': 631153846515}}]}}}
+  2026-12-10 17:14:52,803 [ERROR] 🚨 [黑天鹅全自动避险触发] 原因: MARGIN_CRITICAL (100.0% >= 78%)
+  2026-12-10 17:14:57,703 [INFO] 💱 Swap 完成: 收到 484489695 最小单位代币 (0xaf88d065e77c8cC2239327C5EDb3A432268e5831)
+  2026-12-10 17:34:06,256 [INFO] 🔄 执行模式 3：【一键重新开始（安全清仓 + 重建新仓: lp_hedge）】
+  2026-12-10 17:34:11,439 [INFO] 运行模式: 实盘真实资金 (DRY_RUN=false)
+     0. 自动护盘预留 (按总资金自适应 $39.17 (总资产=$1567)): Gas 补齐 $0.00 + 钱包追保备用金 $39.17 USDC
+  2026-12-10 17:34:13,451 [INFO] 💱 Swap 完成: 收到 331420105497249296 最小单位代币 (0x82aF49447D8a07e3bd95BD0d56f35241523fBab1)
+  2026-12-10 17:34:15,931 [INFO] 🎉 成功铸造 Uniswap V3 LP NFT! Token ID = 5801806
+  2026-12-10 17:34:16,074 [INFO] 💾 已记录初始总本金 INITIAL_CAPITAL_USD=1566.78 到 .env (钱包已额外预留 ~$39 USDC + Gas)
+  2026-12-10 17:34:17,584 [INFO] ✅ Hyperliquid 初始空单对冲结果: {'status': 'ok', 'response': {'type': 'order', 'data': {'statuses': [{'filled': {'totalSz': '0.3314', 'avgPx': '1457.4', 'oid': 631166432713}}]}}}
+  2026-12-10 17:38:01,625 [INFO] 💱 Swap 完成: 收到 33924520382755571 最小单位代币 (0x82aF49447D8a07e3bd95BD0d56f35241523fBab1)
+  2026-12-10 17:38:03,850 [INFO] ℹ️ 本次补投/合并为内部存量资金重分配，维持初始本金基准 INITIAL_CAPITAL_USD=$1566.78 不变
+  2026-12-11 17:08:18,884 [INFO] 🚀 执行模式 4：【一键全面部署并重启 (WBTC_ETH · standard + 杠铃 20.0% SOL 5x)】
+  2026-12-11 17:08:26,639 [INFO] 💱 Swap 完成: 收到 586814820 最小单位代币 (0xaf88d065e77c8cC2239327C5EDb3A432268e5831)
+  2026-12-11 17:08:27,983 [INFO] 运行模式: 实盘真实资金 (DRY_RUN=false)
+     0. 自动护盘预留 (按总资金自适应 $39.16 (总资产=$1566)): Gas 补齐 $0.00 + 钱包追保备用金 $39.16 USDC
+  2026-12-11 17:08:51,448 [INFO] 💱 Swap 完成: 收到 868459 最小单位代币 (0x2f2a2543B76A4166549F7aaB2e75Bef0aefC5B0f)
+  2026-12-11 17:08:53,158 [INFO] 💱 Swap 完成: 收到 297311198061227591 最小单位代币 (0x82aF49447D8a07e3bd95BD0d56f35241523fBab1)
+  2026-12-11 17:08:55,425 [INFO] 🎉 成功铸造 Uniswap V3 LP NFT! Token ID = 5802502
+  2026-12-11 17:08:55,583 [INFO] 💾 已记录初始总本金 INITIAL_CAPITAL_USD=1566.28 到 .env (钱包已额外预留 ~$39 USDC + Gas)
+  2026-12-11 17:08:57,198 [INFO] ✅ Hyperliquid BTC 初始空单对冲结果: {'status': 'ok', 'response': {'type': 'order', 'data': {'statuses': [{'filled': {'totalSz': '0.00868', 'avgPx': '46440.0', 'oid': 632234595948}}]}}}
+  2026-12-11 17:08:58,799 [INFO] ✅ Hyperliquid ETH 初始空单对冲结果: {'status': 'ok', 'response': {'type': 'order', 'data': {'statuses': [{'filled': {'totalSz': '0.2973', 'avgPx': '1438.0', 'oid': 632234619236}}]}}}
+  2026-12-11 18:35:01,414 [INFO] ⚡ 发送真实订单 [IOC_FALLBACK · ETH]: 买入平空 (Reduce) 0.0151 ETH (~$21.97), 限价=$1472.5 (滑点上限 1.20%)
+  2026-12-12 07:20:15,571 [INFO] 🚀 执行模式 4：【一键全面部署并重启 (WBTC_ETH · standard + 100%现金牛)】
+  2026-12-12 07:20:24,579 [INFO] 💱 Swap 完成: 收到 379947776 最小单位代币 (0xaf88d065e77c8cC2239327C5EDb3A432268e5831)
+  2026-12-12 07:20:26,211 [INFO] 💱 Swap 完成: 收到 457328536 最小单位代币 (0xaf88d065e77c8cC2239327C5EDb3A432268e5831)
+  2026-12-12 07:20:27,932 [INFO] 运行模式: 实盘真实资金 (DRY_RUN=false)
+     0. 自动护盘预留 (按总资金自适应 $38.72 (总资产=$1549)): Gas 补齐 $0.00 + 钱包追保备用金 $38.72 USDC
+  2026-12-12 07:24:12,537 [INFO] 💱 Swap 完成: 收到 1057313 最小单位代币 (0x2f2a2543B76A4166549F7aaB2e75Bef0aefC5B0f)
+  2026-12-12 07:24:14,122 [INFO] 💱 Swap 完成: 收到 367208465506514913 最小单位代币 (0x82aF49447D8a07e3bd95BD0d56f35241523fBab1)
+  2026-12-12 07:24:16,397 [INFO] 🎉 成功铸造 Uniswap V3 LP NFT! Token ID = 5802898
+  2026-12-12 07:24:16,579 [INFO] 💾 已记录初始总本金 INITIAL_CAPITAL_USD=1548.84 到 .env (钱包已额外预留 ~$39 USDC + Gas)
+  2026-12-12 07:24:18,118 [INFO] ✅ Hyperliquid BTC 初始空单对冲结果: {'status': 'ok', 'response': {'type': 'order', 'data': {'statuses': [{'filled': {'totalSz': '0.01057', 'avgPx': '46840.0', 'oid': 632874228731}}]}}}
+  2026-12-12 07:24:19,779 [INFO] ✅ Hyperliquid ETH 初始空单对冲结果: {'status': 'ok', 'response': {'type': 'order', 'data': {'statuses': [{'filled': {'totalSz': '0.3671', 'avgPx': '1445.2', 'oid': 632874240564}}]}}}
+  2026-12-12 08:25:05,895 [INFO] ⚡ 发送真实订单 [IOC_FALLBACK · ETH]: 卖出加空 (Short) 0.021 ETH (~$30.54), 限价=$1446.8 (滑点上限 0.50%)
+  2026-12-12 13:11:33,881 [INFO] ⚡ 发送真实订单 [IOC_FALLBACK · BTC]: 买入平空 (Reduce) 0.00064 BTC (~$30.48), 限价=$48192.0 (滑点上限 1.20%)
+  2026-12-12 13:12:07,449 [INFO] ⚡ 发送真实订单 [IOC_FALLBACK · ETH]: 卖出加空 (Short) 0.0209 ETH (~$30.49), 限价=$1451.7 (滑点上限 0.50%)
+  2026-12-12 16:53:47,676 [INFO] 🚀 执行模式 1：【一键智能建仓 / 启动守护 (hl_grid)】
+  2026-12-12 16:53:57,726 [INFO] 💱 Swap 完成: 收到 469458305 最小单位代币 (0xaf88d065e77c8cC2239327C5EDb3A432268e5831)
+  2026-12-12 16:53:59,353 [INFO] 💱 Swap 完成: 收到 568822982 最小单位代币 (0xaf88d065e77c8cC2239327C5EDb3A432268e5831)
+  2026-12-12 17:07:24,646 [INFO] 🚀 执行模式 1：【一键智能建仓 / 启动守护 (hl_grid)】
+
+### [4/4] 最新原始 bot.log 流水 (倒序：最新在最前)
+2026-12-12 17:08:42,968 [INFO] [网格巡检 · ETH] 总资产=$1544.88 (净盈亏 -3.96 / -0.26%) | 现价=$1465.40 锚点=$1465.30 [1398.7, 1531.9] | 持仓=+0.0000 ETH (杠杆 0.00x, 回撤 0.00%/6.0%) | 24h成交=14笔 (已实现 -2.38, 趋势=NEUTRAL)
+2026-12-12 17:08:22,468 [INFO] [网格巡检 · ETH] 总资产=$1544.88 (净盈亏 -3.96 / -0.26%) | 现价=$1465.40 锚点=$1465.30 [1398.7, 1531.9] | 持仓=+0.0000 ETH (杠杆 0.00x, 回撤 0.00%/6.0%) | 24h成交=14笔 (已实现 -2.38, 趋势=NEUTRAL)
+2026-12-12 17:08:01,983 [INFO] [网格巡检 · ETH] 总资产=$1544.88 (净盈亏 -3.96 / -0.26%) | 现价=$1465.78 锚点=$1465.30 [1398.7, 1531.9] | 持仓=+0.0000 ETH (杠杆 0.00x, 回撤 0.00%/6.0%) | 24h成交=14笔 (已实现 -2.38, 趋势=NEUTRAL)
+2026-12-12 17:07:41,354 [INFO] [网格巡检 · ETH] 总资产=$1544.88 (净盈亏 -3.96 / -0.26%) | 现价=$1465.40 锚点=$1465.30 [1398.7, 1531.9] | 持仓=+0.0000 ETH (杠杆 0.00x, 回撤 0.00%/6.0%) | 24h成交=14笔 (已实现 -2.38, 趋势=NEUTRAL)
+2026-12-12 17:07:36,965 [INFO] 🎉 纯 Maker 动态波动网格部署与 24h 守护已全部完成！
+2026-12-12 17:07:36,965 [INFO] ✅ 24 小时守护机器人 (grid_bot.py) 已在后台运行并固化。
+2026-12-12 17:07:36,610 [INFO] 🚀 注册并启动 PM2 守护进程 hedged-lp-bot (grid_bot.py)...
+2026-12-12 17:07:36,459 [INFO] [网格巡检 · ETH] 总资产=$1544.88 (净盈亏 -3.96 / -0.26%) | 现价=$1465.30 锚点=$1465.30 [1398.7, 1531.9] | 持仓=+0.0000 ETH (杠杆 0.00x, 回撤 0.00%/6.0%) | 24h成交=14笔 (已实现 -2.38, 趋势=NEUTRAL)
+2026-12-12 17:07:36,276 [INFO] [网格挂单 · ETH] 保留=0 | 撤单=0/0 | 新挂ALO=8/8 | 档位=+0
+2026-12-12 17:07:27,732 [INFO] 💼 网格三层资金配置: 总资产≈$1544.88 -> 保留 Arbitrum 安全垫 $494.36 USDC (+Gas $7.48), 目标 Hyperliquid 网格资金 $1050.52 (本次需跨链 $0.00)
+2026-12-12 17:07:27,428 [INFO] ℹ️ Hyperliquid 当前无 ETH 永续持仓，跳过平仓。
+2026-12-12 17:07:24,997 [INFO] ⏸️ 已暂停 24 小时守护进程 (hedged-lp-bot)，防止操作冲突。
+2026-12-12 17:07:24,646 [INFO] ==========================================================
+2026-12-12 17:07:24,646 [INFO] 🚀 执行模式 1：【一键智能建仓 / 启动守护 (hl_grid)】
+2026-12-12 17:07:24,646 [INFO] ==========================================================
+ValueError: 请在 .env 中填入有效的 ETH_USDC_NFT_ID（或先运行 python3 allocate.py 自动建仓）
+    raise ValueError("请在 .env 中填入有效的 ETH_USDC_NFT_ID（或先运行 python3 allocate.py 自动建仓）")
+  File "/root/WenWenDe/bot.py", line 1523, in run_once
+    self.run_once()
+  File "/root/WenWenDe/bot.py", line 2522, in loop
+Traceback (most recent call last):
+2026-12-12 17:07:03,386 [ERROR] 主循环发生异常: 请在 .env 中填入有效的 ETH_USDC_NFT_ID（或先运行 python3 allocate.py 自动建仓）
+ValueError: 请在 .env 中填入有效的 ETH_USDC_NFT_ID（或先运行 python3 allocate.py 自动建仓）
+    raise ValueError("请在 .env 中填入有效的 ETH_USDC_NFT_ID（或先运行 python3 allocate.py 自动建仓）")
+  File "/root/WenWenDe/bot.py", line 1523, in run_once
+    self.run_once()
+  File "/root/WenWenDe/bot.py", line 2522, in loop
+Traceback (most recent call last):
+2026-12-12 17:06:33,385 [ERROR] 主循环发生异常: 请在 .env 中填入有效的 ETH_USDC_NFT_ID（或先运行 python3 allocate.py 自动建仓）
+ValueError: 请在 .env 中填入有效的 ETH_USDC_NFT_ID（或先运行 python3 allocate.py 自动建仓）
+    raise ValueError("请在 .env 中填入有效的 ETH_USDC_NFT_ID（或先运行 python3 allocate.py 自动建仓）")
+  File "/root/WenWenDe/bot.py", line 1523, in run_once
+    self.run_once()
+  File "/root/WenWenDe/bot.py", line 2522, in loop
+Traceback (most recent call last):
+2026-12-12 17:06:03,384 [ERROR] 主循环发生异常: 请在 .env 中填入有效的 ETH_USDC_NFT_ID（或先运行 python3 allocate.py 自动建仓）
+ValueError: 请在 .env 中填入有效的 ETH_USDC_NFT_ID（或先运行 python3 allocate.py 自动建仓）
+    raise ValueError("请在 .env 中填入有效的 ETH_USDC_NFT_ID（或先运行 python3 allocate.py 自动建仓）")
+  File "/root/WenWenDe/bot.py", line 1523, in run_once
+    self.run_once()
+  File "/root/WenWenDe/bot.py", line 2522, in loop
+Traceback (most recent call last):
+2026-12-12 17:05:33,383 [ERROR] 主循环发生异常: 请在 .env 中填入有效的 ETH_USDC_NFT_ID（或先运行 python3 allocate.py 自动建仓）
+ValueError: 请在 .env 中填入有效的 ETH_USDC_NFT_ID（或先运行 python3 allocate.py 自动建仓）
+    raise ValueError("请在 .env 中填入有效的 ETH_USDC_NFT_ID（或先运行 python3 allocate.py 自动建仓）")
+  File "/root/WenWenDe/bot.py", line 1523, in run_once
+    self.run_once()
+  File "/root/WenWenDe/bot.py", line 2522, in loop
+Traceback (most recent call last):
+2026-12-12 17:05:03,383 [ERROR] 主循环发生异常: 请在 .env 中填入有效的 ETH_USDC_NFT_ID（或先运行 python3 allocate.py 自动建仓）
+ValueError: 请在 .env 中填入有效的 ETH_USDC_NFT_ID（或先运行 python3 allocate.py 自动建仓）
+    raise ValueError("请在 .env 中填入有效的 ETH_USDC_NFT_ID（或先运行 python3 allocate.py 自动建仓）")
+  File "/root/WenWenDe/bot.py", line 1523, in run_once
+    self.run_once()
+  File "/root/WenWenDe/bot.py", line 2522, in loop
+Traceback (most recent call last):
+2026-12-12 17:04:33,382 [ERROR] 主循环发生异常: 请在 .env 中填入有效的 ETH_USDC_NFT_ID（或先运行 python3 allocate.py 自动建仓）
+ValueError: 请在 .env 中填入有效的 ETH_USDC_NFT_ID（或先运行 python3 allocate.py 自动建仓）
+    raise ValueError("请在 .env 中填入有效的 ETH_USDC_NFT_ID（或先运行 python3 allocate.py 自动建仓）")
+  File "/root/WenWenDe/bot.py", line 1523, in run_once
+    self.run_once()
+  File "/root/WenWenDe/bot.py", line 2522, in loop
+Traceback (most recent call last):
+2026-12-12 17:04:02,606 [ERROR] 主循环发生异常: 请在 .env 中填入有效的 ETH_USDC_NFT_ID（或先运行 python3 allocate.py 自动建仓）
+2026-12-12 17:04:01,741 [INFO] ℹ️ HL_AGENT_PRIVATE_KEY 未单独指定，使用统一主私钥执行 Hyperliquid 对冲下单
+2026-12-12 17:04:01,247 [INFO] ℹ️ HL_MAIN_ADDRESS 未单独指定，自动使用 Arbitrum 钱包地址: 0x5e916C9B12694dA2098cD4F1dd7A97318Dd07cF3
+2026-12-12 17:04:01,244 [INFO] 🌐 已连接 Arbitrum One RPC: https://arb-mainnet.g.alchemy.com (可用备用节点池 4 个)
+2026-12-12 17:03:41,484 [INFO] [网格巡检 · HYPE] 总资产=$1544.88 (净盈亏 -3.96 / -0.26%) | 现价=$60.04 锚点=$59.95 [56.3, 63.6] | 持仓=+0.0000 HYPE (杠杆 0.00x, 回撤 0.00%/6.0%) | 24h成交=0笔 (已实现 +0.00, 趋势=NEUTRAL)
+2026-12-12 17:03:20,708 [INFO] [网格巡检 · HYPE] 总资产=$1544.88 (净盈亏 -3.96 / -0.26%) | 现价=$60.03 锚点=$59.95 [56.3, 63.6] | 持仓=+0.0000 HYPE (杠杆 0.00x, 回撤 0.00%/6.0%) | 24h成交=0笔 (已实现 +0.00, 趋势=NEUTRAL)
+2026-12-12 17:03:00,188 [INFO] [网格巡检 · HYPE] 总资产=$1544.88 (净盈亏 -3.96 / -0.26%) | 现价=$60.00 锚点=$59.95 [56.3, 63.6] | 持仓=+0.0000 HYPE (杠杆 0.00x, 回撤 0.00%/6.0%) | 24h成交=0笔 (已实现 +0.00, 趋势=NEUTRAL)
+2026-12-12 17:02:39,608 [INFO] [网格巡检 · HYPE] 总资产=$1544.88 (净盈亏 -3.96 / -0.26%) | 现价=$59.99 锚点=$59.95 [56.3, 63.6] | 持仓=+0.0000 HYPE (杠杆 0.00x, 回撤 0.00%/6.0%) | 24h成交=0笔 (已实现 +0.00, 趋势=NEUTRAL)
+2026-12-12 17:02:18,915 [INFO] [网格巡检 · HYPE] 总资产=$1544.88 (净盈亏 -3.96 / -0.26%) | 现价=$59.98 锚点=$59.95 [56.3, 63.6] | 持仓=+0.0000 HYPE (杠杆 0.00x, 回撤 0.00%/6.0%) | 24h成交=0笔 (已实现 +0.00, 趋势=NEUTRAL)
+2026-12-12 17:01:58,440 [INFO] [网格巡检 · HYPE] 总资产=$1544.88 (净盈亏 -3.96 / -0.26%) | 现价=$60.01 锚点=$59.95 [56.3, 63.6] | 持仓=+0.0000 HYPE (杠杆 0.00x, 回撤 0.00%/6.0%) | 24h成交=0笔 (已实现 +0.00, 趋势=NEUTRAL)
+2026-12-12 17:01:37,910 [INFO] [网格巡检 · HYPE] 总资产=$1544.88 (净盈亏 -3.96 / -0.26%) | 现价=$59.97 锚点=$59.95 [56.3, 63.6] | 持仓=+0.0000 HYPE (杠杆 0.00x, 回撤 0.00%/6.0%) | 24h成交=0笔 (已实现 +0.00, 趋势=NEUTRAL)
+2026-12-12 17:01:17,148 [INFO] [网格巡检 · HYPE] 总资产=$1544.88 (净盈亏 -3.96 / -0.26%) | 现价=$60.02 锚点=$59.95 [56.3, 63.6] | 持仓=+0.0000 HYPE (杠杆 0.00x, 回撤 0.00%/6.0%) | 24h成交=0笔 (已实现 +0.00, 趋势=NEUTRAL)
+2026-12-12 17:00:56,624 [INFO] [网格巡检 · HYPE] 总资产=$1544.88 (净盈亏 -3.96 / -0.26%) | 现价=$59.97 锚点=$59.95 [56.3, 63.6] | 持仓=+0.0000 HYPE (杠杆 0.00x, 回撤 0.00%/6.0%) | 24h成交=0笔 (已实现 +0.00, 趋势=NEUTRAL)
+2026-12-12 17:00:36,137 [INFO] [网格巡检 · HYPE] 总资产=$1544.88 (净盈亏 -3.96 / -0.26%) | 现价=$59.98 锚点=$59.95 [56.3, 63.6] | 持仓=+0.0000 HYPE (杠杆 0.00x, 回撤 0.00%/6.0%) | 24h成交=0笔 (已实现 +0.00, 趋势=NEUTRAL)
+2026-12-12 17:00:15,285 [INFO] [网格巡检 · HYPE] 总资产=$1544.88 (净盈亏 -3.96 / -0.26%) | 现价=$59.96 锚点=$59.95 [56.3, 63.6] | 持仓=+0.0000 HYPE (杠杆 0.00x, 回撤 0.00%/6.0%) | 24h成交=0笔 (已实现 +0.00, 趋势=NEUTRAL)
+2026-12-12 16:59:54,679 [INFO] [网格巡检 · HYPE] 总资产=$1544.88 (净盈亏 -3.96 / -0.26%) | 现价=$59.95 锚点=$59.95 [56.3, 63.6] | 持仓=+0.0000 HYPE (杠杆 0.00x, 回撤 0.00%/6.0%) | 24h成交=0笔 (已实现 +0.00, 趋势=NEUTRAL)
+2026-12-12 16:59:34,126 [INFO] [网格巡检 · HYPE] 总资产=$1544.88 (净盈亏 -3.96 / -0.26%) | 现价=$59.95 锚点=$59.95 [56.3, 63.6] | 持仓=+0.0000 HYPE (杠杆 0.00x, 回撤 0.00%/6.0%) | 24h成交=0笔 (已实现 +0.00, 趋势=NEUTRAL)
+2026-12-12 16:59:13,642 [INFO] [网格巡检 · HYPE] 总资产=$1544.88 (净盈亏 -3.96 / -0.26%) | 现价=$59.95 锚点=$59.95 [56.3, 63.6] | 持仓=+0.0000 HYPE (杠杆 0.00x, 回撤 0.00%/6.0%) | 24h成交=0笔 (已实现 +0.00, 趋势=NEUTRAL)
+2026-12-12 16:58:53,200 [INFO] [网格巡检 · HYPE] 总资产=$1544.88 (净盈亏 -3.96 / -0.26%) | 现价=$59.96 锚点=$59.95 [56.3, 63.6] | 持仓=+0.0000 HYPE (杠杆 0.00x, 回撤 0.00%/6.0%) | 24h成交=0笔 (已实现 +0.00, 趋势=NEUTRAL)
+2026-12-12 16:58:32,701 [INFO] [网格巡检 · HYPE] 总资产=$1544.88 (净盈亏 -3.96 / -0.26%) | 现价=$59.94 锚点=$59.95 [56.3, 63.6] | 持仓=+0.0000 HYPE (杠杆 0.00x, 回撤 0.00%/6.0%) | 24h成交=0笔 (已实现 +0.00, 趋势=NEUTRAL)
+2026-12-12 16:58:12,069 [INFO] [网格巡检 · HYPE] 总资产=$1544.88 (净盈亏 -3.96 / -0.26%) | 现价=$59.91 锚点=$59.95 [56.3, 63.6] | 持仓=+0.0000 HYPE (杠杆 0.00x, 回撤 0.00%/6.0%) | 24h成交=0笔 (已实现 +0.00, 趋势=NEUTRAL)
+2026-12-12 16:57:51,532 [INFO] [网格巡检 · HYPE] 总资产=$1544.88 (净盈亏 -3.96 / -0.26%) | 现价=$59.90 锚点=$59.95 [56.3, 63.6] | 持仓=+0.0000 HYPE (杠杆 0.00x, 回撤 0.00%/6.0%) | 24h成交=0笔 (已实现 +0.00, 趋势=NEUTRAL)
+2026-12-12 16:57:30,974 [INFO] [网格巡检 · HYPE] 总资产=$1544.88 (净盈亏 -3.96 / -0.26%) | 现价=$59.89 锚点=$59.95 [56.3, 63.6] | 持仓=+0.0000 HYPE (杠杆 0.00x, 回撤 0.00%/6.0%) | 24h成交=0笔 (已实现 +0.00, 趋势=NEUTRAL)
+2026-12-12 16:57:10,215 [INFO] [网格巡检 · HYPE] 总资产=$1544.88 (净盈亏 -3.96 / -0.26%) | 现价=$59.89 锚点=$59.95 [56.3, 63.6] | 持仓=+0.0000 HYPE (杠杆 0.00x, 回撤 0.00%/6.0%) | 24h成交=0笔 (已实现 +0.00, 趋势=NEUTRAL)
+2026-12-12 16:56:49,594 [INFO] [网格巡检 · HYPE] 总资产=$1544.88 (净盈亏 -3.96 / -0.26%) | 现价=$59.91 锚点=$59.95 [56.3, 63.6] | 持仓=+0.0000 HYPE (杠杆 0.00x, 回撤 0.00%/6.0%) | 24h成交=0笔 (已实现 +0.00, 趋势=NEUTRAL)
+2026-12-12 16:56:29,075 [INFO] [网格巡检 · HYPE] 总资产=$1544.88 (净盈亏 -3.96 / -0.26%) | 现价=$59.90 锚点=$59.95 [56.3, 63.6] | 持仓=+0.0000 HYPE (杠杆 0.00x, 回撤 0.00%/6.0%) | 24h成交=0笔 (已实现 +0.00, 趋势=NEUTRAL)
+2026-12-12 16:56:08,397 [INFO] [网格巡检 · HYPE] 总资产=$1544.88 (净盈亏 -3.96 / -0.26%) | 现价=$59.90 锚点=$59.95 [56.3, 63.6] | 持仓=+0.0000 HYPE (杠杆 0.00x, 回撤 0.00%/6.0%) | 24h成交=0笔 (已实现 +0.00, 趋势=NEUTRAL)
+2026-12-12 16:55:47,887 [INFO] [网格巡检 · HYPE] 总资产=$1544.88 (净盈亏 -3.96 / -0.26%) | 现价=$59.89 锚点=$59.95 [56.3, 63.6] | 持仓=+0.0000 HYPE (杠杆 0.00x, 回撤 0.00%/6.0%) | 24h成交=0笔 (已实现 +0.00, 趋势=NEUTRAL)
+2026-12-12 16:55:27,189 [INFO] [网格巡检 · HYPE] 总资产=$1544.88 (净盈亏 -3.96 / -0.26%) | 现价=$59.89 锚点=$59.95 [56.3, 63.6] | 持仓=+0.0000 HYPE (杠杆 0.00x, 回撤 0.00%/6.0%) | 24h成交=0笔 (已实现 +0.00, 趋势=NEUTRAL)
+2026-12-12 16:55:06,469 [INFO] [网格巡检 · HYPE] 总资产=$1544.88 (净盈亏 -3.96 / -0.26%) | 现价=$59.95 锚点=$59.95 [56.3, 63.6] | 持仓=+0.0000 HYPE (杠杆 0.00x, 回撤 0.00%/6.0%) | 24h成交=0笔 (已实现 +0.00, 趋势=NEUTRAL)
+2026-12-12 16:54:45,868 [INFO] [网格巡检 · HYPE] 总资产=$1544.88 (净盈亏 -3.96 / -0.26%) | 现价=$59.97 锚点=$59.95 [56.3, 63.6] | 持仓=+0.0000 HYPE (杠杆 0.00x, 回撤 0.00%/6.0%) | 24h成交=0笔 (已实现 +0.00, 趋势=NEUTRAL)
+2026-12-12 16:54:25,335 [INFO] [网格巡检 · HYPE] 总资产=$1544.88 (净盈亏 -3.96 / -0.26%) | 现价=$59.95 锚点=$59.95 [56.3, 63.6] | 持仓=+0.0000 HYPE (杠杆 0.00x, 回撤 0.00%/6.0%) | 24h成交=0笔 (已实现 +0.00, 趋势=NEUTRAL)
+2026-12-12 16:54:21,090 [INFO] 🎉 纯 Maker 动态波动网格部署与 24h 守护已全部完成！
+2026-12-12 16:54:21,090 [INFO] ✅ 24 小时守护机器人 (grid_bot.py) 已在后台运行并固化。
+2026-12-12 16:54:20,708 [INFO] 🚀 注册并启动 PM2 守护进程 hedged-lp-bot (grid_bot.py)...
+2026-12-12 16:54:20,549 [INFO] [网格巡检 · HYPE] 总资产=$1544.88 (净盈亏 -3.96 / -0.26%) | 现价=$59.95 锚点=$59.95 [56.3, 63.6] | 持仓=+0.0000 HYPE (杠杆 0.00x, 回撤 0.00%/6.0%) | 24h成交=0笔 (已实现 +0.00, 趋势=NEUTRAL)
+2026-12-12 16:54:20,366 [INFO] [网格挂单 · HYPE] 保留=0 | 撤单=0/0 | 新挂ALO=8/8 | 档位=+0
+2026-12-12 16:54:11,805 [INFO] ✅ Hyperliquid 网格保证金划转已到账。
+2026-12-12 16:54:01,463 [INFO] ✅ 交易确认成功 (区块 #532623943)
+2026-12-12 16:54:01,454 [INFO] ⛓️ 交易已广播: 0x[REDACTED_HEX64]，等待链上确认...
+2026-12-12 16:54:00,772 [INFO] 💸 正在向 Hyperliquid 官方跨链桥 (0x2Df1c51E09aECF9cacB7bc98cB1742757f163dF7) 转入 582.64 USDC...
+2026-12-12 16:54:00,754 [INFO] 🌉 正在将 Arbitrum 超出安全垫的 $582.64 USDC 跨链划转至 Hyperliquid 网格保证金账户...
+2026-12-12 16:54:00,754 [INFO] 💼 网格三层资金配置: 总资产≈$1544.88 -> 保留 Arbitrum 安全垫 $494.36 USDC (+Gas $7.47), 目标 Hyperliquid 网格资金 $1050.52 (本次需跨链 $582.64)
+2026-12-12 16:53:59,353 [INFO] 💱 Swap 完成: 收到 568822982 最小单位代币 (0xaf88d065e77c8cC2239327C5EDb3A432268e5831)
+2026-12-12 16:53:59,321 [INFO] ✅ 交易确认成功 (区块 #532623936)
+2026-12-12 16:53:59,312 [INFO] ⛓️ 交易已广播: 0x[REDACTED_HEX64]，等待链上确认...
+2026-12-12 16:53:58,740 [INFO] ✅ 交易确认成功 (区块 #532623934)
+2026-12-12 16:53:58,624 [INFO] ⛓️ 交易已广播: 0x[REDACTED_HEX64]，等待链上确认...
+2026-12-12 16:53:57,865 [INFO] 🔓 授权代币 0x82aF49447D8a07e3bd95BD0d56f35241523fBab1 给合约 0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45...
+2026-12-12 16:53:57,759 [INFO] 🔄 正在将 0.389579 WETH 兑换为安全 USDC...
+2026-12-12 16:53:57,726 [INFO] 💱 Swap 完成: 收到 469458305 最小单位代币 (0xaf88d065e77c8cC2239327C5EDb3A432268e5831)
+2026-12-12 16:53:57,691 [INFO] ✅ 交易确认成功 (区块 #532623931)
+2026-12-12 16:53:57,682 [INFO] ⛓️ 交易已广播: 0x[REDACTED_HEX64]，等待链上确认...
+2026-12-12 16:53:56,933 [INFO] ✅ 交易确认成功 (区块 #532623928)
+2026-12-12 16:53:56,925 [INFO] ⛓️ 交易已广播: 0x[REDACTED_HEX64]，等待链上确认...
+2026-12-12 16:53:56,187 [INFO] 🔓 授权代币 0x2f2a2543B76A4166549F7aaB2e75Bef0aefC5B0f 给合约 0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45...
+2026-12-12 16:53:56,034 [INFO] 🔄 正在将 0.009887 WBTC 兑换为安全 USDC...
+2026-12-12 16:53:55,934 [INFO] ✅ 交易确认成功 (区块 #532623924)
+2026-12-12 16:53:55,925 [INFO] ⛓️ 交易已广播: 0x[REDACTED_HEX64]，等待链上确认...
+2026-12-12 16:53:55,185 [INFO] 💰 正在领取 LP #5802898 全部本金与累计手续费...
+2026-12-12 16:53:55,185 [INFO] ✅ 交易确认成功 (区块 #532623921)
+2026-12-12 16:53:55,177 [INFO] ⛓️ 交易已广播: 0x[REDACTED_HEX64]，等待链上确认...
+2026-12-12 16:53:54,542 [INFO] 📤 正在从 LP #5802898 撤出 100% 流动性 (liquidity=25003692930811)...
+2026-12-12 16:53:54,386 [INFO] ℹ️ Hyperliquid 当前无 HYPE 永续持仓，跳过平仓。
+2026-12-12 16:53:54,091 [INFO] ℹ️ Hyperliquid 当前无 SOL 永续持仓，跳过平仓。
+2026-12-12 16:53:53,666 [INFO] ✅ Hyperliquid 平仓响应: {'status': 'ok', 'response': {'type': 'order', 'data': {'statuses': [{'filled': {'totalSz': '0.00929', 'avgPx': '47527.0', 'oid': 633066665643}}]}}}
+2026-12-12 16:53:52,881 [INFO] ⚡ 正在市价级滑点平掉 Hyperliquid BTC 仓位: 0.00929 BTC (限价=$47906.0, 滑点 0.8%)...
+2026-12-12 16:53:52,619 [INFO] ✅ Hyperliquid 平仓响应: {'status': 'ok', 'response': {'type': 'order', 'data': {'statuses': [{'filled': {'totalSz': '0.409', 'avgPx': '1461.7', 'oid': 633066659199}}]}}}
+2026-12-12 16:53:51,844 [INFO] ⚡ 正在市价级滑点平掉 Hyperliquid ETH 仓位: 0.409 ETH (限价=$1473.2, 滑点 0.8%)...
+2026-12-12 16:53:50,684 [INFO] 🔄 检测到旧 Uniswap V3 LP 仍在持仓，先安全平空并撤出全部 LP 换回 USDC，再统一转入 Hyperliquid 网格...
+2026-12-12 16:53:48,137 [INFO] ⏸️ 已暂停 24 小时守护进程 (hedged-lp-bot)，防止操作冲突。
+2026-12-12 16:53:47,676 [INFO] ==========================================================
+2026-12-12 16:53:47,676 [INFO] 🚀 执行模式 1：【一键智能建仓 / 启动守护 (hl_grid)】
+2026-12-12 16:53:47,676 [INFO] ==========================================================
+2026-12-12 16:53:19,718 [INFO] 🛡️ [震荡防锯齿缓冲] 反向震荡防锯齿缓冲中 (偏差 $56.86 < 反向门槛 $75.68) | 偏差=$56.86 (本次执行门槛=$75.68)
+2026-12-12 16:53:19,718 [INFO] [巡检 · WBTC / WETH 0.05%] 总资产=$1546.40 (净盈亏 -2.44 / -0.16%) | LP=0.00989 BTC + 0.3895 ETH (InRange=True, 区间=[30.779, 34.050] BTC/ETH) | HL空单=-0.00929 BTC / -0.4090 ETH (净值=$468.75, 保证金=44.3%) | 偏差=-0.00060 BTC / +0.0195 ETH ($56.86, 阈值=$52.19)
+2026-12-12 16:52:48,802 [INFO] 🛡️ [震荡防锯齿缓冲] 反向震荡防锯齿缓冲中 (偏差 $56.84 < 反向门槛 $75.66) | 偏差=$56.84 (本次执行门槛=$75.66)
+2026-12-12 16:52:48,801 [INFO] [巡检 · WBTC / WETH 0.05%] 总资产=$1546.40 (净盈亏 -2.44 / -0.16%) | LP=0.00989 BTC + 0.3895 ETH (InRange=True, 区间=[30.779, 34.050] BTC/ETH) | HL空单=-0.00929 BTC / -0.4090 ETH (净值=$469.00, 保证金=44.3%) | 偏差=-0.00060 BTC / +0.0195 ETH ($56.84, 阈值=$52.18)
+2026-12-12 16:52:18,017 [INFO] 🛡️ [震荡防锯齿缓冲] 反向震荡防锯齿缓冲中 (偏差 $56.84 < 反向门槛 $75.66) | 偏差=$56.84 (本次执行门槛=$75.66)
+2026-12-12 16:52:17,737 [INFO] [巡检 · WBTC / WETH 0.05%] 总资产=$1546.40 (净盈亏 -2.44 / -0.16%) | LP=0.00989 BTC + 0.3895 ETH (InRange=True, 区间=[30.779, 34.050] BTC/ETH) | HL空单=-0.00929 BTC / -0.4090 ETH (净值=$469.07, 保证金=44.3%) | 偏差=-0.00060 BTC / +0.0195 ETH ($56.84, 阈值=$52.18)
+2026-12-12 16:51:47,172 [INFO] 🛡️ [震荡防锯齿缓冲] 反向震荡防锯齿缓冲中 (偏差 $56.84 < 反向门槛 $75.66) | 偏差=$56.84 (本次执行门槛=$75.66)
+2026-12-12 16:51:47,171 [INFO] [巡检 · WBTC / WETH 0.05%] 总资产=$1546.40 (净盈亏 -2.44 / -0.16%) | LP=0.00989 BTC + 0.3895 ETH (InRange=True, 区间=[30.779, 34.050] BTC/ETH) | HL空单=-0.00929 BTC / -0.4090 ETH (净值=$469.01, 保证金=44.3%) | 偏差=-0.00060 BTC / +0.0195 ETH ($56.84, 阈值=$52.18)
+2026-12-12 16:51:16,512 [INFO] 🛡️ [震荡防锯齿缓冲] 反向震荡防锯齿缓冲中 (偏差 $56.83 < 反向门槛 $75.65) | 偏差=$56.83 (本次执行门槛=$75.65)
+2026-12-12 16:51:16,511 [INFO] [巡检 · WBTC / WETH 0.05%] 总资产=$1546.40 (净盈亏 -2.44 / -0.16%) | LP=0.00989 BTC + 0.3895 ETH (InRange=True, 区间=[30.779, 34.050] BTC/ETH) | HL空单=-0.00929 BTC / -0.4090 ETH (净值=$469.30, 保证金=44.3%) | 偏差=-0.00060 BTC / +0.0195 ETH ($56.83, 阈值=$52.17)
+2026-12-12 16:50:45,658 [INFO] 🛡️ [震荡防锯齿缓冲] 反向震荡防锯齿缓冲中 (偏差 $56.81 < 反向门槛 $75.63) | 偏差=$56.81 (本次执行门槛=$75.63)
+2026-12-12 16:50:45,657 [INFO] [巡检 · WBTC / WETH 0.05%] 总资产=$1546.41 (净盈亏 -2.43 / -0.16%) | LP=0.00989 BTC + 0.3895 ETH (InRange=True, 区间=[30.779, 34.050] BTC/ETH) | HL空单=-0.00929 BTC / -0.4090 ETH (净值=$469.53, 保证金=44.2%) | 偏差=-0.00060 BTC / +0.0195 ETH ($56.81, 阈值=$52.16)
+2026-12-12 16:50:15,020 [INFO] 🛡️ [震荡防锯齿缓冲] 反向震荡防锯齿缓冲中 (偏差 $56.80 < 反向门槛 $75.62) | 偏差=$56.80 (本次执行门槛=$75.62)
+2026-12-12 16:50:15,019 [INFO] [巡检 · WBTC / WETH 0.05%] 总资产=$1546.40 (净盈亏 -2.44 / -0.16%) | LP=0.00989 BTC + 0.3895 ETH (InRange=True, 区间=[30.779, 34.050] BTC/ETH) | HL空单=-0.00929 BTC / -0.4090 ETH (净值=$469.71, 保证金=44.2%) | 偏差=-0.00060 BTC / +0.0195 ETH ($56.80, 阈值=$52.15)
+2026-12-12 16:49:44,463 [INFO] 🛡️ [震荡防锯齿缓冲] 反向震荡防锯齿缓冲中 (偏差 $56.80 < 反向门槛 $75.60) | 偏差=$56.80 (本次执行门槛=$75.60)
+2026-12-12 16:49:44,462 [INFO] [巡检 · WBTC / WETH 0.05%] 总资产=$1546.40 (净盈亏 -2.44 / -0.16%) | LP=0.00989 BTC + 0.3895 ETH (InRange=True, 区间=[30.779, 34.050] BTC/ETH) | HL空单=-0.00929 BTC / -0.4090 ETH (净值=$469.86, 保证金=44.2%) | 偏差=-0.00060 BTC / +0.0195 ETH ($56.80, 阈值=$52.14)
+2026-12-12 16:49:13,762 [INFO] 🛡️ [震荡防锯齿缓冲] 反向震荡防锯齿缓冲中 (偏差 $56.81 < 反向门槛 $75.62) | 偏差=$56.81 (本次执行门槛=$75.62)
+2026-12-12 16:49:13,762 [INFO] [巡检 · WBTC / WETH 0.05%] 总资产=$1546.41 (净盈亏 -2.43 / -0.16%) | LP=0.00989 BTC + 0.3895 ETH (InRange=True, 区间=[30.779, 34.050] BTC/ETH) | HL空单=-0.00929 BTC / -0.4090 ETH (净值=$469.65, 保证金=44.2%) | 偏差=-0.00060 BTC / +0.0195 ETH ($56.81, 阈值=$52.15)
+2026-12-12 16:48:42,940 [INFO] 🛡️ [震荡防锯齿缓冲] 反向震荡防锯齿缓冲中 (偏差 $56.83 < 反向门槛 $75.65) | 偏差=$56.83 (本次执行门槛=$75.65)
+2026-12-12 16:48:42,939 [INFO] [巡检 · WBTC / WETH 0.05%] 总资产=$1546.46 (净盈亏 -2.38 / -0.15%) | LP=0.00989 BTC + 0.3895 ETH (InRange=True, 区间=[30.779, 34.050] BTC/ETH) | HL空单=-0.00929 BTC / -0.4090 ETH (净值=$469.30, 保证金=44.3%) | 偏差=-0.00060 BTC / +0.0195 ETH ($56.83, 阈值=$52.17)
+2026-12-12 16:48:12,251 [INFO] 🛡️ [震荡防锯齿缓冲] 反向震荡防锯齿缓冲中 (偏差 $56.84 < 反向门槛 $75.66) | 偏差=$56.84 (本次执行门槛=$75.66)
+2026-12-12 16:48:12,250 [INFO] [巡检 · WBTC / WETH 0.05%] 总资产=$1546.40 (净盈亏 -2.44 / -0.16%) | LP=0.00989 BTC + 0.3895 ETH (InRange=True, 区间=[30.779, 34.050] BTC/ETH) | HL空单=-0.00929 BTC / -0.4090 ETH (净值=$469.12, 保证金=44.3%) | 偏差=-0.00060 BTC / +0.0195 ETH ($56.84, 阈值=$52.18)
+2026-12-12 16:47:41,637 [INFO] 🛡️ [震荡防锯齿缓冲] 反向震荡防锯齿缓冲中 (偏差 $56.85 < 反向门槛 $75.68) | 偏差=$56.85 (本次执行门槛=$75.68)
+... [已自动截取最新 160/21969 行，保证单文件 <= 41.0 KB；如需更早原始流水可在前台按分片下载]
