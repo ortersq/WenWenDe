@@ -71,6 +71,20 @@ const SAFE_ENV_KEYS = [
   'BARBELL_STOP_ATR',
   'BARBELL_TRAIL_ATR',
   'BARBELL_MAX_LOSS_PCT',
+  'STRATEGY_MODE',
+  'GRID_COIN',
+  'GRID_SECONDARY_COIN',
+  'GRID_PRIMARY_ALLOC_PCT',
+  'GRID_LEVELS',
+  'GRID_STEP_PCT',
+  'GRID_MAX_LEVERAGE',
+  'GRID_MAX_DRAWDOWN_PCT',
+  'GRID_BREAKOUT_CONFIRM_SECONDS',
+  'GRID_POLL_SECONDS',
+  'GRID_ARB_RESERVE_USD',
+  'GRID_INNER_DENSE',
+  'GRID_TRAILING_LOCK',
+  'GRID_AUTO_RESUME',
 ] as const;
 
 const SECRET_PRESENCE_KEYS = [
@@ -157,6 +171,8 @@ export interface LogSummaryResult {
 const TIMESTAMP_RE = /^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})/;
 const PATROL_RE =
   /^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),\d+ \[INFO\] \[巡检\] 总资产=\$([\d.]+) \(净盈亏 ([+-][\d.]+) \/ ([+-][\d.]+%)\).*\| HL空单=([-\d.]+) ETH \(净值=\$([\d.]+), 保证金=([\d.]+)%\)/;
+const GRID_PATROL_RE =
+  /^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),\d+ \[INFO\] \[网格巡检[^\]]*\] 总资产=\$([\d.]+) \(净盈亏 ([+-]?[\d.]+) \/ ([+-]?[\d.]+%)\)/;
 
 export function summarizeBotLogLines(rawLines: readonly string[]): LogSummaryResult {
   const lines = rawLines.map((l) => redactPotentialSecrets(l.trimEnd())).filter((l) => l.trim().length > 0);
@@ -218,12 +234,20 @@ export function summarizeBotLogLines(rawLines: readonly string[]): LogSummaryRes
       line.includes('INITIAL_CAPITAL') ||
       line.includes('执行模式') ||
       line.includes('DRY_RUN=') ||
-      line.includes('Swap 完成')
+      line.includes('Swap 完成') ||
+      line.includes('[网格成交') ||
+      line.includes('动态追踪锁盈') ||
+      line.includes('异动预止损') ||
+      line.includes('破网风控') ||
+      line.includes('重锚网格') ||
+      line.includes('组合触发峰值回撤硬止损') ||
+      line.includes('网格闲置自动归集') ||
+      line.includes('网格已满足冷静期')
     ) {
       keyEvents.push(line);
     }
 
-    const pMatch = PATROL_RE.exec(line);
+    const pMatch = PATROL_RE.exec(line) || GRID_PATROL_RE.exec(line);
     if (pMatch) {
       const total = Number(pMatch[2]);
       if (Number.isFinite(total)) {

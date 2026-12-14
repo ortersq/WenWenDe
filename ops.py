@@ -983,6 +983,8 @@ def _deploy_hl_grid() -> None:
     info: Info = ctx["info"]
     hl_main_addr: str = ctx["hl_main_addr"]
     grid_coin = (os.getenv("GRID_COIN", "ETH").strip() or "ETH").upper()
+    sec_raw = (os.getenv("GRID_SECONDARY_COIN", "PAXG").strip() or "PAXG").upper()
+    secondary_coin = sec_raw if sec_raw in ("ETH", "BTC", "HYPE", "SOL", "PAXG") and sec_raw != grid_coin else ""
 
     eth_id = int(os.getenv("ETH_USDC_NFT_ID", "0") or "0")
     stable_id = int(os.getenv("USDC_USDT_NFT_ID", "0") or "0")
@@ -1004,7 +1006,7 @@ def _deploy_hl_grid() -> None:
         arb_account = ctx["arb_account"]
         info = ctx["info"]
     else:
-        # 切换网格币种（如 HYPE -> ETH）或重启网格时，清理全币种遗留挂单与残余持仓，防止旧挂单锁死保证金
+        # 切换网格币种（如 HYPE -> ETH+PAXG）或重启网格时，清理全币种遗留挂单与残余持仓，防止旧挂单锁死保证金
         try:
             open_orders = info.open_orders(hl_main_addr) or []
             for o in open_orders:
@@ -1021,6 +1023,8 @@ def _deploy_hl_grid() -> None:
             logger.warning(f"⚠️ 清理历史挂单提示: {cancel_err}")
 
         stale_coins = {grid_coin}
+        if secondary_coin:
+            stale_coins.add(secondary_coin)
         try:
             user_st = info.user_state(hl_main_addr)
             for p in user_st.get("assetPositions", []):
@@ -1033,6 +1037,22 @@ def _deploy_hl_grid() -> None:
 
         for sym in sorted(stale_coins):
             _close_hl_coin_position(ctx, sym, slippage=0.01)
+
+    if not dry_run and os.path.exists("bot_state.json"):
+        try:
+            import json
+            with open("bot_state.json", "r", encoding="utf-8") as bf:
+                old_st = json.load(bf)
+            old_mode = str(old_st.get("strategy_mode") or "")
+            old_grid = old_st.get("grid") or {}
+            old_pri = str(old_grid.get("coin") or "").upper()
+            old_sec = str(old_grid.get("secondary_coin") or "").upper()
+            target_sec = secondary_coin or ""
+            if old_mode != "hl_grid" or old_pri != grid_coin or old_sec != target_sec:
+                os.remove("bot_state.json")
+                logger.info("🧹 检测到策略模式或网格币种切换，已重置旧状态快照与净值峰值锚点。")
+        except Exception:
+            pass
 
     usdc_raw, usdc_dec = get_erc20_balance(w3, ARB_USDC, arb_account.address)
     arb_usdc = usdc_raw / (10 ** usdc_dec)
@@ -1049,12 +1069,12 @@ def _deploy_hl_grid() -> None:
 
     hl_now_val = get_hl_combined_account_state(info, hl_main_addr)["account_val"]
     total_grid_cap_est = hl_now_val + arb_usdc
-    reserve_cfg = os.getenv("GRID_ARB_RESERVE_USD", "auto").strip() or "auto"
+    reserve_cfg = os.getenv("GRID_ARB_RESERVE_USD", "lean").strip() or "lean"
     split = compute_grid_capital_split(total_capital_usd=total_grid_cap_est, reserve_cfg=reserve_cfg)
     reserve_arb = split["arb_reserve_usd"]
     bridge_amt = round(max(0.0, arb_usdc - reserve_arb), 2)
     logger.info(
-        f"💼 网格三层资金配置: 总资产≈${total_grid_cap_est:.2f} -> 保留 Arbitrum 安全垫 ${reserve_arb:.2f} USDC (+Gas ${gas_usd:.2f}), "
+        f"💼 网格资金配置 ({reserve_cfg}): 总资产≈${total_grid_cap_est:.2f} -> 保留 Arbitrum 安全垫 ${reserve_arb:.2f} USDC (+Gas ${gas_usd:.2f}), "
         f"目标 Hyperliquid 网格资金 ${split['target_hl_usd']:.2f} (本次需跨链 ${bridge_amt:.2f})"
     )
     if bridge_amt >= 10.0 and arb_account.address.lower() == hl_main_addr.lower():
@@ -1079,6 +1099,47 @@ def _deploy_hl_grid() -> None:
         os.environ["INITIAL_CAPITAL_USD"] = f"{init_est:.2f}"
 
     AutonomousMakerGridBot().run_once()
+
+
+def _flatten_all_hl_positions(ctx: Dict[str, Any], slippage: float) -> None:
+    """取消所有 Hyperliquid 未成交挂单并清平主/副币及所有残余永续持仓"""
+    dry_run = ctx["dry_run"]
+    info: Info = ctx["info"]
+    hl_main_addr: str = ctx["hl_main_addr"]
+    grid_coin = (os.getenv("GRID_COIN", "ETH").strip() or "ETH").upper()
+    sec_raw = (os.getenv("GRID_SECONDARY_COIN", "PAXG").strip() or "PAXG").upper()
+
+    try:
+        open_orders = info.open_orders(hl_main_addr) or []
+        for o in open_orders:
+            sym = str(o.get("coin") or "").upper()
+            oid = o.get("oid")
+            if sym and oid:
+                if dry_run:
+                    logger.info(f"[DRY_RUN] 将撤销挂单 {sym} #{oid}")
+                else:
+                    ctx["exchange"].cancel(sym, int(oid))
+    except Exception as cancel_err:
+        logger.warning(f"⚠️ 批量撤单提示: {cancel_err}")
+
+    coins_to_close = {grid_coin}
+    if sec_raw in ("ETH", "BTC", "HYPE", "SOL", "PAXG") and sec_raw != grid_coin:
+        coins_to_close.add(sec_raw)
+    try:
+        user_st = info.user_state(hl_main_addr)
+        for p in user_st.get("assetPositions", []):
+            pos = p.get("position", {})
+            c_name = str(pos.get("coin") or "").upper()
+            if c_name and abs(float(pos.get("szi", 0.0) or 0.0)) > 0:
+                coins_to_close.add(c_name)
+    except Exception:
+        pass
+
+    for sym in sorted(coins_to_close):
+        try:
+            _close_hl_coin_position(ctx, sym, slippage=slippage)
+        except Exception as err:
+            logger.warning(f"⚠️ 清平 {sym} 持仓提示: {err}")
 
 
 def action_deploy() -> None:
@@ -1164,8 +1225,7 @@ def action_emergency() -> None:
     stop_daemon_if_running()
     if strategy_mode == "hl_grid":
         ctx = _build_clients()
-        grid_coin = (os.getenv("GRID_COIN", "ETH").strip() or "ETH").upper()
-        _close_hl_coin_position(ctx, grid_coin, slippage=0.02)
+        _flatten_all_hl_positions(ctx, slippage=0.025)
     summary = unwind_all_to_usdc(emergency=True)
     msg = (
         f"🚨 <b>黑天鹅一键避险平仓完成</b>\n"
@@ -1190,8 +1250,7 @@ def action_restart() -> None:
 
     if strategy_mode == "hl_grid":
         ctx = _build_clients()
-        grid_coin = (os.getenv("GRID_COIN", "ETH").strip() or "ETH").upper()
-        _close_hl_coin_position(ctx, grid_coin, slippage=0.015)
+        _flatten_all_hl_positions(ctx, slippage=0.015)
         if not ctx["dry_run"]:
             update_env_file({"INITIAL_CAPITAL_USD": ""})
             os.environ["INITIAL_CAPITAL_USD"] = ""

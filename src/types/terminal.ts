@@ -1,6 +1,7 @@
 export interface ServerConfigStatus {
   dryRun: boolean;
   pollIntervalSeconds: number;
+  gridPollSeconds?: number;
   hasDashboardPassword?: boolean;
   rpcConfigured: boolean;
   rpcIsEthMainnetError: boolean;
@@ -50,10 +51,16 @@ export interface ServerConfigStatus {
   barbellConfig?: BarbellConfigPayload;
   gridConfig?: {
     coin: string;
+    secondaryCoin: string;
+    primaryAllocPct: number;
+    reserveCfg: string;
     levels: number;
     stepPctCfg: string;
     maxLeverage: number;
     maxDrawdownPct: number;
+    innerDense: boolean;
+    trailingLock: boolean;
+    autoResume: boolean;
   };
 }
 
@@ -106,20 +113,55 @@ export interface FullDeployRestartResponse {
 
 export interface DeployGridPayload {
   coin?: string;
+  secondaryCoin?: string;
+  primaryAllocPct?: number;
+  reserveCfg?: string;
   levels?: number;
+  stepPctCfg?: string;
   maxLeverage?: number;
   maxDrawdownPct?: number;
+  innerDense?: boolean;
+  trailingLock?: boolean;
+  autoResume?: boolean;
+}
+
+export interface GridConfigSummary {
+  coin: string;
+  secondaryCoin: string;
+  primaryAllocPct: number;
+  reserveCfg: string;
+  levels: number;
+  stepPctCfg: string;
+  maxLeverage: number;
+  maxDrawdownPct: number;
+  innerDense: boolean;
+  trailingLock: boolean;
+  autoResume: boolean;
 }
 
 export interface DeployGridResponse {
   task: ActionTaskState;
   message: string;
-  gridConfig: {
-    coin: string;
-    levels: number;
-    maxLeverage: number;
-    maxDrawdownPct: number;
-  };
+  gridConfig: GridConfigSummary;
+}
+
+export interface GridProfileUpdatePayload {
+  secondaryCoin: string;
+  primaryAllocPct: number;
+  reserveCfg: string;
+  levels: number;
+  stepPctCfg: string;
+  maxLeverage: number;
+  maxDrawdownPct: number;
+  innerDense: boolean;
+  trailingLock: boolean;
+  autoResume: boolean;
+}
+
+export interface GridProfileUpdateResponse {
+  ok: boolean;
+  message: string;
+  gridConfig: GridConfigSummary;
 }
 
 export interface GridOrderSummary {
@@ -128,8 +170,46 @@ export interface GridOrderSummary {
   sz: number;
 }
 
+export interface SecondaryGridStatePayload {
+  coin: string;
+  alloc_pct: number;
+  budget_usd: number;
+  mark_px: number;
+  szi: number;
+  entry_px: number;
+  unrealized_pnl: number;
+  anchor_px: number;
+  band_lower: number;
+  band_upper: number;
+  buy_step_pct: number;
+  sell_step_pct: number;
+  trend_bias: string;
+  regime_style?: string;
+  efficiency_ratio?: number;
+  open_buy_orders: number;
+  open_sell_orders: number;
+  fills_24h: number;
+  realized_pnl_24h_usd: number;
+  maker_fees_24h_usd: number;
+  guard?: string;
+  status_note?: string;
+  orders?: GridOrderSummary[];
+}
+
 export interface GridStatePayload {
   coin: string;
+  dual_active?: boolean;
+  secondary_coin?: string | null;
+  ws_connected?: boolean;
+  ws_fill_triggers?: number;
+  inner_dense?: boolean;
+  trailing_profit_lock?: boolean;
+  trailing_lock_count?: number;
+  auto_resume?: boolean;
+  dd_throttle_zone?: string;
+  dd_leverage_scale?: number;
+  regime_style?: string;
+  efficiency_ratio?: number;
   anchor_px: number;
   band_lower: number;
   band_upper: number;
@@ -150,6 +230,7 @@ export interface GridStatePayload {
   maker_fees_24h_usd: number;
   status_note?: string;
   orders?: GridOrderSummary[];
+  secondary_grid?: SecondaryGridStatePayload | null;
 }
 
 export interface BarbellStatePayload {
@@ -495,6 +576,8 @@ export interface LiveHlResponse {
   btcAnnualFundingPct?: number;
   ethPosition?: LiveHlPositionLeg | null;
   btcPosition?: LiveHlPositionLeg | null;
+  secondaryCoin?: string | null;
+  secondaryMarkPx?: number | null;
   barbellCoin?: string | null;
   barbellMarkPx?: number | null;
   barbellPosition?: LiveHlPositionLeg | null;

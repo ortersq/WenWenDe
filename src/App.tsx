@@ -9,6 +9,8 @@ import type {
   DeployGridPayload,
   DeployGridResponse,
   FullDeployRestartResponse,
+  GridProfileUpdatePayload,
+  GridProfileUpdateResponse,
   LiveHlResponse,
   LogDiagnosticsReport,
   LpProfileUpdatePayload,
@@ -246,6 +248,11 @@ export default function App() {
     [fetchLogDiagnostics],
   );
 
+  const isGridMode = status?.botState?.strategy_mode === 'hl_grid' || status?.config?.strategyMode === 'hl_grid';
+  const gridPollMs = Math.max(5000, (status?.config?.gridPollSeconds ?? 10) * 1000);
+  const lpPollMs = Math.max(10000, (status?.config?.pollIntervalSeconds ?? 30) * 1000);
+  const pollIntervalMs = isGridMode ? gridPollMs : lpPollMs;
+
   useEffect(() => {
     if (!authToken) return;
     fetchDashboardData();
@@ -253,7 +260,7 @@ export default function App() {
       if (typeof document === 'undefined' || document.visibilityState === 'visible') {
         fetchDashboardData();
       }
-    }, 30000);
+    }, pollIntervalMs);
 
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'visible') {
@@ -266,7 +273,7 @@ export default function App() {
       clearInterval(timer);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
-  }, [authToken, fetchDashboardData]);
+  }, [authToken, fetchDashboardData, pollIntervalMs]);
 
   useEffect(() => {
     if (!authToken) return;
@@ -414,6 +421,35 @@ export default function App() {
     [authToken, fetchDashboardData, handleLogout],
   );
 
+  const handleUpdateGridProfile = useCallback(
+    async (payload: GridProfileUpdatePayload): Promise<GridProfileUpdateResponse> => {
+      if (!authToken) {
+        throw new Error('请先登录后再修改网格风控参数');
+      }
+      const res = await fetch('/api/config/grid-profile', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify(payload),
+      });
+      if (res.status === 401) {
+        handleLogout();
+        throw new Error('登录已过期，请重新登录');
+      }
+      const data = (await res.json().catch(() => null)) as
+        | (GridProfileUpdateResponse & { error?: string })
+        | null;
+      if (!res.ok || !data?.ok) {
+        throw new Error(data?.error || `保存网格参数失败 (${res.status})`);
+      }
+      await fetchDashboardData(undefined, { isManual: true });
+      return data;
+    },
+    [authToken, fetchDashboardData, handleLogout],
+  );
+
   const handleDeployGrid = useCallback(
     async (payload: DeployGridPayload): Promise<DeployGridResponse> => {
       if (!authToken) {
@@ -535,12 +571,19 @@ export default function App() {
             <a href="#overview" className="hover:text-emerald-400 transition-colors whitespace-nowrap shrink-0">
               监控总览
             </a>
+            {isGridMode && (
+              <a href="#grid-monitor" className="hover:text-emerald-400 transition-colors whitespace-nowrap shrink-0">
+                网格矩阵
+              </a>
+            )}
             <a href="#actions" className="hover:text-emerald-400 transition-colors whitespace-nowrap shrink-0">
               策略操作
             </a>
-            <a href="#market-trend" className="hover:text-emerald-400 transition-colors whitespace-nowrap shrink-0">
-              趋势查询
-            </a>
+            {!isGridMode && (
+              <a href="#market-trend" className="hover:text-emerald-400 transition-colors whitespace-nowrap shrink-0">
+                趋势查询
+              </a>
+            )}
             <a href="#pnl" className="hover:text-emerald-400 transition-colors whitespace-nowrap shrink-0">
               盈亏明细
             </a>
@@ -553,7 +596,9 @@ export default function App() {
             type="button"
             onClick={() => {
               fetchDashboardData(customHlAddress.trim() || undefined, { isManual: true });
-              fetchMarketTrend(trendCoin, trendRange);
+              if (!isGridMode) {
+                fetchMarketTrend(trendCoin, trendRange);
+              }
             }}
             disabled={loading}
             className="px-4 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
@@ -581,6 +626,7 @@ export default function App() {
           onTriggerAction={handleTriggerAction}
           onUpdateLpProfile={handleUpdateLpProfile}
           onFullDeployAndRestart={handleFullDeployAndRestart}
+          onUpdateGridProfile={handleUpdateGridProfile}
           onDeployGrid={handleDeployGrid}
           trendCoin={trendCoin}
           trendRange={trendRange}
@@ -607,7 +653,9 @@ export default function App() {
       </main>
 
       <footer className="border-t border-slate-800 py-5 px-4 text-center text-xs text-slate-500">
-        WenWenDe Arbitrum Uniswap V3 &amp; Hyperliquid 私密监控与一键调度终端
+        {isGridMode
+          ? 'WenWenDe Hyperliquid 纯 Maker 动态双币网格与 Arbitrum 资金自动协同终端'
+          : 'WenWenDe Arbitrum Uniswap V3 & Hyperliquid 私密监控与一键调度终端'}
       </footer>
     </div>
   );

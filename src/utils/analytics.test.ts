@@ -134,3 +134,22 @@ test('buildTerminalAnalytics prefers structured bot_history.jsonl and summarizes
   assert.equal(analytics.pnlHistory.length, 2);
   assert.equal(analytics.pnlHistory[1].netPnl, 0.26);
 });
+
+test('analytics parses hl_grid fill events and grid patrol snapshots', () => {
+  const logs = [
+    '2026-12-13 08:00:00,000 [INFO] [网格巡检 · ETH+PAXG] 总资产=$1549.10 (净盈亏 +0.26 / +0.02%) | ETH=$1480.00',
+    '2026-12-13 09:15:00,000 [INFO] 🔔 [网格成交 · ETH] BUY 0.1500 @ $1472.00 | 已实现=+0.0000 | 持仓=+0.1500',
+    '2026-12-13 10:30:00,000 [INFO] 🔔 [网格成交 · ETH] SELL 0.1500 @ $1484.00 | 已实现=+1.7400 | 持仓=+0.0000',
+    '2026-12-13 11:00:00,000 [INFO] [网格巡检 · ETH+PAXG] 总资产=$1551.80 (净盈亏 +2.96 / +0.19%) | ETH=$1484.50',
+  ];
+  const analytics = buildTerminalAnalytics({
+    rawLogLines: logs,
+    historyJsonlLines: [],
+    botState: null,
+    referenceDateYmd: '2026-12-13',
+  });
+  assert.equal(analytics.rebalanceSummary.todayRebalances, 2);
+  assert.equal(analytics.pnlHistory.length, 2);
+  assert.equal(analytics.pnlHistory[1].totalPortfolio, 1551.8);
+  assert.equal(analytics.pnlHistory[1].netPnl, 2.96);
+});

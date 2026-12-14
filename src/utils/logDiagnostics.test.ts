@@ -166,3 +166,24 @@ test('analyzeBackendLogs tracks Maker ALO fills and fee savings vs IOC Taker ord
   assert.ok(Math.abs(report.summary.totalSavedVsTakerUsd - 0.105) < 0.001);
 });
 
+test('analyzeBackendLogs tracks hl_grid patrols and pure Maker grid fills', () => {
+  const report = analyzeBackendLogs({
+    rawLogLines: [
+      '2026-12-13 08:00:00,000 [INFO] [网格巡检 · ETH+PAXG] 总资产=$1548.84 (净盈亏 +0.00 / +0.00%) | ETH=$1480.00',
+      '2026-12-13 09:00:00,000 [INFO] 🔔 [网格成交 · ETH] BUY 0.2000 @ $1470.00 | 已实现=+0.0000 | 持仓=+0.2000',
+      '2026-12-13 10:00:00,000 [INFO] 🔔 [网格成交 · PAXG] SELL 0.1000 @ $2680.00 | 已实现=+1.1000 | 持仓=+0.0000',
+      '2026-12-13 11:00:00,000 [INFO] [网格巡检 · ETH+PAXG] 总资产=$1551.20 (净盈亏 +2.36 / +0.15%) | ETH=$1482.00',
+    ],
+    days: 2,
+    referenceDateYmd: '2026-12-13',
+  });
+
+  assert.equal(report.summary.totalHedgeTrades, 2);
+  assert.equal(report.summary.makerOrderCount, 2);
+  assert.equal(report.summary.makerSharePct, 100);
+  assert.equal(report.summary.periodNetPnlUsd, 2.36);
+  const d13 = report.dailySeries.find((d) => d.date === '2026-12-13');
+  assert.equal(d13?.rebalanceCount, 2);
+  assert.equal(d13?.dailyNetPnlUsd, 2.36);
+});
+

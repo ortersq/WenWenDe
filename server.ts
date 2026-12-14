@@ -481,6 +481,7 @@ async function createServer() {
       config: {
         dryRun: (env.DRY_RUN || 'true').toLowerCase() === 'true',
         pollIntervalSeconds: Number(env.POLL_INTERVAL_SECONDS) || 30,
+        gridPollSeconds: Math.max(5, Number(env.GRID_POLL_SECONDS) || 10),
         hasDashboardPassword: getConfiguredEnvPassword().length > 0,
         rpcConfigured: Boolean(rpcUrl) && !rpcUrl.includes('eth-mainnet'),
         rpcIsEthMainnetError: rpcUrl.includes('eth-mainnet'),
@@ -582,13 +583,29 @@ async function createServer() {
         })(),
         strategyMode: (env.STRATEGY_MODE || 'lp_hedge').trim().toLowerCase() === 'hl_grid' ? 'hl_grid' : 'lp_hedge',
         barbellConfig: readBarbellConfigFromEnv(env),
-        gridConfig: {
-          coin: (env.GRID_COIN || 'ETH').trim().toUpperCase() || 'ETH',
-          levels: Number(env.GRID_LEVELS) || 4,
-          stepPctCfg: (env.GRID_STEP_PCT || 'auto').trim() || 'auto',
-          maxLeverage: Number(env.GRID_MAX_LEVERAGE) || 1.5,
-          maxDrawdownPct: Number(env.GRID_MAX_DRAWDOWN_PCT) || 6.0,
-        },
+        gridConfig: (() => {
+          const priCoin = (env.GRID_COIN || 'ETH').trim().toUpperCase() || 'ETH';
+          const rawSec = (env.GRID_SECONDARY_COIN || 'PAXG').trim().toUpperCase();
+          const secondaryCoin =
+            ['ETH', 'BTC', 'HYPE', 'SOL', 'PAXG'].includes(rawSec) && rawSec !== priCoin ? rawSec : 'NONE';
+          const rawAlloc = Number(env.GRID_PRIMARY_ALLOC_PCT);
+          const primaryAllocPct =
+            Number.isFinite(rawAlloc) && rawAlloc >= 50 && rawAlloc <= 85 ? Math.round(rawAlloc) : 65;
+          const reserveCfg = (env.GRID_ARB_RESERVE_USD || 'lean').trim().toLowerCase() || 'lean';
+          return {
+            coin: priCoin,
+            secondaryCoin,
+            primaryAllocPct,
+            reserveCfg,
+            levels: Number(env.GRID_LEVELS) || 5,
+            stepPctCfg: (env.GRID_STEP_PCT || 'auto').trim() || 'auto',
+            maxLeverage: Number(env.GRID_MAX_LEVERAGE) || 1.5,
+            maxDrawdownPct: Number(env.GRID_MAX_DRAWDOWN_PCT) || 3.5,
+            innerDense: (env.GRID_INNER_DENSE || 'true').trim().toLowerCase() !== 'false',
+            trailingLock: (env.GRID_TRAILING_LOCK || 'true').trim().toLowerCase() !== 'false',
+            autoResume: (env.GRID_AUTO_RESUME || 'true').trim().toLowerCase() !== 'false',
+          };
+        })(),
       },
       botState,
       botStateUpdatedAt,
@@ -909,9 +926,18 @@ async function createServer() {
 
       const equity = computeHlCombinedEquity(userData, spotData, abstraction);
       const lpPoolPair = normalizeLpPoolPair(env.LP_POOL_PAIR);
+      const secGridCoin =
+        strategyMode === 'hl_grid'
+          ? (() => {
+              const s = (env.GRID_SECONDARY_COIN || 'PAXG').trim().toUpperCase();
+              return ['ETH', 'BTC', 'HYPE', 'SOL', 'PAXG'].includes(s) && s !== activeCoin ? s : null;
+            })()
+          : null;
       const hedgeCoins =
         strategyMode === 'hl_grid'
-          ? [activeCoin]
+          ? secGridCoin
+            ? [activeCoin, secGridCoin]
+            : [activeCoin]
           : lpPoolPair === 'WBTC_ETH'
             ? ['BTC', 'ETH']
             : lpPoolPair === 'WBTC_USDC'
@@ -928,6 +954,12 @@ async function createServer() {
       const btcHourlyFunding = Number(btcCtx?.funding || 0);
       const ethPosition = mapHlPos(rawEthPos);
       const btcPosition = mapHlPos(rawBtcPos);
+      const secGridIdx = secGridCoin ? (metaData[0]?.universe?.findIndex((a) => a.name === secGridCoin) ?? -1) : -1;
+      const secGridCtx = secGridIdx >= 0 ? metaData[1]?.[secGridIdx] : undefined;
+      const secGridMarkPx = secGridCtx ? Number(secGridCtx.markPx || 0) : null;
+      const secGridPos = secGridCoin
+        ? mapHlPos(userData.assetPositions?.find((p) => p.position?.coin === secGridCoin)?.position)
+        : null;
 
       const barbellEnabled = (env.BARBELL_ENABLED || 'false').trim().toLowerCase() === 'true';
       const barbellCoin = normalizeBarbellCoin(env.BARBELL_COIN);
@@ -955,12 +987,15 @@ async function createServer() {
         btcAnnualFundingPct: btcHourlyFunding * 24 * 365 * 100,
         ethPosition,
         btcPosition,
+        secondaryCoin: secGridCoin,
+        secondaryMarkPx: secGridMarkPx,
         barbellCoin: barbellEnabled ? barbellCoin : null,
         barbellMarkPx: barbellEnabled ? barbellMarkPx : null,
         barbellPosition,
         positions: {
           ETH: mapHlPos(userData.assetPositions?.find((p) => p.position?.coin === 'ETH')?.position),
           BTC: btcPosition,
+          ...(secGridCoin ? { [secGridCoin]: secGridPos } : {}),
           ...(barbellEnabled && barbellPosition ? { [barbellCoin]: barbellPosition } : {}),
         },
       });
@@ -1483,6 +1518,71 @@ async function createServer() {
     });
   });
 
+  // Authenticated hot-update for Hyperliquid dynamic grid risk parameters (.env hot-reloaded by grid_bot.py)
+  app.post('/api/config/grid-profile', requireAuth, (req, res) => {
+    const envBefore = readEnvSnapshot();
+    const gridCoin = (envBefore.GRID_COIN || 'ETH').trim().toUpperCase() || 'ETH';
+    const rawSec = typeof req.body?.secondaryCoin === 'string' ? req.body.secondaryCoin.trim().toUpperCase() : (envBefore.GRID_SECONDARY_COIN || 'PAXG').trim().toUpperCase();
+    const secondaryCoin =
+      ['ETH', 'BTC', 'HYPE', 'SOL', 'PAXG'].includes(rawSec) && rawSec !== gridCoin ? rawSec : 'NONE';
+    const rawAlloc = Number(req.body?.primaryAllocPct);
+    const primaryAllocPct =
+      Number.isFinite(rawAlloc) && rawAlloc >= 50 && rawAlloc <= 85 ? Math.round(rawAlloc) : 65;
+    const rawReserve = typeof req.body?.reserveCfg === 'string' ? req.body.reserveCfg.trim().toLowerCase() : 'lean';
+    const reserveCfg = rawReserve === 'auto' ? 'auto' : 'lean';
+
+    const rawLevels = Number(req.body?.levels);
+    const levels = Number.isFinite(rawLevels) && rawLevels >= 2 && rawLevels <= 6 ? Math.round(rawLevels) : 5;
+    const rawMaxLev = Number(req.body?.maxLeverage);
+    const maxLeverage = Number.isFinite(rawMaxLev) && rawMaxLev >= 0.5 && rawMaxLev <= 2.0 ? Math.round(rawMaxLev * 10) / 10 : 1.5;
+    const rawDd = Number(req.body?.maxDrawdownPct);
+    const maxDrawdownPct = Number.isFinite(rawDd) && rawDd >= 2.5 && rawDd <= 15.0 ? Math.round(rawDd * 10) / 10 : 3.5;
+    const rawStep = typeof req.body?.stepPctCfg === 'string' ? req.body.stepPctCfg.trim().toLowerCase() : 'auto';
+    let stepPctCfg = 'auto';
+    if (rawStep && rawStep !== 'auto') {
+      const n = Number(rawStep);
+      if (Number.isFinite(n) && n >= 0.0055 && n <= 0.03) {
+        stepPctCfg = String(Number(n.toFixed(4)));
+      }
+    }
+    const innerDense = req.body?.innerDense !== false;
+    const trailingLock = req.body?.trailingLock !== false;
+    const autoResume = req.body?.autoResume !== false;
+
+    writeEnvUpdates({
+      GRID_SECONDARY_COIN: secondaryCoin,
+      GRID_PRIMARY_ALLOC_PCT: String(primaryAllocPct),
+      GRID_ARB_RESERVE_USD: reserveCfg,
+      GRID_LEVELS: String(levels),
+      GRID_STEP_PCT: stepPctCfg,
+      GRID_MAX_LEVERAGE: String(maxLeverage),
+      GRID_MAX_DRAWDOWN_PCT: String(maxDrawdownPct),
+      GRID_INNER_DENSE: innerDense ? 'true' : 'false',
+      GRID_TRAILING_LOCK: trailingLock ? 'true' : 'false',
+      GRID_AUTO_RESUME: autoResume ? 'true' : 'false',
+      GRID_POLL_SECONDS: envBefore.GRID_POLL_SECONDS && Number(envBefore.GRID_POLL_SECONDS) <= 10 ? envBefore.GRID_POLL_SECONDS : '10',
+    });
+
+    const pairDesc = secondaryCoin !== 'NONE' ? `${gridCoin}(${primaryAllocPct}%) + ${secondaryCoin}(${100 - primaryAllocPct}%)` : `${gridCoin} 单币`;
+    res.json({
+      ok: true,
+      message: `已保存机构级网格配置：${pairDesc} · ${levels} 档${innerDense ? '(微格距)' : ''} · 杠杆 ${maxLeverage}x · 硬止损 -${maxDrawdownPct.toFixed(1)}%${trailingLock ? ' · 追踪锁盈' : ''}（grid_bot.py 10s内热生效）`,
+      gridConfig: {
+        coin: gridCoin,
+        secondaryCoin,
+        primaryAllocPct,
+        reserveCfg,
+        levels,
+        stepPctCfg,
+        maxLeverage,
+        maxDrawdownPct,
+        innerDense,
+        trailingLock,
+        autoResume,
+      },
+    });
+  });
+
   // Authenticated switch to Hyperliquid Pure Maker Dynamic Grid (safely unwinds LP & shorts, sets STRATEGY_MODE=hl_grid, and deploys grid_bot.py)
   app.post('/api/actions/deploy-grid', requireAuth, (req, res) => {
     if (currentTask && currentTask.status === 'running') {
@@ -1498,28 +1598,64 @@ async function createServer() {
 
     const rawCoin = typeof req.body?.coin === 'string' ? req.body.coin.trim().toUpperCase() : 'ETH';
     const gridCoin = ['ETH', 'BTC', 'HYPE', 'SOL', 'PAXG'].includes(rawCoin) ? rawCoin : 'ETH';
+    const rawSec = typeof req.body?.secondaryCoin === 'string' ? req.body.secondaryCoin.trim().toUpperCase() : 'PAXG';
+    const secondaryCoin =
+      ['ETH', 'BTC', 'HYPE', 'SOL', 'PAXG'].includes(rawSec) && rawSec !== gridCoin ? rawSec : 'NONE';
+    const rawAlloc = Number(req.body?.primaryAllocPct);
+    const primaryAllocPct =
+      Number.isFinite(rawAlloc) && rawAlloc >= 50 && rawAlloc <= 85 ? Math.round(rawAlloc) : 65;
+    const rawReserve = typeof req.body?.reserveCfg === 'string' ? req.body.reserveCfg.trim().toLowerCase() : 'lean';
+    const reserveCfg = rawReserve === 'auto' ? 'auto' : 'lean';
+
     const rawLevels = Number(req.body?.levels);
-    const levels = Number.isFinite(rawLevels) && rawLevels >= 2 && rawLevels <= 8 ? Math.round(rawLevels) : 4;
+    const levels = Number.isFinite(rawLevels) && rawLevels >= 2 && rawLevels <= 6 ? Math.round(rawLevels) : 5;
     const rawMaxLev = Number(req.body?.maxLeverage);
     const maxLeverage = Number.isFinite(rawMaxLev) && rawMaxLev >= 0.5 && rawMaxLev <= 2.0 ? Math.round(rawMaxLev * 10) / 10 : 1.5;
     const rawDd = Number(req.body?.maxDrawdownPct);
-    const maxDrawdownPct = Number.isFinite(rawDd) && rawDd >= 2.0 && rawDd <= 15.0 ? Math.round(rawDd * 10) / 10 : 6.0;
+    const maxDrawdownPct = Number.isFinite(rawDd) && rawDd >= 2.5 && rawDd <= 15.0 ? Math.round(rawDd * 10) / 10 : 3.5;
+    const rawStep = typeof req.body?.stepPctCfg === 'string' ? req.body.stepPctCfg.trim().toLowerCase() : 'auto';
+    let stepPctCfg = 'auto';
+    if (rawStep && rawStep !== 'auto') {
+      const n = Number(rawStep);
+      if (Number.isFinite(n) && n >= 0.0055 && n <= 0.03) {
+        stepPctCfg = String(Number(n.toFixed(4)));
+      }
+    }
+    const innerDense = req.body?.innerDense !== false;
+    const trailingLock = req.body?.trailingLock !== false;
+    const autoResume = req.body?.autoResume !== false;
 
     writeEnvUpdates({
       STRATEGY_MODE: 'hl_grid',
       GRID_COIN: gridCoin,
+      GRID_SECONDARY_COIN: secondaryCoin,
+      GRID_PRIMARY_ALLOC_PCT: String(primaryAllocPct),
+      GRID_ARB_RESERVE_USD: reserveCfg,
       GRID_LEVELS: String(levels),
+      GRID_STEP_PCT: stepPctCfg,
       GRID_MAX_LEVERAGE: String(maxLeverage),
       GRID_MAX_DRAWDOWN_PCT: String(maxDrawdownPct),
+      GRID_INNER_DENSE: innerDense ? 'true' : 'false',
+      GRID_TRAILING_LOCK: trailingLock ? 'true' : 'false',
+      GRID_AUTO_RESUME: autoResume ? 'true' : 'false',
+      GRID_POLL_SECONDS: '10',
     });
 
+    const pairDesc = secondaryCoin !== 'NONE' ? `${gridCoin}+${secondaryCoin}` : gridCoin;
     spawnOpsTask('deploy', res, {
-      message: `已切换为「Hyperliquid 纯 Maker 动态网格 (${gridCoin})」，正在平掉旧 LP 与空单、安全换回 USDC、充入 Hyperliquid 并启动网格守护进程...`,
+      message: `已切换为「机构级纯 Maker 动态网格 (${pairDesc})」，正在平掉旧单、按 ${reserveCfg === 'lean' ? '94% 高效资金利用率' : '68% 稳健资金比例'} 划转至 Hyperliquid 并启动双保险 WS 守护进程...`,
       gridConfig: {
         coin: gridCoin,
+        secondaryCoin,
+        primaryAllocPct,
+        reserveCfg,
         levels,
+        stepPctCfg,
         maxLeverage,
         maxDrawdownPct,
+        innerDense,
+        trailingLock,
+        autoResume,
       },
     });
   });

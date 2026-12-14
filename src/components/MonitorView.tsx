@@ -17,6 +17,14 @@ import {
 } from 'lucide-react';
 import { reverseLogsForDisplay } from '../utils/diagnostics';
 import { computeCombinedStrategyAllocation } from '../utils/strategyProfiles';
+import {
+  collectLiveHlAssetRows,
+  computeGridCapitalPreview,
+  formatDdThrottleTag,
+  formatGridRegimeTag,
+  resolveActionMeta,
+  resolveGridPairDisplayLabel,
+} from '../utils/gridDisplay';
 import type {
   ActionName,
   ActionTaskState,
@@ -24,6 +32,8 @@ import type {
   DeployGridPayload,
   DeployGridResponse,
   FullDeployRestartResponse,
+  GridProfileUpdatePayload,
+  GridProfileUpdateResponse,
   LiveHlResponse,
   LogDiagnosticsReport,
   LpEfficiencyMode,
@@ -55,6 +65,7 @@ interface MonitorViewProps {
   onTriggerAction: (action: ActionName) => Promise<void>;
   onUpdateLpProfile?: (payload: LpProfileUpdatePayload) => Promise<LpProfileUpdateResponse>;
   onFullDeployAndRestart?: (payload: LpProfileUpdatePayload) => Promise<FullDeployRestartResponse>;
+  onUpdateGridProfile?: (payload: GridProfileUpdatePayload) => Promise<GridProfileUpdateResponse>;
   onDeployGrid?: (payload: DeployGridPayload) => Promise<DeployGridResponse>;
   trendCoin: MarketCoin;
   trendRange: MarketRange;
@@ -117,41 +128,6 @@ function resolvePoolMeta(pair?: string) {
   return LP_POOL_META.ETH_USDC;
 }
 
-const ACTION_META: Record<
-  ActionName,
-  {
-    title: string;
-    subtitle: string;
-    confirmText: string;
-    buttonLabel: string;
-  }
-> = {
-  deploy: {
-    title: '一键执行 · 建仓 / 追加投入',
-    subtitle: '只需转入 USDC 即可全自动完成：自动维护 $5~$10 ETH Gas、按总资金自适应预留追保 USDC（$25~$250），其余资金按目标比例缺口优先建仓/补投、自适应对冲并启动 24h 守护。',
-    confirmText: '确认执行一键建仓 / 追加资金（自动维护 ETH Gas + 自适应追保 USDC）并启动 24 小时守护机器人？',
-    buttonLabel: '一键执行',
-  },
-  emergency: {
-    title: '黑天鹅 / 极端行情一键避险',
-    subtitle: '立即暂停守护机器人，以市场可成交滑点全平 Hyperliquid 全部空单、撤出 Uniswap V3 LP 并将全部代币换回安全 USDC，彻底清零敞口。',
-    confirmText: '高危确认：将立即全平所有合约空单并撤出 LP 全部换回 USDC（同时暂停 24 小时机器人）！确定执行吗？',
-    buttonLabel: '一键避险平仓',
-  },
-  restart: {
-    title: '一键重新开始 · 清仓并重开',
-    subtitle: '先安全撤出全部旧池并平掉旧空单，清空旧 NFT 与旧基线后，按当前钱包 + HL 总资金及最新市价（含已保存的主池配置）重新建仓开单并重启守护。',
-    confirmText: '确认清空全部现有仓位并按当前总资产、最新市价与当前选择的交易对重新建仓开单吗？',
-    buttonLabel: '一键重新开始',
-  },
-  full_deploy_restart: {
-    title: '一键全面部署并重启 (LP_POOL_PAIR + 高收益杠铃)',
-    subtitle: '写入最新 LP 主池、资金压缩比例、下破防线与杠铃突破参数，自动清仓旧头寸与旧基线，按新组合全量分配并启动 24 小时守护。',
-    confirmText: '确认立即写入当前选择的 LP_POOL_PAIR 与杠铃策略参数、清空旧仓位与基线并完成全自动建仓与守护重启？',
-    buttonLabel: '一键全面部署并重启',
-  },
-};
-
 const BARBELL_COIN_OPTIONS: Array<{ coin: BarbellCoin; label: string; desc: string }> = [
   { coin: 'SOL', label: 'SOL', desc: '高弹性主流币 · 突破爆发力强' },
   { coin: 'BTC', label: 'BTC', desc: '趋势稳健 · 流动性最佳' },
@@ -165,6 +141,13 @@ const GRID_COIN_OPTIONS: Array<{ coin: string; label: string; desc: string }> = 
   { coin: 'HYPE', label: 'HYPE 生态高波', desc: 'Hyperliquid 原生币 · 振幅大换手高 · 日成交频繁' },
   { coin: 'BTC', label: 'BTC 蓝筹之王', desc: '最低极端插针 · 强平距离最远 · 稳健低回撤' },
   { coin: 'SOL', label: 'SOL 高弹性', desc: '公链龙头 · 宽幅震荡 · 波动率充足' },
+];
+
+const SECONDARY_GRID_OPTIONS: Array<{ coin: string; label: string; desc: string }> = [
+  { coin: 'PAXG', label: 'PAXG 黄金对冲', desc: '与币圈低相关 · 避险硬资产平滑回撤' },
+  { coin: 'HYPE', label: 'HYPE 高频增收', desc: '强阿尔法震荡 · 放大单日 Maker 成交' },
+  { coin: 'BTC', label: 'BTC 蓝筹稳健', desc: '与 ETH 互补 · 降低单币突发偏离' },
+  { coin: 'NONE', label: '单币专注', desc: '仅运行主币种 · 集中 100% 网格保证金' },
 ];
 
 export function MonitorView({
@@ -184,6 +167,7 @@ export function MonitorView({
   onTriggerAction,
   onUpdateLpProfile,
   onFullDeployAndRestart,
+  onUpdateGridProfile,
   onDeployGrid,
   trendCoin,
   trendRange,
@@ -212,6 +196,7 @@ export function MonitorView({
   const grid = botState?.grid;
   const isGridMode = botState?.strategy_mode === 'hl_grid' || cfg?.strategyMode === 'hl_grid';
   const gridCoin = grid?.coin || cfg?.gridConfig?.coin || 'ETH';
+  const gridPairLabel = resolveGridPairDisplayLabel(gridCoin, grid);
   const hlSummary = liveHl?.configured && !liveHl.error ? liveHl : null;
 
   const activePoolPair = (uni?.pair ?? botState?.lp_pool_pair ?? cfg?.lpPoolPair ?? 'ETH_USDC') as LpPoolPair;
@@ -252,27 +237,89 @@ export function MonitorView({
   const [selectedGridCoin, setSelectedGridCoin] = useState<string>(
     grid?.coin || cfg?.gridConfig?.coin || 'ETH',
   );
+  const [selectedGridSecCoin, setSelectedGridSecCoin] = useState<string>(
+    cfg?.gridConfig?.secondaryCoin || 'PAXG',
+  );
+  const [selectedGridAllocPct, setSelectedGridAllocPct] = useState<number>(
+    cfg?.gridConfig?.primaryAllocPct || 65,
+  );
+  const [selectedGridReserveCfg, setSelectedGridReserveCfg] = useState<'lean' | 'auto'>(
+    cfg?.gridConfig?.reserveCfg === 'auto' ? 'auto' : 'lean',
+  );
   const [selectedGridLevels, setSelectedGridLevels] = useState<number>(
-    cfg?.gridConfig?.levels || 4,
+    cfg?.gridConfig?.levels || 5,
+  );
+  const [selectedGridStepCfg, setSelectedGridStepCfg] = useState<string>(
+    cfg?.gridConfig?.stepPctCfg || 'auto',
   );
   const [selectedGridMaxLev, setSelectedGridMaxLev] = useState<number>(
     cfg?.gridConfig?.maxLeverage || 1.5,
   );
   const [selectedGridMaxDd, setSelectedGridMaxDd] = useState<number>(
-    cfg?.gridConfig?.maxDrawdownPct || 6.0,
+    cfg?.gridConfig?.maxDrawdownPct || 3.5,
   );
+  const [selectedInnerDense, setSelectedInnerDense] = useState<boolean>(
+    cfg?.gridConfig?.innerDense ?? true,
+  );
+  const [selectedTrailingLock, setSelectedTrailingLock] = useState<boolean>(
+    cfg?.gridConfig?.trailingLock ?? true,
+  );
+  const [selectedAutoResume, setSelectedAutoResume] = useState<boolean>(
+    cfg?.gridConfig?.autoResume ?? true,
+  );
+  const [savingGridProfile, setSavingGridProfile] = useState<boolean>(false);
+  const [gridNotice, setGridNotice] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const [pendingDeployGrid, setPendingDeployGrid] = useState<boolean>(false);
+
+  const effectiveSecCoin = selectedGridSecCoin === selectedGridCoin ? 'NONE' : selectedGridSecCoin;
+
+  const handleSaveGridProfile = async () => {
+    if (!onUpdateGridProfile) return;
+    setSavingGridProfile(true);
+    setGridNotice(null);
+    onClearActionError();
+    try {
+      const resp = await onUpdateGridProfile({
+        secondaryCoin: effectiveSecCoin,
+        primaryAllocPct: selectedGridAllocPct,
+        reserveCfg: selectedGridReserveCfg,
+        levels: selectedGridLevels,
+        stepPctCfg: selectedGridStepCfg,
+        maxLeverage: selectedGridMaxLev,
+        maxDrawdownPct: selectedGridMaxDd,
+        innerDense: selectedInnerDense,
+        trailingLock: selectedTrailingLock,
+        autoResume: selectedAutoResume,
+      });
+      setGridNotice({ kind: 'ok', text: resp.message });
+    } catch (err) {
+      setGridNotice({
+        kind: 'err',
+        text: err instanceof Error ? err.message : '保存网格风控参数失败',
+      });
+    } finally {
+      setSavingGridProfile(false);
+    }
+  };
 
   const handleConfirmDeployGrid = async () => {
     if (!onDeployGrid) return;
     setPendingDeployGrid(false);
+    setGridNotice(null);
     onClearActionError();
     try {
       await onDeployGrid({
         coin: selectedGridCoin,
+        secondaryCoin: effectiveSecCoin,
+        primaryAllocPct: selectedGridAllocPct,
+        reserveCfg: selectedGridReserveCfg,
         levels: selectedGridLevels,
+        stepPctCfg: selectedGridStepCfg,
         maxLeverage: selectedGridMaxLev,
         maxDrawdownPct: selectedGridMaxDd,
+        innerDense: selectedInnerDense,
+        trailingLock: selectedTrailingLock,
+        autoResume: selectedAutoResume,
       });
     } catch {
       // error handled in App.tsx
@@ -298,9 +345,16 @@ export function MonitorView({
   ]);
 
   const syncedGridCoin = grid?.coin || cfg?.gridConfig?.coin || 'ETH';
-  const syncedGridLevels = cfg?.gridConfig?.levels || 4;
+  const syncedGridSecCoin = cfg?.gridConfig?.secondaryCoin || 'PAXG';
+  const syncedGridAllocPct = cfg?.gridConfig?.primaryAllocPct || 65;
+  const syncedGridReserveCfg: 'lean' | 'auto' = cfg?.gridConfig?.reserveCfg === 'auto' ? 'auto' : 'lean';
+  const syncedGridLevels = cfg?.gridConfig?.levels || 5;
+  const syncedGridStepCfg = cfg?.gridConfig?.stepPctCfg || 'auto';
   const syncedGridMaxLev = cfg?.gridConfig?.maxLeverage || 1.5;
-  const syncedGridMaxDd = cfg?.gridConfig?.maxDrawdownPct || 6.0;
+  const syncedGridMaxDd = cfg?.gridConfig?.maxDrawdownPct || 3.5;
+  const syncedInnerDense = cfg?.gridConfig?.innerDense ?? true;
+  const syncedTrailingLock = cfg?.gridConfig?.trailingLock ?? true;
+  const syncedAutoResume = cfg?.gridConfig?.autoResume ?? true;
 
   useEffect(() => {
     setActiveStrategyMode(isGridMode ? 'hl_grid' : 'lp_hedge');
@@ -308,10 +362,29 @@ export function MonitorView({
 
   useEffect(() => {
     setSelectedGridCoin(syncedGridCoin);
+    setSelectedGridSecCoin(syncedGridSecCoin);
+    setSelectedGridAllocPct(syncedGridAllocPct);
+    setSelectedGridReserveCfg(syncedGridReserveCfg);
     setSelectedGridLevels(syncedGridLevels);
+    setSelectedGridStepCfg(syncedGridStepCfg);
     setSelectedGridMaxLev(syncedGridMaxLev);
     setSelectedGridMaxDd(syncedGridMaxDd);
-  }, [syncedGridCoin, syncedGridLevels, syncedGridMaxLev, syncedGridMaxDd]);
+    setSelectedInnerDense(syncedInnerDense);
+    setSelectedTrailingLock(syncedTrailingLock);
+    setSelectedAutoResume(syncedAutoResume);
+  }, [
+    syncedGridCoin,
+    syncedGridSecCoin,
+    syncedGridAllocPct,
+    syncedGridReserveCfg,
+    syncedGridLevels,
+    syncedGridStepCfg,
+    syncedGridMaxLev,
+    syncedGridMaxDd,
+    syncedInnerDense,
+    syncedTrailingLock,
+    syncedAutoResume,
+  ]);
 
   const barbellState = botState?.barbell;
   const hlEquity = hlSummary?.accountValue ?? botState?.hyperliquid?.account_val ?? null;
@@ -319,9 +392,14 @@ export function MonitorView({
   const hlBtcLeg = hlSummary?.positions?.BTC ?? hlSummary?.btcPosition ?? null;
   const hlShortEth = hlEthLeg?.szi ?? botState?.hyperliquid?.positions?.ETH?.szi ?? botState?.hyperliquid?.eth_szi ?? null;
   const hlShortBtc = hlBtcLeg?.szi ?? botState?.hyperliquid?.positions?.BTC?.szi ?? botState?.hyperliquid?.btc_szi ?? null;
-  const hlUnrealizedPnl =
-    hlEthLeg || hlBtcLeg
-      ? (hlEthLeg?.unrealizedPnl ?? 0) + (hlBtcLeg?.unrealizedPnl ?? 0) + (hlSummary?.barbellCoin && hlSummary.barbellCoin !== 'ETH' && hlSummary.barbellCoin !== 'BTC' ? (hlSummary.barbellPosition?.unrealizedPnl ?? 0) : 0)
+  const hlUnrealizedPnl = isGridMode
+    ? (botState?.hyperliquid?.unrealized_pnl ?? pnl?.hl_unrealized_pnl_usd ?? (hlEthLeg ? hlEthLeg.unrealizedPnl : null))
+    : hlEthLeg || hlBtcLeg
+      ? (hlEthLeg?.unrealizedPnl ?? 0) +
+        (hlBtcLeg?.unrealizedPnl ?? 0) +
+        (hlSummary?.barbellCoin && hlSummary.barbellCoin !== 'ETH' && hlSummary.barbellCoin !== 'BTC'
+          ? (hlSummary.barbellPosition?.unrealizedPnl ?? 0)
+          : 0)
       : (botState?.hyperliquid?.unrealized_pnl ?? pnl?.hl_unrealized_pnl_usd ?? null);
 
   const lpValUsd = uni?.lp_value_usd ?? null;
@@ -343,6 +421,65 @@ export function MonitorView({
   const netPnlPct =
     pnl?.net_pnl_pct ??
     (netPnlUsd !== null && baselineCap && baselineCap > 0 ? (netPnlUsd / baselineCap) * 100 : null);
+
+  const gridPreview = useMemo(
+    () =>
+      computeGridCapitalPreview({
+        totalPortfolioUsd,
+        reserveCfg: selectedGridReserveCfg,
+        primaryAllocPct: selectedGridAllocPct,
+        secondaryCoin: effectiveSecCoin,
+      }),
+    [totalPortfolioUsd, selectedGridReserveCfg, selectedGridAllocPct, effectiveSecCoin],
+  );
+
+  const actionMetaMap = useMemo(() => {
+    const activeReserveCfg: 'lean' | 'auto' = cfg?.gridConfig?.reserveCfg === 'auto' ? 'auto' : selectedGridReserveCfg;
+    const activePair = gridPairLabel || (effectiveSecCoin !== 'NONE' ? `${gridCoin}+${effectiveSecCoin}` : gridCoin);
+    const estReserve = computeGridCapitalPreview({
+      totalPortfolioUsd,
+      reserveCfg: activeReserveCfg,
+      primaryAllocPct: cfg?.gridConfig?.primaryAllocPct ?? selectedGridAllocPct,
+      secondaryCoin: cfg?.gridConfig?.secondaryCoin ?? effectiveSecCoin,
+    }).estReserveUsd;
+    return {
+      deploy: resolveActionMeta('deploy', {
+        isGridMode,
+        gridPairLabel: activePair,
+        reserveCfg: activeReserveCfg,
+        estimatedReserveUsd: estReserve,
+      }),
+      emergency: resolveActionMeta('emergency', {
+        isGridMode,
+        gridPairLabel: activePair,
+        reserveCfg: activeReserveCfg,
+        estimatedReserveUsd: estReserve,
+      }),
+      restart: resolveActionMeta('restart', {
+        isGridMode,
+        gridPairLabel: activePair,
+        reserveCfg: activeReserveCfg,
+        estimatedReserveUsd: estReserve,
+      }),
+      full_deploy_restart: resolveActionMeta('full_deploy_restart', {
+        isGridMode,
+        gridPairLabel: activePair,
+        reserveCfg: activeReserveCfg,
+        estimatedReserveUsd: estReserve,
+      }),
+    };
+  }, [
+    isGridMode,
+    gridPairLabel,
+    gridCoin,
+    effectiveSecCoin,
+    cfg?.gridConfig?.reserveCfg,
+    cfg?.gridConfig?.primaryAllocPct,
+    cfg?.gridConfig?.secondaryCoin,
+    selectedGridReserveCfg,
+    selectedGridAllocPct,
+    totalPortfolioUsd,
+  ]);
 
   const filteredLogs = useMemo(() => {
     const raw = reverseLogsForDisplay(status?.logs || []);
@@ -509,10 +646,15 @@ export function MonitorView({
               : '待配置 HL_MAIN_ADDRESS',
         },
         {
+          label: 'Telegram 实时告警 (TG)',
+          ok: Boolean(cfg.hasTgConfig),
+          detail: cfg.hasTgConfig ? '已配置成交播报 / 软降档 / 止损实时推送' : '未配置 TG_BOT_TOKEN 与 TG_CHAT_ID',
+        },
+        {
           label: isGridMode ? '当前活跃策略模块' : 'Uniswap V3 LP NFT ID',
           ok: isGridMode ? Boolean(grid || cfg?.hasHlMainAddress) : Boolean(cfg.ethUsdcNftId && cfg.ethUsdcNftId !== '0'),
           detail: isGridMode
-            ? `Hyperliquid 纯 Maker 动态网格 (${gridCoin}) · 挂买 ${grid?.open_buy_orders ?? 0} / 挂卖 ${grid?.open_sell_orders ?? 0}`
+            ? `机构级纯 Maker 网格 (${gridPairLabel}) · ${grid?.ws_connected ? 'WS 亚秒级实时' : 'REST 10s容灾'} · 买 ${grid?.open_buy_orders ?? 0} / 卖 ${grid?.open_sell_orders ?? 0}`
             : cfg.ethUsdcNftId
               ? `${activePoolMeta.label} #${cfg.ethUsdcNftId}${cfg.usdcUsdtNftId ? ` · 稳定池 #${cfg.usdcUsdtNftId}` : ''}${configuredPoolPair !== activePoolPair ? ` (已切配置为 ${configuredPoolMeta.label}，待重建)` : ''}`
               : `待建仓或已避险空仓 (目标主池 ${configuredPoolMeta.label})`,
@@ -523,9 +665,12 @@ export function MonitorView({
           detail: (() => {
             if (isGridMode) {
               const levCap = grid?.max_leverage ?? cfg?.gridConfig?.maxLeverage ?? 1.5;
-              const ddCap = grid?.max_drawdown_pct ?? cfg?.gridConfig?.maxDrawdownPct ?? 6.0;
+              const ddCap = grid?.max_drawdown_pct ?? cfg?.gridConfig?.maxDrawdownPct ?? 3.5;
               const stepStr = grid ? `${grid.buy_step_pct.toFixed(2)}%/${grid.sell_step_pct.toFixed(2)}%` : (cfg?.gridConfig?.stepPctCfg || 'auto');
-              return `纯ALO免滑点 · 格距 ${stepStr} · 硬杠杆上限 ${levCap}x · 峰值回撤硬止损 -${ddCap}% · 急涨急跌刹车`;
+              const trailTag = (grid?.trailing_profit_lock ?? cfg?.gridConfig?.trailingLock ?? true) ? ' · 追踪锁盈' : '';
+              const denseTag = (grid?.inner_dense ?? cfg?.gridConfig?.innerDense ?? true) ? ' · 内密微格距' : '';
+              const erTag = formatGridRegimeTag(grid?.regime_style, grid?.efficiency_ratio);
+              return `纯ALO免滑点${denseTag} · 格距 ${stepStr}${erTag ? ` (${erTag})` : ''} · 杠杆 ${levCap}x · 回撤护栏 -${ddCap}%${trailTag}`;
             }
             const prof = (cfg.ethRangeProfile || 'turbo').toLowerCase();
             const rangeMode =
@@ -571,10 +716,14 @@ export function MonitorView({
           <p className="text-xs text-slate-400">
             {cfg ? (cfg.dryRun ? '运行模式：模拟演练 (DRY_RUN=true)' : '运行模式：实盘交易 (DRY_RUN=false)') : '等待读取服务器配置'}
             {botState?.guard_status ? ` · 风控状态：${botState.guard_status}` : ''}
-            {botState?.trades_24h !== undefined ? ` · 24h 调仓 ${botState.trades_24h} 次` : ''}
+            {isGridMode
+              ? ` · 24h 成交 ${grid?.fills_24h ?? botState?.trades_24h ?? 0} 笔${grid ? ` · ${grid.ws_connected ? 'WS 秒级在线' : 'REST 10s 轮询'}` : ''}`
+              : botState?.trades_24h !== undefined
+                ? ` · 24h 调仓 ${botState.trades_24h} 次`
+                : ''}
           </p>
           <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-50 mt-1">
-            对冲监控与实时盈亏看板
+            {isGridMode ? '纯 Maker 动态网格与实时盈亏看板' : '对冲监控与实时盈亏看板'}
           </h1>
         </div>
         <div className="flex items-center gap-2 self-start sm:self-auto">
@@ -637,7 +786,9 @@ export function MonitorView({
         </div>
 
         <div className="rounded-xl border border-slate-800 bg-slate-900 p-5">
-          <div className="text-xs text-slate-400">实时净盈亏 (含待领手续费)</div>
+          <div className="text-xs text-slate-400">
+            {isGridMode ? '实时净盈亏 (含 Maker 返佣与浮盈)' : '实时净盈亏 (含待领手续费)'}
+          </div>
           <div
             className={`text-2xl font-bold font-mono tabular-nums mt-2 ${
               netPnlUsd === null ? 'text-slate-50' : netPnlUsd >= 0 ? 'text-emerald-400' : 'text-rose-400'
@@ -647,15 +798,19 @@ export function MonitorView({
           </div>
           <div className="text-xs text-slate-400 font-mono tabular-nums mt-2">
             {netPnlPct !== null
-              ? `收益率 ${netPnlPct >= 0 ? '+' : ''}${netPnlPct.toFixed(2)}% · 未领费 $${(pnl?.total_unclaimed_fees_usd ?? 0).toFixed(2)}`
-              : '等待 bot.py 写入实时盈亏'}
+              ? isGridMode
+                ? `收益率 ${netPnlPct >= 0 ? '+' : ''}${netPnlPct.toFixed(2)}% · 峰值回撤 -${(grid?.drawdown_pct ?? 0).toFixed(2)}% / -${(grid?.max_drawdown_pct ?? cfg?.gridConfig?.maxDrawdownPct ?? 3.5).toFixed(1)}%`
+                : `收益率 ${netPnlPct >= 0 ? '+' : ''}${netPnlPct.toFixed(2)}% · 未领费 $${(pnl?.total_unclaimed_fees_usd ?? 0).toFixed(2)}`
+              : isGridMode
+                ? '等待 grid_bot.py 写入实时盈亏'
+                : '等待 bot.py 写入实时盈亏'}
           </div>
         </div>
 
         <div className="rounded-xl border border-slate-800 bg-slate-900 p-5">
           <div className="text-xs text-slate-400">
             {isGridMode
-              ? `动态网格 24h 已实现 (${gridCoin})`
+              ? `动态网格 24h 已实现 (${grid?.dual_active && grid?.secondary_coin ? `${gridCoin}+${grid.secondary_coin}` : gridCoin})`
               : (cfg?.allocPcts.stable ?? 0) <= 0 && !stablePool?.nft_id
                 ? `Uniswap V3 持仓 (${activePoolMeta.label})`
                 : `Uniswap V3 持仓 (${activePoolMeta.shortLabel} + 稳健池)`}
@@ -680,7 +835,7 @@ export function MonitorView({
           <div className="text-xs text-slate-400 font-mono tabular-nums mt-2">
             {isGridMode
               ? grid
-                ? `成交 ${grid.fills_24h} 笔 · 挂买 ${grid.open_buy_orders} / 挂卖 ${grid.open_sell_orders} · 趋势 ${grid.trend_bias}`
+                ? `成交 ${grid.fills_24h} 笔 · 挂买 ${grid.open_buy_orders} / 卖 ${grid.open_sell_orders} · ${grid.ws_connected ? 'WS秒级' : 'REST容灾'}`
                 : '等待网格状态写入'
               : uni
                 ? `${
@@ -703,7 +858,7 @@ export function MonitorView({
         <div className="rounded-xl border border-slate-800 bg-slate-900 p-5">
           <div className="text-xs text-slate-400">
             {isGridMode
-              ? `Hyperliquid 净值与 ${gridCoin} 净持仓`
+              ? `Hyperliquid 净值与组合持仓 (${grid?.dual_active && grid?.secondary_coin ? `${gridCoin}+${grid.secondary_coin}` : gridCoin})`
               : activePoolMeta.isDual
                 ? 'Hyperliquid 净值与 BTC+ETH 双空单'
                 : activePoolMeta.baseCoin === 'BTC'
@@ -715,8 +870,12 @@ export function MonitorView({
           </div>
           <div className="text-xs text-slate-400 font-mono tabular-nums mt-2">
             {isGridMode
-              ? hlShortEth !== null
-                ? `持仓 ${hlShortEth.toFixed(4)} ${gridCoin} · 浮盈 ${hlUnrealizedPnl !== null ? `${hlUnrealizedPnl >= 0 ? '+' : ''}$${hlUnrealizedPnl.toFixed(2)}` : '--'}`
+              ? botState?.hyperliquid || hlShortEth !== null
+                ? `${(botState?.hyperliquid?.eth_szi ?? hlShortEth ?? 0).toFixed(4)} ${gridCoin}${
+                    grid?.secondary_grid
+                      ? ` / ${grid.secondary_grid.szi.toFixed(3)} ${grid.secondary_grid.coin}`
+                      : ''
+                  } · 浮盈 ${hlUnrealizedPnl !== null ? `${hlUnrealizedPnl >= 0 ? '+' : ''}$${hlUnrealizedPnl.toFixed(2)}` : '--'}`
                 : '等待 Hyperliquid 账户数据'
               : hlShortEth !== null || hlShortBtc !== null
                 ? `${
@@ -734,40 +893,61 @@ export function MonitorView({
       {/* 动态波动网格专享实时监控面板 */}
       {isGridMode && grid && (
         <section
+          id="grid-monitor"
           aria-label="纯 Maker 动态波动网格监控"
-          className="rounded-xl border border-slate-800 bg-slate-900 p-6 space-y-5"
+          className="scroll-mt-20 rounded-xl border border-slate-800 bg-slate-900 p-6 space-y-5"
         >
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b border-slate-800">
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 pb-3 border-b border-slate-800">
             <div>
               <h2 className="text-base font-semibold text-slate-100">
-                {grid.coin} 纯 Maker 动态波动网格 · 7 层降损风控监控
+                {grid.coin}
+                {grid.dual_active && grid.secondary_coin ? ` + ${grid.secondary_coin} 双币低相关` : ''} 机构级纯 Maker 动态波动网格
               </h2>
               <p className="text-xs text-slate-400 mt-1">
-                {grid.status_note || '全 ALO 盘口后方被动挂单，零链上 Gas 磨损'} · 年化波动率 {grid.annual_vol_pct.toFixed(0)}% · 4h ATR {grid.atr_4h_pct.toFixed(2)}%
+                {grid.status_note || '全 ALO 盘口后方被动挂单 · ER 智控格距 · 30m 闲置自动归集'} · 年化波动率 {grid.annual_vol_pct.toFixed(0)}% · 4h ATR {grid.atr_4h_pct.toFixed(2)}%
               </p>
             </div>
-            <span className="text-xs font-mono tabular-nums text-emerald-400">
-              锚点 ${grid.anchor_px.toFixed(2)} · 区间 [${grid.band_lower.toFixed(1)}, ${grid.band_upper.toFixed(1)}]
-            </span>
+            <div className="flex flex-wrap items-center gap-2 text-xs font-mono tabular-nums">
+              <span className={grid.ws_connected ? 'text-emerald-400' : 'text-amber-300'}>
+                {grid.ws_connected ? `WS 秒级实时 (唤醒 ${grid.ws_fill_triggers ?? 0})` : 'REST 10s 容灾'}
+              </span>
+              <span className="text-slate-600">·</span>
+              <span className="text-slate-300">
+                追踪锁盈 {(grid.trailing_profit_lock ?? true) ? `${grid.trailing_lock_count ?? 0} 次` : '关'}
+              </span>
+              <span className="text-slate-600">·</span>
+              <span className="text-emerald-400">
+                {grid.coin} 锚点 ${grid.anchor_px.toFixed(2)} [{grid.band_lower.toFixed(1)}, {grid.band_upper.toFixed(1)}]
+              </span>
+            </div>
           </div>
 
           <div className="grid grid-cols-2 md:grid-cols-4 gap-4 font-mono tabular-nums text-xs">
             <div className="border-r border-slate-800 pr-3">
-              <div className="text-slate-400 font-sans">自适应非对称格距</div>
+              <div className="text-slate-400 font-sans">
+                {grid.inner_dense ? '内密外疏非对称格距' : '自适应非对称格距'}
+              </div>
               <div className="text-sm font-semibold text-slate-100 mt-1">
                 买 {grid.buy_step_pct.toFixed(2)}% / 卖 {grid.sell_step_pct.toFixed(2)}%
               </div>
-              <div className="text-slate-500 mt-0.5">趋势模式：{grid.trend_bias}</div>
+              <div className="text-slate-500 mt-0.5">
+                {grid.trend_bias}
+                {formatGridRegimeTag(grid.regime_style, grid.efficiency_ratio)
+                  ? ` · ${formatGridRegimeTag(grid.regime_style, grid.efficiency_ratio)}`
+                  : ''}
+              </div>
             </div>
             <div className="border-r border-slate-800 pr-3">
-              <div className="text-slate-400 font-sans">峰值回撤硬止损防线</div>
-              <div className={`text-sm font-semibold mt-1 ${grid.drawdown_pct >= grid.max_drawdown_pct * 0.7 ? 'text-rose-400' : 'text-emerald-400'}`}>
+              <div className="text-slate-400 font-sans">峰值回撤平滑防线</div>
+              <div className={`text-sm font-semibold mt-1 ${grid.drawdown_pct >= grid.max_drawdown_pct * 0.7 ? 'text-rose-400' : grid.dd_throttle_zone && grid.dd_throttle_zone !== 'FULL' ? 'text-amber-300' : 'text-emerald-400'}`}>
                 -{grid.drawdown_pct.toFixed(2)}% / 上限 -{grid.max_drawdown_pct.toFixed(1)}%
               </div>
-              <div className="text-slate-500 mt-0.5">净值峰值 ${grid.peak_equity_usd.toFixed(2)}</div>
+              <div className="text-slate-500 mt-0.5">
+                峰值 ${grid.peak_equity_usd.toFixed(2)} · {formatDdThrottleTag(grid.dd_throttle_zone, grid.dd_leverage_scale, grid.auto_resume)}
+              </div>
             </div>
             <div className="border-r border-slate-800 pr-3">
-              <div className="text-slate-400 font-sans">硬杠杆封顶保护</div>
+              <div className="text-slate-400 font-sans">组合杠杆封顶保护</div>
               <div className="text-sm font-semibold text-slate-100 mt-1">
                 {(botState?.hyperliquid?.notional_leverage ?? 0).toFixed(2)}x / 上限 {grid.max_leverage.toFixed(1)}x
               </div>
@@ -776,7 +956,7 @@ export function MonitorView({
               </div>
             </div>
             <div>
-              <div className="text-slate-400 font-sans">24h 网格累计战果</div>
+              <div className="text-slate-400 font-sans">24h 组合网格战果</div>
               <div className="text-sm font-semibold text-emerald-400 mt-1">
                 {grid.fills_24h} 笔 · {grid.realized_pnl_24h_usd >= 0 ? '+' : ''}${grid.realized_pnl_24h_usd.toFixed(2)}
               </div>
@@ -789,7 +969,7 @@ export function MonitorView({
               <table className="w-full text-xs text-left font-mono tabular-nums">
                 <thead>
                   <tr className="text-slate-400 border-b border-slate-800">
-                    <th className="py-2 pr-4 font-sans">挂单方向 (ALO Maker)</th>
+                    <th className="py-2 pr-4 font-sans">主引擎 {grid.coin} 挂单 (ALO Maker)</th>
                     <th className="py-2 pr-4">挂单价 (USD)</th>
                     <th className="py-2 pr-4">数量 ({grid.coin})</th>
                     <th className="py-2 text-right">名义价值</th>
@@ -811,6 +991,65 @@ export function MonitorView({
                     ))}
                 </tbody>
               </table>
+            </div>
+          )}
+
+          {grid.secondary_grid && (
+            <div
+              aria-label="副引擎低相关对冲网格监控"
+              className="rounded-lg border border-slate-800 bg-slate-950/70 p-4 space-y-3"
+            >
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-2 border-b border-slate-800/80">
+                <div>
+                  <h3 className="text-xs sm:text-sm font-semibold text-emerald-300">
+                    副引擎低相关分仓 · {grid.secondary_grid.coin} ({grid.secondary_grid.alloc_pct}% 动态权重 · 预算 ${grid.secondary_grid.budget_usd.toFixed(0)})
+                  </h3>
+                  <p className="text-[11px] text-slate-400 mt-0.5">
+                    {grid.secondary_grid.status_note || '独立 ER 趋势与波幅识别，动态 ±12% 移仓平滑回撤'}
+                  </p>
+                </div>
+                <span className="text-xs font-mono tabular-nums text-slate-300">
+                  标价 ${grid.secondary_grid.mark_px.toFixed(2)} · 区间 [{grid.secondary_grid.band_lower.toFixed(1)}, {grid.secondary_grid.band_upper.toFixed(1)}]
+                </span>
+              </div>
+
+              <div className="grid grid-cols-2 md:grid-cols-4 gap-3 font-mono tabular-nums text-xs">
+                <div>
+                  <div className="text-slate-400 font-sans">当前持仓与浮盈</div>
+                  <div className="text-slate-100 font-semibold mt-0.5">
+                    {grid.secondary_grid.szi.toFixed(grid.secondary_grid.coin === 'PAXG' ? 3 : 4)} {grid.secondary_grid.coin}
+                  </div>
+                  <div className={grid.secondary_grid.unrealized_pnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}>
+                    {grid.secondary_grid.unrealized_pnl >= 0 ? '+' : ''}${grid.secondary_grid.unrealized_pnl.toFixed(2)}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-slate-400 font-sans">网格格距 / ER 状态</div>
+                  <div className="text-slate-100 font-semibold mt-0.5">
+                    买 {grid.secondary_grid.buy_step_pct.toFixed(2)}% / 卖 {grid.secondary_grid.sell_step_pct.toFixed(2)}%
+                  </div>
+                  <div className="text-slate-500">
+                    {grid.secondary_grid.trend_bias}
+                    {formatGridRegimeTag(grid.secondary_grid.regime_style, grid.secondary_grid.efficiency_ratio)
+                      ? ` · ${formatGridRegimeTag(grid.secondary_grid.regime_style, grid.secondary_grid.efficiency_ratio)}`
+                      : ''}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-slate-400 font-sans">活跃被动挂单</div>
+                  <div className="text-slate-100 font-semibold mt-0.5">
+                    买 {grid.secondary_grid.open_buy_orders} / 卖 {grid.secondary_grid.open_sell_orders}
+                  </div>
+                  <div className="text-slate-500">风控 {grid.secondary_grid.guard || 'OK'}</div>
+                </div>
+                <div>
+                  <div className="text-slate-400 font-sans">24h 副引擎战果</div>
+                  <div className="text-emerald-400 font-semibold mt-0.5">
+                    {grid.secondary_grid.fills_24h} 笔 · {grid.secondary_grid.realized_pnl_24h_usd >= 0 ? '+' : ''}${grid.secondary_grid.realized_pnl_24h_usd.toFixed(2)}
+                  </div>
+                  <div className="text-slate-500">Maker 费 ${grid.secondary_grid.maker_fees_24h_usd.toFixed(3)}</div>
+                </div>
+              </div>
             </div>
           )}
         </section>
@@ -921,8 +1160,8 @@ export function MonitorView({
         <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
           <div className="rounded-lg border border-slate-800 bg-slate-950 p-4 flex flex-col justify-between gap-4">
             <div className="space-y-1.5">
-              <h3 className="text-sm font-semibold text-emerald-400">{ACTION_META.deploy.title}</h3>
-              <p className="text-xs text-slate-400 leading-relaxed">{ACTION_META.deploy.subtitle}</p>
+              <h3 className="text-sm font-semibold text-emerald-400">{actionMetaMap.deploy.title}</h3>
+              <p className="text-xs text-slate-400 leading-relaxed">{actionMetaMap.deploy.subtitle}</p>
             </div>
             <button
               type="button"
@@ -932,17 +1171,17 @@ export function MonitorView({
                 setPendingFullDeploy(false);
                 setPendingConfirm('deploy');
               }}
-              className="w-full py-2.5 px-4 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs sm:text-sm font-semibold transition-colors inline-flex items-center justify-center gap-2 whitespace-nowrap disabled:opacity-50"
+              className="w-full py-2.5 px-4 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs sm:text-sm font-semibold transition-colors inline-flex items-center justify-center gap-2 whitespace-nowrap shrink-0 disabled:opacity-50"
             >
-              <Play className="h-4 w-4" />
-              {ACTION_META.deploy.buttonLabel}
+              <Play className="h-4 w-4 shrink-0" />
+              {actionMetaMap.deploy.buttonLabel}
             </button>
           </div>
 
           <div className="rounded-lg border border-rose-500/30 bg-slate-950 p-4 flex flex-col justify-between gap-4">
             <div className="space-y-1.5">
-              <h3 className="text-sm font-semibold text-rose-400">{ACTION_META.emergency.title}</h3>
-              <p className="text-xs text-slate-400 leading-relaxed">{ACTION_META.emergency.subtitle}</p>
+              <h3 className="text-sm font-semibold text-rose-400">{actionMetaMap.emergency.title}</h3>
+              <p className="text-xs text-slate-400 leading-relaxed">{actionMetaMap.emergency.subtitle}</p>
             </div>
             <button
               type="button"
@@ -952,17 +1191,17 @@ export function MonitorView({
                 setPendingFullDeploy(false);
                 setPendingConfirm('emergency');
               }}
-              className="w-full py-2.5 px-4 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs sm:text-sm font-semibold transition-colors inline-flex items-center justify-center gap-2 whitespace-nowrap disabled:opacity-50"
+              className="w-full py-2.5 px-4 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs sm:text-sm font-semibold transition-colors inline-flex items-center justify-center gap-2 whitespace-nowrap shrink-0 disabled:opacity-50"
             >
-              <ShieldAlert className="h-4 w-4" />
-              {ACTION_META.emergency.buttonLabel}
+              <ShieldAlert className="h-4 w-4 shrink-0" />
+              {actionMetaMap.emergency.buttonLabel}
             </button>
           </div>
 
           <div className="rounded-lg border border-amber-500/30 bg-slate-950 p-4 flex flex-col justify-between gap-4">
             <div className="space-y-1.5">
-              <h3 className="text-sm font-semibold text-amber-400">{ACTION_META.restart.title}</h3>
-              <p className="text-xs text-slate-400 leading-relaxed">{ACTION_META.restart.subtitle}</p>
+              <h3 className="text-sm font-semibold text-amber-400">{actionMetaMap.restart.title}</h3>
+              <p className="text-xs text-slate-400 leading-relaxed">{actionMetaMap.restart.subtitle}</p>
             </div>
             <button
               type="button"
@@ -972,10 +1211,10 @@ export function MonitorView({
                 setPendingFullDeploy(false);
                 setPendingConfirm('restart');
               }}
-              className="w-full py-2.5 px-4 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs sm:text-sm font-semibold transition-colors inline-flex items-center justify-center gap-2 whitespace-nowrap disabled:opacity-50"
+              className="w-full py-2.5 px-4 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs sm:text-sm font-semibold transition-colors inline-flex items-center justify-center gap-2 whitespace-nowrap shrink-0 disabled:opacity-50"
             >
-              <RotateCcw className="h-4 w-4" />
-              {ACTION_META.restart.buttonLabel}
+              <RotateCcw className="h-4 w-4 shrink-0" />
+              {actionMetaMap.restart.buttonLabel}
             </button>
           </div>
         </div>
@@ -994,7 +1233,7 @@ export function MonitorView({
                     当前实盘策略：{' '}
                     <span className="text-emerald-400 font-mono font-medium">
                       {isGridMode
-                        ? `Hyperliquid 纯 Maker 动态网格 (${gridCoin})`
+                        ? `Hyperliquid 纯 Maker 动态网格 (${grid?.dual_active && grid?.secondary_coin ? `${gridCoin}+${grid.secondary_coin}` : gridCoin})`
                         : `${configuredPoolMeta.label} · ${configuredEfficiency === 'high' ? '压缩提效' : '标准稳健'}`}
                     </span>
                   </p>
@@ -1009,7 +1248,7 @@ export function MonitorView({
                     setActiveStrategyMode('lp_hedge');
                     setProfileNotice(null);
                   }}
-                  className={`px-3 py-1.5 rounded-md text-xs transition-colors ${
+                  className={`px-3 py-1.5 rounded-md text-xs transition-colors whitespace-nowrap shrink-0 ${
                     activeStrategyMode === 'lp_hedge'
                       ? 'bg-emerald-500 text-slate-950 font-semibold shadow-sm'
                       : 'text-slate-400 hover:text-slate-200'
@@ -1023,95 +1262,325 @@ export function MonitorView({
                     setActiveStrategyMode('hl_grid');
                     setProfileNotice(null);
                   }}
-                  className={`px-3 py-1.5 rounded-md text-xs transition-colors inline-flex items-center gap-1.5 ${
+                  className={`px-3 py-1.5 rounded-md text-xs transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
                     activeStrategyMode === 'hl_grid'
                       ? 'bg-emerald-500 text-slate-950 font-semibold shadow-sm'
                       : 'text-slate-400 hover:text-slate-200'
                   }`}
                 >
-                  <Zap className="h-3 w-3" />
-                  🔥 纯 Maker 动态网格 (日结现金)
+                  <Zap className="h-3 w-3 shrink-0" />
+                  机构级纯 Maker 动态网格
                 </button>
               </div>
             </div>
 
             {activeStrategyMode === 'hl_grid' ? (
-              /* ================= 纯 Maker 动态网格控制区 ================= */
+              /* ================= 机构级纯 Maker 动态网格控制区 ================= */
               <div className="space-y-4">
-                <div className="rounded-lg border border-emerald-500/30 bg-emerald-950/20 px-3.5 py-2.5 text-xs text-emerald-200 leading-relaxed flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="rounded-lg border border-emerald-500/30 bg-emerald-950/20 px-3.5 py-2.5 text-xs text-emerald-200 leading-relaxed flex flex-col lg:flex-row lg:items-center justify-between gap-3">
                   <span>
-                    💡 <b>方向 1：纯 Maker 动态网格特点</b>：资金 100% 在 Hyperliquid 挂限价单（ALO），<b>0 链上 Gas、0 换币滑点</b>，每成交一格利润直接实时到账可用 USDC；内置 7 层防损状态机（6% 峰值回撤硬止损、1.5x 杠杆封顶、EMA 趋势防飞刀与急涨急跌刹车）。
+                    <b>机构级 8 维防御与增效</b>：WS 秒级成交唤醒补单 + Kaufman ER 震荡加密 / 趋势宽防 + 0.35%+ 内密微格距 + 40%/70% 回撤渐进软降档 + ±12% 双币动态移仓 + 94.5% HL 高效利用率（30m 自动归集）+ 浮盈回吐 48% 追踪锁盈 + 熔断 2h 轻仓自恢复。
                   </span>
-                  {onDeployGrid && (
-                    <button
-                      type="button"
-                      disabled={isTaskRunning}
-                      onClick={() => {
-                        onClearActionError();
-                        setPendingDeployGrid(true);
-                      }}
-                      className="px-4 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-semibold transition-colors inline-flex items-center gap-1.5 whitespace-nowrap self-start sm:self-auto disabled:opacity-50 shrink-0"
-                    >
-                      <Zap className="h-3.5 w-3.5" />
-                      一键切换并启动动态网格
-                    </button>
-                  )}
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    {onUpdateGridProfile && isGridMode && (
+                      <button
+                        type="button"
+                        disabled={savingGridProfile || isTaskRunning}
+                        onClick={handleSaveGridProfile}
+                        className="px-3.5 py-2 rounded-lg border border-emerald-500/50 hover:bg-emerald-500/10 text-emerald-200 text-xs font-medium transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
+                      >
+                        {savingGridProfile ? '保存中...' : '保存机构参数 (10s热生效)'}
+                      </button>
+                    )}
+                    {onDeployGrid && (
+                      <button
+                        type="button"
+                        disabled={isTaskRunning || savingGridProfile}
+                        onClick={() => {
+                          onClearActionError();
+                          setPendingDeployGrid(true);
+                        }}
+                        className="px-4 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-semibold transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-50"
+                      >
+                        <Zap className="h-3.5 w-3.5 shrink-0" />
+                        {isGridMode ? '清仓重置并重建网格' : '一键切换并启动动态网格'}
+                      </button>
+                    )}
+                  </div>
                 </div>
 
-                {/* 资金分配模型预览 */}
+                {gridNotice && (
+                  <div
+                    role="status"
+                    className={`rounded-lg border px-3.5 py-2 text-xs ${
+                      gridNotice.kind === 'ok'
+                        ? 'border-emerald-500/40 bg-emerald-950/40 text-emerald-200'
+                        : 'border-rose-500/40 bg-rose-950/40 text-rose-200'
+                    }`}
+                  >
+                    {gridNotice.text}
+                  </div>
+                )}
+
+                {/* 资金分配模型动态预览 */}
                 <div className="rounded-lg border border-slate-800/90 bg-slate-900/70 px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
-                  <span className="text-slate-300 font-medium">网格资金分层架构预览：</span>
+                  <span className="text-slate-300 font-medium">实时资金利用率 ({gridPreview.hlUtilizationPct.toFixed(1)}%) 与双引擎预算：</span>
                   <span className="font-mono tabular-nums text-emerald-300">
-                    总资产 ≈ ${totalPortfolioUsd !== null ? totalPortfolioUsd.toFixed(0) : '1550'} → 32% (~${totalPortfolioUsd !== null ? (totalPortfolioUsd * 0.32).toFixed(0) : '495'}) Arbitrum 链上冷备安全垫 + 68% (~${totalPortfolioUsd !== null ? (totalPortfolioUsd * 0.68).toFixed(0) : '1055'}) Hyperliquid 动态挂单池 (每单 ~$110~$150)
+                    总资产 ≈ ${gridPreview.estTotalUsd.toFixed(0)} → Arbitrum 备付金 ${gridPreview.estReserveUsd.toFixed(0)} + HL 工作池 ${gridPreview.estHlUsd.toFixed(0)}
+                    {gridPreview.hasSecondary
+                      ? ` (${selectedGridCoin} $${gridPreview.primaryUsd.toFixed(0)} + ${effectiveSecCoin} $${gridPreview.secondaryUsd.toFixed(0)})`
+                      : ` (${selectedGridCoin} 100% 集中)`}
                   </span>
                 </div>
 
                 {/* 参数选配 */}
                 <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-                  {/* 标的币选择 */}
-                  <div className="lg:col-span-6 space-y-2">
-                    <div className="text-xs font-medium text-slate-300">1. 做市标的币种 (GRID_COIN)</div>
-                    <div className="grid grid-cols-2 gap-2">
-                      {GRID_COIN_OPTIONS.map((opt) => (
-                        <button
-                          key={opt.coin}
-                          type="button"
-                          onClick={() => setSelectedGridCoin(opt.coin)}
-                          className={`text-left rounded-lg border px-3 py-2.5 transition-colors ${
-                            selectedGridCoin === opt.coin
-                              ? 'border-emerald-500 bg-emerald-500/10 text-slate-50'
-                              : 'border-slate-800 bg-slate-900 hover:border-slate-700 text-slate-300'
-                          }`}
-                        >
-                          <div className="text-xs font-semibold font-mono">{opt.label}</div>
-                          <div className="text-[11px] text-slate-400 mt-0.5 leading-snug">{opt.desc}</div>
-                        </button>
-                      ))}
+                  {/* 左列：主/副标的与分仓配比 */}
+                  <div className="lg:col-span-5 space-y-3">
+                    <div className="space-y-1.5">
+                      <div className="text-xs font-medium text-slate-300">1. 主做市标的 (GRID_COIN)</div>
+                      <div className="grid grid-cols-2 gap-2">
+                        {GRID_COIN_OPTIONS.map((opt) => (
+                          <button
+                            key={opt.coin}
+                            type="button"
+                            onClick={() => {
+                              setSelectedGridCoin(opt.coin);
+                              if (selectedGridSecCoin === opt.coin) {
+                                setSelectedGridSecCoin(opt.coin === 'PAXG' ? 'ETH' : 'PAXG');
+                              }
+                            }}
+                            className={`text-left rounded-lg border px-3 py-2 transition-colors ${
+                              selectedGridCoin === opt.coin
+                                ? 'border-emerald-500 bg-emerald-500/10 text-slate-50'
+                                : 'border-slate-800 bg-slate-900 hover:border-slate-700 text-slate-300'
+                            }`}
+                          >
+                            <div className="text-xs font-semibold font-mono">{opt.label}</div>
+                            <div className="text-[11px] text-slate-400 mt-0.5 leading-snug">{opt.desc}</div>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <div className="text-xs font-medium text-slate-300">2. 低相关性副引擎分仓 (GRID_SECONDARY_COIN)</div>
+                      <div className="grid grid-cols-2 gap-2">
+                        {SECONDARY_GRID_OPTIONS.filter((o) => o.coin !== selectedGridCoin).map((opt) => {
+                          const isActive = effectiveSecCoin === opt.coin;
+                          return (
+                            <button
+                              key={opt.coin}
+                              type="button"
+                              onClick={() => setSelectedGridSecCoin(opt.coin)}
+                              className={`text-left rounded-lg border px-3 py-2 transition-colors ${
+                                isActive
+                                  ? 'border-emerald-500 bg-emerald-500/10 text-slate-50'
+                                  : 'border-slate-800 bg-slate-900 hover:border-slate-700 text-slate-300'
+                              }`}
+                            >
+                              <div className="text-xs font-semibold font-mono">{opt.label}</div>
+                              <div className="text-[11px] text-slate-400 mt-0.5 leading-snug">{opt.desc}</div>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <div className="rounded-lg border border-slate-800 bg-slate-900/80 p-2.5 space-y-1.5">
+                        <div className="text-[11px] text-slate-400">主/副资金配比</div>
+                        <div className="grid grid-cols-3 gap-1">
+                          {[65, 75, 55].map((pct) => (
+                            <button
+                              key={pct}
+                              type="button"
+                              disabled={effectiveSecCoin === 'NONE'}
+                              onClick={() => setSelectedGridAllocPct(pct)}
+                              className={`py-1.5 rounded border text-[11px] font-mono transition-colors disabled:opacity-40 ${
+                                selectedGridAllocPct === pct
+                                  ? 'border-emerald-500 bg-emerald-500/15 text-emerald-300 font-semibold'
+                                  : 'border-slate-800 bg-slate-950/60 text-slate-300 hover:border-slate-700'
+                              }`}
+                            >
+                              {pct}/{100 - pct}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="rounded-lg border border-slate-800 bg-slate-900/80 p-2.5 space-y-1.5">
+                        <div className="text-[11px] text-slate-400">HL 资金利用率</div>
+                        <div className="grid grid-cols-2 gap-1">
+                          <button
+                            type="button"
+                            onClick={() => setSelectedGridReserveCfg('lean')}
+                            className={`py-1.5 rounded border text-[11px] font-mono transition-colors ${
+                              selectedGridReserveCfg === 'lean'
+                                ? 'border-emerald-500 bg-emerald-500/15 text-emerald-300 font-semibold'
+                                : 'border-slate-800 bg-slate-950/60 text-slate-300 hover:border-slate-700'
+                            }`}
+                          >
+                            94% 精简
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setSelectedGridReserveCfg('auto')}
+                            className={`py-1.5 rounded border text-[11px] font-mono transition-colors ${
+                              selectedGridReserveCfg === 'auto'
+                                ? 'border-emerald-500 bg-emerald-500/15 text-emerald-300 font-semibold'
+                                : 'border-slate-800 bg-slate-950/60 text-slate-300 hover:border-slate-700'
+                            }`}
+                          >
+                            68% 保守
+                          </button>
+                        </div>
+                      </div>
                     </div>
                   </div>
 
-                  {/* 网格参数 */}
-                  <div className="lg:col-span-6 space-y-2">
-                    <div className="text-xs font-medium text-slate-300">2. 动态风控参数配置</div>
-                    <div className="grid grid-cols-3 gap-2">
-                      <div className="rounded-lg border border-slate-800 bg-slate-900/80 p-2.5">
-                        <div className="text-[11px] text-slate-400">单边挂单档位</div>
-                        <div className="text-xs font-bold font-mono text-slate-100 mt-1">{selectedGridLevels} 档 (共 {selectedGridLevels * 2} 档)</div>
-                        <div className="text-[10px] text-slate-500 mt-0.5">自适应 0.6%~2.2% 格距</div>
+                  {/* 右列：网格参数 + 机构增强开关 */}
+                  <div className="lg:col-span-7 space-y-2.5">
+                    <div className="text-xs font-medium text-slate-300">3. 机构级降损增效参数（可微调后点“保存机构参数”10s热生效）</div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      <div className="rounded-lg border border-slate-800 bg-slate-900/80 p-2.5 space-y-1.5">
+                        <div className="text-[11px] text-slate-400">单边挂单档位 (拆分单格减少暴跌堆仓)</div>
+                        <div className="grid grid-cols-3 gap-1.5">
+                          {[4, 5, 6].map((lv) => (
+                            <button
+                              key={lv}
+                              type="button"
+                              onClick={() => setSelectedGridLevels(lv)}
+                              className={`py-1.5 rounded border text-xs font-mono transition-colors ${
+                                selectedGridLevels === lv
+                                  ? 'border-emerald-500 bg-emerald-500/15 text-emerald-300 font-semibold'
+                                  : 'border-slate-800 bg-slate-950/60 text-slate-300 hover:border-slate-700'
+                              }`}
+                            >
+                              {lv} 档
+                            </button>
+                          ))}
+                        </div>
                       </div>
-                      <div className="rounded-lg border border-slate-800 bg-slate-900/80 p-2.5">
-                        <div className="text-[11px] text-slate-400">硬杠杆上限</div>
-                        <div className="text-xs font-bold font-mono text-emerald-400 mt-1">{selectedGridMaxLev}x 全仓</div>
-                        <div className="text-[10px] text-slate-500 mt-0.5">强平线距离 &gt; 60%</div>
+
+                      <div className="rounded-lg border border-slate-800 bg-slate-900/80 p-2.5 space-y-1.5">
+                        <div className="text-[11px] text-slate-400">组合峰值回撤硬止损</div>
+                        <div className="grid grid-cols-3 gap-1.5">
+                          {[3.5, 4.5, 6.0].map((dd) => (
+                            <button
+                              key={dd}
+                              type="button"
+                              onClick={() => setSelectedGridMaxDd(dd)}
+                              className={`py-1.5 rounded border text-xs font-mono transition-colors ${
+                                Math.abs(selectedGridMaxDd - dd) < 0.05
+                                  ? 'border-rose-500 bg-rose-500/15 text-rose-300 font-semibold'
+                                  : 'border-slate-800 bg-slate-950/60 text-slate-300 hover:border-slate-700'
+                              }`}
+                            >
+                              -{dd.toFixed(1)}%
+                            </button>
+                          ))}
+                        </div>
                       </div>
-                      <div className="rounded-lg border border-slate-800 bg-slate-900/80 p-2.5">
-                        <div className="text-[11px] text-slate-400">峰值回撤硬止损</div>
-                        <div className="text-xs font-bold font-mono text-rose-400 mt-1">-{selectedGridMaxDd}%</div>
-                        <div className="text-[10px] text-slate-500 mt-0.5">触及自动全平认小损</div>
+
+                      <div className="rounded-lg border border-slate-800 bg-slate-900/80 p-2.5 space-y-1.5">
+                        <div className="text-[11px] text-slate-400">硬杠杆上限 (1.5x 平衡 · 1.0x 低回撤)</div>
+                        <div className="grid grid-cols-4 gap-1">
+                          {[1.0, 1.2, 1.5, 1.8].map((lev) => (
+                            <button
+                              key={lev}
+                              type="button"
+                              onClick={() => setSelectedGridMaxLev(lev)}
+                              className={`py-1.5 rounded border text-xs font-mono transition-colors ${
+                                Math.abs(selectedGridMaxLev - lev) < 0.05
+                                  ? 'border-emerald-500 bg-emerald-500/15 text-emerald-300 font-semibold'
+                                  : 'border-slate-800 bg-slate-950/60 text-slate-300 hover:border-slate-700'
+                              }`}
+                            >
+                              {lev.toFixed(1)}x
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="rounded-lg border border-slate-800 bg-slate-900/80 p-2.5 space-y-1.5">
+                        <div className="text-[11px] text-slate-400">格距模式 (自适应高频吃单 vs 固定格距)</div>
+                        <div className="grid grid-cols-4 gap-1">
+                          {[
+                            { val: 'auto', label: '自适应' },
+                            { val: '0.008', label: '0.8%' },
+                            { val: '0.01', label: '1.0%' },
+                            { val: '0.012', label: '1.2%' },
+                          ].map((opt) => (
+                            <button
+                              key={opt.val}
+                              type="button"
+                              onClick={() => setSelectedGridStepCfg(opt.val)}
+                              className={`py-1.5 rounded border text-[11px] font-mono transition-colors ${
+                                selectedGridStepCfg === opt.val
+                                  ? 'border-emerald-500 bg-emerald-500/15 text-emerald-300 font-semibold'
+                                  : 'border-slate-800 bg-slate-950/60 text-slate-300 hover:border-slate-700'
+                              }`}
+                            >
+                              {opt.label}
+                            </button>
+                          ))}
+                        </div>
                       </div>
                     </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                      <button
+                        type="button"
+                        aria-pressed={selectedInnerDense}
+                        onClick={() => setSelectedInnerDense((v) => !v)}
+                        className={`text-left rounded-lg border px-3 py-2 transition-colors ${
+                          selectedInnerDense
+                            ? 'border-emerald-500 bg-emerald-500/10 text-emerald-200'
+                            : 'border-slate-800 bg-slate-900 text-slate-400'
+                        }`}
+                      >
+                        <div className="text-xs font-semibold">内密外疏微格距</div>
+                        <div className="text-[11px] opacity-80 mt-0.5">
+                          {selectedInnerDense ? '已开启 (1档 0.35%+ · ER自适应)' : '已关闭 (常规等距)'}
+                        </div>
+                      </button>
+
+                      <button
+                        type="button"
+                        aria-pressed={selectedTrailingLock}
+                        onClick={() => setSelectedTrailingLock((v) => !v)}
+                        className={`text-left rounded-lg border px-3 py-2 transition-colors ${
+                          selectedTrailingLock
+                            ? 'border-emerald-500 bg-emerald-500/10 text-emerald-200'
+                            : 'border-slate-800 bg-slate-900 text-slate-400'
+                        }`}
+                      >
+                        <div className="text-xs font-semibold">浮盈追踪锁盈</div>
+                        <div className="text-[11px] opacity-80 mt-0.5">
+                          {selectedTrailingLock ? '已开启 (回吐48%落袋60%)' : '已关闭'}
+                        </div>
+                      </button>
+
+                      <button
+                        type="button"
+                        aria-pressed={selectedAutoResume}
+                        onClick={() => setSelectedAutoResume((v) => !v)}
+                        className={`text-left rounded-lg border px-3 py-2 transition-colors ${
+                          selectedAutoResume
+                            ? 'border-emerald-500 bg-emerald-500/10 text-emerald-200'
+                            : 'border-slate-800 bg-slate-900 text-slate-400'
+                        }`}
+                      >
+                        <div className="text-xs font-semibold">熔断 2h 轻仓自恢复</div>
+                        <div className="text-[11px] opacity-80 mt-0.5">
+                          {selectedAutoResume ? '已开启 (波动平复70%复工)' : '已关闭 (人工重启)'}
+                        </div>
+                      </button>
+                    </div>
+
                     <div className="text-[11px] text-slate-400 bg-slate-900/50 rounded-lg p-2.5 border border-slate-800/80 leading-relaxed">
-                      🛡️ <b>全自动无人值守保障</b>：挂单严格位于盘口后方（Pure-Maker ALO），随市价推进自动跨档推进中心档位并挂出 +1 格止盈单；急涨急跌（30m &ge; 5.5%）自动刹车冻结逆向加仓。
+                      <b>推荐机构级配置</b>：<code>ETH (65%) + PAXG 黄金 (35% · ±12%动态移仓)</code> + <code>94.5% 精简备付</code> + <code>1.5x</code> 杠杆 + <b>5 档微格距 (ER智控)</b> + <b>渐进降档 & -3.5% 硬止损</b> + <b>追踪锁盈 & WS 秒级补单</b>。
                     </div>
                   </div>
                 </div>
@@ -1125,17 +1594,21 @@ export function MonitorView({
                   >
                     <div className="space-y-1">
                       <p className="text-sm font-semibold text-emerald-300">
-                        ⚠️ 确认切换：停止当前 LP 并全自动启动 Hyperliquid 纯 Maker 动态网格 ({selectedGridCoin})
+                        确认{isGridMode ? '重建' : '切换'}：全自动部署机构级纯 Maker 动态网格 (
+                        {effectiveSecCoin !== 'NONE'
+                          ? `${selectedGridCoin} ${selectedGridAllocPct}% + ${effectiveSecCoin} ${100 - selectedGridAllocPct}%`
+                          : selectedGridCoin}
+                        )
                       </p>
                       <p className="text-xs text-slate-200 leading-relaxed font-mono">
-                        系统将自动执行：暂停当前机器人 → 市价平掉现有的 BTC/ETH 对冲空单 → 撤出 Uniswap V3 LP ({uni?.nft_id ? `#${uni.nft_id}` : '当前主池'}) 并领取全部手续费 → 将 WBTC/WETH 自动换回安全 USDC → 保留 Arbitrum 冷备并将剩余 USDC 划转至 Hyperliquid → 以 Pure-Maker 部署挂单并固化 PM2 24 小时守护！
+                        系统将自动执行：安全平掉旧合约单 → 撤出冗余 LP（如有）→ 将多余闲置 USDC（保留 {selectedGridReserveCfg === 'lean' ? `~$${Math.round(gridPreview.estReserveUsd)} 精简备付金 / ${gridPreview.hlUtilizationPct.toFixed(1)}% 投入 HL` : '32% 安全垫'}）划转至 Hyperliquid → 启动 WS 亚秒级双币挂单引擎与 24 小时守护！
                       </p>
                     </div>
                     <div className="flex items-center gap-2 shrink-0">
                       <button
                         type="button"
                         onClick={() => setPendingDeployGrid(false)}
-                        className="px-3.5 py-2 rounded-lg border border-slate-700 hover:bg-slate-800 text-slate-200 text-xs font-medium whitespace-nowrap"
+                        className="px-3.5 py-2 rounded-lg border border-slate-700 hover:bg-slate-800 text-slate-200 text-xs font-medium whitespace-nowrap shrink-0"
                       >
                         取消
                       </button>
@@ -1143,9 +1616,9 @@ export function MonitorView({
                         type="button"
                         disabled={isTaskRunning}
                         onClick={handleConfirmDeployGrid}
-                        className="px-4 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-semibold whitespace-nowrap disabled:opacity-50"
+                        className="px-4 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-semibold whitespace-nowrap shrink-0 disabled:opacity-50"
                       >
-                        确认切换并部署
+                        {isGridMode ? '确认清仓并重建网格' : '确认切换并部署'}
                       </button>
                     </div>
                   </div>
@@ -1495,8 +1968,8 @@ export function MonitorView({
             className="rounded-lg border border-amber-500/50 bg-amber-950/30 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
           >
             <div className="space-y-1">
-              <p className="text-sm font-semibold text-amber-200">{ACTION_META[pendingConfirm].title}</p>
-              <p className="text-xs text-amber-100/90">{ACTION_META[pendingConfirm].confirmText}</p>
+              <p className="text-sm font-semibold text-amber-200">{actionMetaMap[pendingConfirm].title}</p>
+              <p className="text-xs text-amber-100/90">{actionMetaMap[pendingConfirm].confirmText}</p>
             </div>
             <div className="flex items-center gap-2 shrink-0">
               <button
@@ -1533,7 +2006,7 @@ export function MonitorView({
           <div className="rounded-lg border border-slate-800 bg-slate-950 p-4 space-y-2">
             <div className="flex items-center justify-between gap-3 text-xs">
               <span className="font-semibold text-slate-200">
-                当前任务：{ACTION_META[actionTask.action].title}
+                当前任务：{actionMetaMap[actionTask.action].title}
               </span>
               <span
                 className={`font-mono ${
@@ -1586,19 +2059,23 @@ export function MonitorView({
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b border-slate-800">
           <h2 className="text-base font-semibold text-slate-100">各策略仓位与实时盈亏明细</h2>
           <span className="text-xs text-slate-400 font-mono tabular-nums">
-            {deltaUsd !== null && deltaEth !== null
-              ? `当前对冲偏差：${
-                  activePoolMeta.isDual
-                    ? `${(deltaBtc ?? 0) >= 0 ? '+' : ''}${(deltaBtc ?? 0).toFixed(5)} BTC / ${deltaEth >= 0 ? '+' : ''}${deltaEth.toFixed(4)} ETH`
-                    : activePoolMeta.baseCoin === 'BTC'
-                      ? `${(deltaBtc ?? 0) >= 0 ? '+' : ''}${(deltaBtc ?? 0).toFixed(5)} BTC`
-                      : `${deltaEth >= 0 ? '+' : ''}${deltaEth.toFixed(4)} ETH`
-                } ($${deltaUsd.toFixed(2)}) · 触发阈值 $${botState?.effective_threshold_usd !== undefined ? botState.effective_threshold_usd.toFixed(2) : '--'}${
-                  (botState?.automation?.rebalance_threshold_cfg || cfg?.rebalanceThresholdCfg || 'auto').toLowerCase() === 'auto'
-                    ? ' (按总资金自适应)'
-                    : ''
-                }`
-              : '由 bot.py 每 30 秒自动核对'}
+            {isGridMode
+              ? grid
+                ? `净方向敞口 ${deltaUsd !== null ? `$${Math.abs(deltaUsd).toFixed(2)}` : '--'} · 回撤风控 ${formatDdThrottleTag(grid.dd_throttle_zone, grid.dd_leverage_scale, grid.auto_resume)} · 30m闲置归集HL`
+                : '由 grid_bot.py WS + 10s 双驱核对'
+              : deltaUsd !== null && deltaEth !== null
+                ? `当前对冲偏差：${
+                    activePoolMeta.isDual
+                      ? `${(deltaBtc ?? 0) >= 0 ? '+' : ''}${(deltaBtc ?? 0).toFixed(5)} BTC / ${deltaEth >= 0 ? '+' : ''}${deltaEth.toFixed(4)} ETH`
+                      : activePoolMeta.baseCoin === 'BTC'
+                        ? `${(deltaBtc ?? 0) >= 0 ? '+' : ''}${(deltaBtc ?? 0).toFixed(5)} BTC`
+                        : `${deltaEth >= 0 ? '+' : ''}${deltaEth.toFixed(4)} ETH`
+                  } ($${deltaUsd.toFixed(2)}) · 触发阈值 $${botState?.effective_threshold_usd !== undefined ? botState.effective_threshold_usd.toFixed(2) : '--'}${
+                    (botState?.automation?.rebalance_threshold_cfg || cfg?.rebalanceThresholdCfg || 'auto').toLowerCase() === 'auto'
+                      ? ' (按总资金自适应)'
+                      : ''
+                  }`
+                : '由 bot.py 每 30 秒自动核对'}
           </span>
         </div>
 
@@ -1609,7 +2086,7 @@ export function MonitorView({
                 <th className="py-2.5 pr-4 font-medium">资产 / 策略模块</th>
                 <th className="py-2.5 pr-4 font-medium">实时持仓与区间状态</th>
                 <th className="py-2.5 pr-4 font-medium text-right">当前估值 (USD)</th>
-                <th className="py-2.5 font-medium text-right">浮盈 / 待领手续费</th>
+                <th className="py-2.5 font-medium text-right">{isGridMode ? '浮盈 / 资金配置' : '浮盈 / 待领手续费'}</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-800/80 font-mono tabular-nums text-xs sm:text-sm">
@@ -1662,7 +2139,7 @@ export function MonitorView({
               <tr>
                 <td className="py-3 pr-4 font-sans text-slate-200">
                   {isGridMode
-                    ? `纯 Maker 动态网格 · Hyperliquid ${gridCoin}`
+                    ? `纯 Maker 动态网格 · Hyperliquid ${gridPairLabel}`
                     : activePoolMeta.isDual
                       ? '策略二对冲 · Hyperliquid BTC + ETH 双空单'
                       : activePoolMeta.baseCoin === 'BTC'
@@ -1670,10 +2147,14 @@ export function MonitorView({
                         : '策略二对冲 · Hyperliquid ETH 空单'}
                 </td>
                 <td className="py-3 pr-4 text-slate-300">
-                  {hlShortEth !== null || hlShortBtc !== null
+                  {hlShortEth !== null || hlShortBtc !== null || botState?.hyperliquid
                     ? `${
                         isGridMode
-                          ? `${(hlShortEth ?? 0).toFixed(4)} ${gridCoin}`
+                          ? `${(botState?.hyperliquid?.eth_szi ?? hlShortEth ?? 0).toFixed(4)} ${gridCoin}${
+                              grid?.secondary_grid
+                                ? ` / ${grid.secondary_grid.szi.toFixed(grid.secondary_grid.coin === 'PAXG' ? 3 : 4)} ${grid.secondary_grid.coin}`
+                                : ''
+                            }`
                           : activePoolMeta.isDual
                             ? `${(hlShortBtc ?? 0).toFixed(5)} BTC / ${(hlShortEth ?? 0).toFixed(4)} ETH`
                             : activePoolMeta.baseCoin === 'BTC'
@@ -1735,16 +2216,24 @@ export function MonitorView({
                 )}
 
               <tr>
-                <td className="py-3 pr-4 font-sans text-slate-200">Arbitrum 钱包闲置与 Gas</td>
+                <td className="py-3 pr-4 font-sans text-slate-200">Arbitrum 钱包备付金与 Gas</td>
                 <td className="py-3 pr-4 text-slate-300">
                   {pnl
-                    ? `Gas ${pnl.arb_gas_eth.toFixed(5)} ETH · 闲置 ${pnl.arb_idle_usdc.toFixed(2)} USDC / ${(pnl.arb_idle_usdt ?? 0).toFixed(2)} USDT0${(pnl.arb_idle_weth ?? 0) > 0.0001 ? ` / ${(pnl.arb_idle_weth ?? 0).toFixed(4)} WETH` : ''}${(pnl.arb_idle_wbtc ?? 0) > 0.00001 ? ` / ${(pnl.arb_idle_wbtc ?? 0).toFixed(6)} WBTC` : ''}`
-                    : '等待 bot.py 读取链上余额'}
+                    ? `Gas ${pnl.arb_gas_eth.toFixed(5)} ETH · 备付 ${pnl.arb_idle_usdc.toFixed(2)} USDC / ${(pnl.arb_idle_usdt ?? 0).toFixed(2)} USDT0${(pnl.arb_idle_weth ?? 0) > 0.0001 ? ` / ${(pnl.arb_idle_weth ?? 0).toFixed(4)} WETH` : ''}${(pnl.arb_idle_wbtc ?? 0) > 0.00001 ? ` / ${(pnl.arb_idle_wbtc ?? 0).toFixed(6)} WBTC` : ''}`
+                    : isGridMode
+                      ? '等待 grid_bot.py 读取链上余额'
+                      : '等待 bot.py 读取链上余额'}
                 </td>
                 <td className="py-3 pr-4 text-right text-slate-100">
                   {pnl ? `$${(pnl.arb_idle_total_usd ?? pnl.arb_idle_usdc).toFixed(2)}` : '--'}
                 </td>
-                <td className="py-3 text-right text-slate-400">含未入池零钱</td>
+                <td className="py-3 text-right text-slate-400">
+                  {isGridMode
+                    ? (cfg?.gridConfig?.reserveCfg ?? selectedGridReserveCfg) === 'lean'
+                      ? '精简安全垫 (超$35归集HL)'
+                      : '保守备付安全垫'
+                    : '含未入池零钱'}
+                </td>
               </tr>
             </tbody>
           </table>
@@ -1753,7 +2242,7 @@ export function MonitorView({
         <PnlAttributionChart
           data={status?.analytics?.pnlHistory ?? []}
           isGridMode={isGridMode}
-          gridCoin={gridCoin}
+          gridCoin={gridPairLabel}
           liveLpPnl={
             pnl?.lp_realized_pnl_usd ??
             (netPnlUsd !== null && hlUnrealizedPnl !== null ? netPnlUsd - hlUnrealizedPnl : null)
@@ -1801,12 +2290,12 @@ export function MonitorView({
             {isGridMode ? (
               <>
                 <div>
-                  策略引擎：Hyperliquid 纯 Maker 动态波动网格 ({gridCoin}) · 单边 {cfg?.gridConfig?.levels ?? 4} 档 · 格距{' '}
+                  策略引擎：机构级纯 Maker 动态网格 ({gridPairLabel}) · 单边 {cfg?.gridConfig?.levels ?? 5} 档 · 格距{' '}
                   {grid ? `${grid.buy_step_pct.toFixed(2)}% / ${grid.sell_step_pct.toFixed(2)}%` : (cfg?.gridConfig?.stepPctCfg || 'auto')} ·{' '}
                   硬杠杆上限 {grid?.max_leverage ?? cfg?.gridConfig?.maxLeverage ?? 1.5}x
                 </div>
                 <div>
-                  7层防损：峰值硬止损 -{grid?.max_drawdown_pct ?? cfg?.gridConfig?.maxDrawdownPct ?? 6.0}% · 破网减仓止损 · 急涨急跌防飞刀刹车 · 资金费率偏置过滤 · 纯 ALO 零滑点
+                  机构级降损：{grid?.ws_connected ? 'WS亚秒级补单' : 'REST容灾'} · ER 震荡加密/趋势宽防 · 40%/70% 软降档 · 硬止损 -{grid?.max_drawdown_pct ?? cfg?.gridConfig?.maxDrawdownPct ?? 3.5}% · {(grid?.trailing_profit_lock ?? cfg?.gridConfig?.trailingLock ?? true) ? '追踪锁盈' : '常规止盈'} · ±12% 双币移仓 · 30m 闲置归集
                 </div>
               </>
             ) : (
@@ -1885,36 +2374,40 @@ export function MonitorView({
                 <p className="text-sm text-rose-300 py-4">{liveHl.error}</p>
               ) : !liveHl?.configured ? (
                 <p className="text-sm text-slate-400 py-4">
-                  {liveHl?.reason || '未配置公开地址。运行一次 allocate.py / bot.py 或在上方输入 0x 地址即可读取实时数据。'}
+                  {liveHl?.reason || `未配置公开地址。运行一次 ${isGridMode ? 'grid_bot.py' : 'allocate.py / bot.py'} 或在上方输入 0x 地址即可读取实时数据。`}
                 </p>
               ) : (
-                <dl className="grid grid-cols-2 gap-4 pt-2 text-sm">
+                <dl className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2 text-sm">
                   <div>
                     <dt className="text-xs text-slate-400">当前账户地址</dt>
                     <dd className="font-mono text-xs text-slate-200 truncate mt-1">{liveHl.address}</dd>
                   </div>
                   <div>
-                    <dt className="text-xs text-slate-400">ETH / BTC 标价 · 可提现</dt>
+                    <dt className="text-xs text-slate-400">
+                      {liveHl.secondaryCoin && liveHl.secondaryMarkPx
+                        ? `${gridCoin} / ${liveHl.secondaryCoin} 标价 · 可提现`
+                        : 'ETH / BTC 标价 · 可提现'}
+                    </dt>
                     <dd className="font-mono tabular-nums text-slate-100 mt-1">
-                      ${liveHl.ethMarkPx?.toFixed(1)} / ${(liveHl.btcMarkPx ?? 0).toFixed(0)} · ${liveHl.withdrawable?.toFixed(2)}
+                      {liveHl.secondaryCoin && liveHl.secondaryMarkPx
+                        ? `$${liveHl.ethMarkPx?.toFixed(1)} / $${liveHl.secondaryMarkPx.toFixed(1)} · $${liveHl.withdrawable?.toFixed(2)}`
+                        : `$${liveHl.ethMarkPx?.toFixed(1)} / $${(liveHl.btcMarkPx ?? 0).toFixed(0)} · $${liveHl.withdrawable?.toFixed(2)}`}
                     </dd>
                   </div>
-                  <div>
-                    <dt className="text-xs text-slate-400">ETH 永续仓位 / 浮盈</dt>
-                    <dd className="font-mono tabular-nums text-slate-100 mt-1">
-                      {hlEthLeg
-                        ? `${hlEthLeg.szi.toFixed(4)} ETH @ $${hlEthLeg.entryPx.toFixed(1)} (${hlEthLeg.unrealizedPnl >= 0 ? '+' : ''}$${hlEthLeg.unrealizedPnl.toFixed(2)})`
-                        : '当前无 ETH 持仓'}
-                    </dd>
-                  </div>
-                  <div>
-                    <dt className="text-xs text-slate-400">BTC 永续仓位 / 浮盈</dt>
-                    <dd className="font-mono tabular-nums text-slate-100 mt-1">
-                      {hlBtcLeg
-                        ? `${hlBtcLeg.szi.toFixed(5)} BTC @ $${hlBtcLeg.entryPx.toFixed(0)} (${hlBtcLeg.unrealizedPnl >= 0 ? '+' : ''}$${hlBtcLeg.unrealizedPnl.toFixed(2)})`
-                        : '当前无 BTC 持仓'}
-                    </dd>
-                  </div>
+                  {collectLiveHlAssetRows(liveHl, {
+                    isGridMode,
+                    primaryGridCoin: gridCoin,
+                    secondaryGridCoin: grid?.secondary_coin ?? cfg?.gridConfig?.secondaryCoin,
+                  }).map((row) => (
+                    <div key={row.coin}>
+                      <dt className="text-xs text-slate-400">{row.coin} 永续仓位 / 浮盈</dt>
+                      <dd className="font-mono tabular-nums text-slate-100 mt-1">
+                        {row.leg && Math.abs(row.leg.szi) > 0
+                          ? `${row.leg.szi.toFixed(row.sizeDecimals)} ${row.coin} @ $${row.leg.entryPx.toFixed(row.priceDecimals)} (${row.leg.unrealizedPnl >= 0 ? '+' : ''}$${row.leg.unrealizedPnl.toFixed(2)})`
+                          : `当前无 ${row.coin} 持仓`}
+                      </dd>
+                    </div>
+                  ))}
                 </dl>
               )}
             </div>
@@ -2054,7 +2547,7 @@ export function MonitorView({
               <p className="text-xs text-slate-500 max-w-lg">
                 {logFilter === 'alerts'
                   ? '系统运行正常，无熔断或异常记录。'
-                  : '您可以直接点击上方「一键执行」启动部署与守护，此处将每 30 秒自动同步真实链上、盈亏与调仓日志。'}
+                  : `您可以直接点击上方「${actionMetaMap.deploy.buttonLabel}」启动部署与守护，此处将每 ${isGridMode ? '10' : '30'} 秒自动同步真实资产、盈亏与成交日志。`}
               </p>
             </div>
           )}

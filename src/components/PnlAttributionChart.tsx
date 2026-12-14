@@ -220,7 +220,9 @@ export function PnlAttributionChart({
         <div className="h-60 rounded-lg border border-slate-800 bg-slate-950 flex flex-col items-center justify-center text-center px-4 gap-2">
           <p className="text-sm text-slate-300">暂无盈亏历史曲线数据</p>
           <p className="text-xs text-slate-500 max-w-lg">
-            待 bot.py 巡检写入历史净值与仓位快照后，此处会自动绘制「LP 实现盈亏」「Hyperliquid 空单浮盈」和「总组合净盈亏」三条实时对比曲线。
+            {isGridMode
+              ? `待 grid_bot.py 巡检写入历史净值与成交快照后，此处会自动绘制「网格已实现盈亏 (${gridCoin})」「网格持仓浮盈 (${gridCoin})」和「总组合净盈亏」三条实时对比曲线。`
+              : '待 bot.py 巡检写入历史净值与仓位快照后，此处会自动绘制「LP 实现盈亏」「Hyperliquid 空单浮盈」和「总组合净盈亏」三条实时对比曲线。'}
           </p>
         </div>
       ) : (
@@ -404,10 +406,16 @@ export function PnlAttributionChart({
                     </span>
                   </div>
                 )}
-                {activePt.item.unclaimedFees !== null && (
+                {isGridMode ? (
                   <div className="text-[11px] text-slate-400">
-                    待领手续费 {formatSignedUsd(activePt.item.unclaimedFees)} · 总净值 ${activePt.item.totalPortfolio.toFixed(2)}
+                    总净值 ${activePt.item.totalPortfolio.toFixed(2)}
                   </div>
+                ) : (
+                  activePt.item.unclaimedFees !== null && (
+                    <div className="text-[11px] text-slate-400">
+                      待领手续费 {formatSignedUsd(activePt.item.unclaimedFees)} · 总净值 ${activePt.item.totalPortfolio.toFixed(2)}
+                    </div>
+                  )
                 )}
               </div>
             )}

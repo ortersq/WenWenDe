@@ -154,16 +154,31 @@ elif not current.get("GRID_COIN"):
     updates["GRID_COIN"] = "ETH"
 
 for gk, gv in (
-    ("GRID_LEVELS", "4"),
+    ("GRID_SECONDARY_COIN", "PAXG"),
+    ("GRID_PRIMARY_ALLOC_PCT", "65"),
+    ("GRID_LEVELS", "5"),
     ("GRID_STEP_PCT", "auto"),
     ("GRID_MAX_LEVERAGE", "1.5"),
-    ("GRID_MAX_DRAWDOWN_PCT", "6.0"),
+    ("GRID_MAX_DRAWDOWN_PCT", "3.5"),
     ("GRID_BREAKOUT_CONFIRM_SECONDS", "180"),
-    ("GRID_POLL_SECONDS", "20"),
-    ("GRID_ARB_RESERVE_USD", "auto"),
+    ("GRID_POLL_SECONDS", "10"),
+    ("GRID_ARB_RESERVE_USD", "lean"),
+    ("GRID_INNER_DENSE", "true"),
+    ("GRID_TRAILING_LOCK", "true"),
+    ("GRID_AUTO_RESUME", "true"),
 ):
     if not current.get(gk):
         updates[gk] = gv
+
+# 自动升级旧版网格默认值至机构级低回撤高周转配置
+if current.get("GRID_ARB_RESERVE_USD", "").strip().lower() in ("", "auto"):
+    updates["GRID_ARB_RESERVE_USD"] = "lean"
+if current.get("GRID_MAX_DRAWDOWN_PCT", "").strip() in ("", "6", "6.0"):
+    updates["GRID_MAX_DRAWDOWN_PCT"] = "3.5"
+if current.get("GRID_LEVELS", "").strip() in ("", "4"):
+    updates["GRID_LEVELS"] = "5"
+if current.get("GRID_POLL_SECONDS", "").strip() in ("", "15", "20", "30"):
+    updates["GRID_POLL_SECONDS"] = "10"
 
 if arg_agent:
     updates["HL_AGENT_PRIVATE_KEY"] = arg_agent

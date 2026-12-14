@@ -12,6 +12,8 @@ export const FREQUENT_REBALANCE_MIN_DAILY = 12;
 const LOG_TS_RE = /^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})/;
 const PATROL_LOG_RE =
   /^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),\d+ \[INFO\] \[巡检\] 总资产=\$([\d.]+) \(净盈亏 ([+-]?[\d.]+) \/ ([+-]?[\d.]+)%\).*\| HL空单=([-\d.]+) ETH \(净值=\$([\d.]+),/;
+const GRID_PATROL_LOG_RE =
+  /^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),\d+ \[INFO\] \[网格巡检[^\]]*\] 总资产=\$([\d.]+) \(净盈亏 ([+-]?[\d.]+) \/ ([+-]?[\d.]+)%\)/;
 
 function round2(n: number): number {
   return Math.round(n * 100) / 100;
@@ -73,8 +75,9 @@ export function parseDailyRebalancesFromLogs(
       latestLogYmd = ymd;
     }
 
-    const isLiveOrder = line.includes('发送真实订单:');
-    const isDryRunOrder = includeDryRun && line.includes('[DRY_RUN] 将执行:');
+    const isLiveOrder = line.includes('发送真实订单:') || line.includes('[网格成交');
+    const isDryRunOrder =
+      includeDryRun && (line.includes('[DRY_RUN] 将执行:') || line.includes('[DRY_RUN · '));
     if (isLiveOrder || isDryRunOrder) {
       rebalanceByDate.set(ymd, (rebalanceByDate.get(ymd) ?? 0) + 1);
       continue;
@@ -176,7 +179,7 @@ interface ParsedPatrolSample {
   ts: number;
   totalPortfolio: number;
   netPnl: number;
-  hlAccountVal: number;
+  hlAccountVal: number | null;
 }
 
 function extractLatestEpochPatrolSamples(rawLogLines: readonly string[]): ParsedPatrolSample[] {
@@ -193,13 +196,20 @@ function extractLatestEpochPatrolSamples(rawLogLines: readonly string[]): Parsed
       continue;
     }
 
-    const m = PATROL_LOG_RE.exec(line);
+    const lpMatch = PATROL_LOG_RE.exec(line);
+    const gridMatch = lpMatch ? null : GRID_PATROL_LOG_RE.exec(line);
+    const m = lpMatch || gridMatch;
     if (!m) continue;
     const ts = parseLogTimestampMs(m[1]);
     const total = Number(m[2]);
     const netPnl = Number(m[3]);
-    const hlAccountVal = Number(m[6]);
-    if (!ts || !Number.isFinite(total) || !Number.isFinite(netPnl) || !Number.isFinite(hlAccountVal)) {
+    const hlAccountVal = lpMatch ? Number(lpMatch[6]) : null;
+    if (
+      !ts ||
+      !Number.isFinite(total) ||
+      !Number.isFinite(netPnl) ||
+      (hlAccountVal !== null && !Number.isFinite(hlAccountVal))
+    ) {
       continue;
     }
 
@@ -296,7 +306,8 @@ export function buildPnlAttributionSeries(input: {
       if (s.ts - lastSampleTs < 150_000 && s !== lastPatrol) continue;
       lastSampleTs = s.ts;
 
-      const estHlUnr = hlCashBase !== null ? round2(s.hlAccountVal - hlCashBase) : 0;
+      const estHlUnr =
+        hlCashBase !== null && s.hlAccountVal !== null ? round2(s.hlAccountVal - hlCashBase) : 0;
       const estLpPnl = round2(s.netPnl - estHlUnr);
       backfill.push({
         ts: s.ts,

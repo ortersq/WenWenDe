@@ -21,12 +21,16 @@ const ARB_USDT_ADDR = '0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9';
 const LOG_TS_RE = /^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})/;
 const PATROL_LOG_RE =
   /^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),\d+ \[INFO\] \[巡检\] 总资产=\$([\d.]+) \(净盈亏 ([+-]?[\d.]+) \/ ([+-]?[\d.]+)%\).*?\| HL空单=([-\d.]+) ETH \(净值=\$([\d.]+),/;
+const GRID_PATROL_LOG_RE =
+  /^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),\d+ \[INFO\] \[网格巡检[^\]]*\] 总资产=\$([\d.]+) \(净盈亏 ([+-]?[\d.]+) \/ ([+-]?[\d.]+)%\)/;
 const SWAP_DONE_RE = /Swap 完成:\s*收到\s*(\d+)\s*最小单位代币\s*\((0x[a-fA-F0-9]{40})\)/;
 const MINT_NFT_RE = /成功铸造 Uniswap V3 LP NFT!\s*Token ID\s*=\s*(\d+)/;
 const HL_ORDER_RE =
   /发送真实订单(?:\s*\[([^\]]+)\])?:\s*(买入平空|卖出加空)[^$]*?\(\~\$([\d.]+)\)(?:[^$]*?限价=\$([\d.]+))?/;
 const MAKER_FILL_RE =
   /Maker ALO 成交:\s*(买入平空|卖出加空)[^$]*?\(\~\$([\d.]+)\)[^$]*?成交价=\$([\d.]+)(?:.*?省费\s*\+\$([\d.]+))?/;
+const GRID_FILL_RE =
+  /\[网格成交\s*·\s*([A-Z0-9]+)\]\s*(BUY|SELL)\s+([\d.]+)\s*@\s*\$([\d.]+)/;
 const COMPOUND_RE = /\[自动利滚利复投\]\s*正在领取 LP #(\d+)\s*手续费\s*\(\~\$([\d.]+)\)/;
 const RECENTER_SETTLE_RE =
   /\[重开结算\]\s*NFT #(\d+)->#(\d+)\s*\|\s*领取手续费=\$([\d.]+)\s*\|\s*换币规模=\$([\d.]+)\s*\|\s*滑点与池费磨损=\$([\d.]+)\s*\|\s*Gas磨损=\$([\d.]+)\s*\(([\d.]+) ETH\)\s*\|\s*合计磨损=\$([\d.]+)/;
@@ -275,7 +279,7 @@ export function analyzeBackendLogs(input: {
       }
     }
 
-    const patrolMatch = PATROL_LOG_RE.exec(line);
+    const patrolMatch = PATROL_LOG_RE.exec(line) || GRID_PATROL_LOG_RE.exec(line);
     if (patrolMatch) {
       const total = Number(patrolMatch[2]);
       const netPnl = Number(patrolMatch[3]);
@@ -388,6 +392,24 @@ export function analyzeBackendLogs(input: {
           estCostUsd: notional * (isMaker ? 0.00015 : 0.00045),
           isMaker,
           savedVsTakerUsd: isMaker ? notional * 0.0003 : 0,
+        });
+      }
+      continue;
+    }
+
+    const gridFillMatch = GRID_FILL_RE.exec(line);
+    if (gridFillMatch) {
+      const sz = Number(gridFillMatch[3]);
+      const px = Number(gridFillMatch[4]);
+      const notional = sz * px;
+      if (Number.isFinite(notional) && notional > 0) {
+        hlOrders.push({
+          ts: tsInfo.ts,
+          ymd: tsInfo.ymd,
+          notionalUsd: notional,
+          estCostUsd: notional * 0.00015,
+          isMaker: true,
+          savedVsTakerUsd: notional * 0.0003,
         });
       }
     }

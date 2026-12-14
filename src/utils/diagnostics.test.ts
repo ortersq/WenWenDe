@@ -125,3 +125,33 @@ test('buildDiagnosticBundleText stays strictly under maxTotalBytes and includes 
   assert.ok(bundle.includes('### [4/4] 最新原始 bot.log 流水'));
   assert.ok(bundle.includes('row=1200'));
 });
+
+test('sanitizeEnvForDiagnostics preserves grid strategy keys and summarizes hl_grid logs', () => {
+  const sanitized = sanitizeEnvForDiagnostics({
+    STRATEGY_MODE: 'hl_grid',
+    GRID_COIN: 'ETH',
+    GRID_SECONDARY_COIN: 'PAXG',
+    GRID_PRIMARY_ALLOC_PCT: '65',
+    GRID_LEVELS: '5',
+    GRID_MAX_DRAWDOWN_PCT: '3.5',
+    GRID_ARB_RESERVE_USD: 'lean',
+    GRID_INNER_DENSE: 'true',
+    GRID_TRAILING_LOCK: 'true',
+    GRID_AUTO_RESUME: 'true',
+  });
+  assert.equal(sanitized.STRATEGY_MODE, 'hl_grid');
+  assert.equal(sanitized.GRID_SECONDARY_COIN, 'PAXG');
+  assert.equal(sanitized.GRID_ARB_RESERVE_USD, 'lean');
+  assert.equal(sanitized.GRID_MAX_DRAWDOWN_PCT, '3.5');
+
+  const summary = summarizeBotLogLines([
+    '2026-12-13 10:00:00,000 [INFO] [网格巡检 · ETH+PAXG] 总资产=$1550.98 (净盈亏 +2.14 / +0.14%) | ETH=$1485.00',
+    '2026-12-13 10:01:00,000 [INFO] 🔔 [网格成交 · ETH] SELL 0.1200 @ $1492.50 | 已实现=+1.2500 | 持仓=+0.0000',
+    '2026-12-13 10:05:00,000 [INFO] [网格巡检 · ETH+PAXG] 总资产=$1552.23 (净盈亏 +3.39 / +0.22%) | ETH=$1491.00',
+  ]);
+  assert.equal(summary.portfolioTrajectory.sampleCount, 2);
+  assert.ok(summary.portfolioTrajectory.min?.includes('$1550.98'));
+  assert.ok(summary.portfolioTrajectory.max?.includes('$1552.23'));
+  assert.equal(summary.keyEvents.length, 1);
+  assert.ok(summary.keyEvents[0].includes('[网格成交'));
+});
