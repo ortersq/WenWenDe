@@ -361,7 +361,7 @@ class AutonomousMakerGridBot:
             if not r.ok:
                 return fallback
             lv = r.json().get("levels")
-            l2 = analyze_l2_microstructure(lv)
+            l2 = analyze_l2_microstructure(lv, coin=coin)
             if l2["best_bid"] > 0 and l2["best_ask"] > l2["best_bid"]:
                 return l2
         except Exception:
@@ -937,9 +937,11 @@ class AutonomousMakerGridBot:
                         annual_funding_pct=c_st["annual_funding_pct"],
                         inner_dense=self.inner_dense,
                     )
-                elif risk["shock_hold"] or now_ts < tr["open_freeze_until_ts"] or l2_snap["halt_buy_open"] or l2_snap["halt_sell_open"]:
+                elif risk["shock_hold"] or now_ts < tr["open_freeze_until_ts"]:
                     coin_guard = "SHOCK_BRAKE"
                     overall_guard = "SHOCK_BRAKE"
+                elif l2_snap["halt_buy_open"] or l2_snap["halt_sell_open"]:
+                    coin_guard = "MICRO_GUARD"
                     if l2_snap["reason"]:
                         logger.info(f"🛡️ [{sym} 盘口微结构护栏] {l2_snap['reason']}")
 

@@ -48,14 +48,15 @@ def compute_hl_tick(ref_px: float, sz_decimals: int = 4) -> float:
 def analyze_l2_microstructure(
     levels: Any,
     *,
-    max_spread_pct: float = 0.0015,
-    imbalance_ratio: float = 3.2,
-    depth_levels: int = 5,
+    coin: str = "ETH",
+    max_spread_pct: float = 0.0018,
+    imbalance_ratio: Optional[float] = None,
+    depth_levels: int = 10,
 ) -> Dict[str, Any]:
     """
     分析 Hyperliquid L2 盘口前 N 档微结构：
-      - 买卖价差异常扩大 (>= 0.15%)：流动性枯竭预警，双向暂停新开仓（仅保留止盈平仓）
-      - 盘口单边极度失衡 (买/卖深 >= 3.2x)：暂停逆势接刀方向的新开仓，避免消息面砸盘/逼空瞬间吃满
+      - 买卖价差异常扩大 (>= 0.18%, 黄金 >= 0.35%)：流动性枯竭预警，双向暂停新开仓（仅保留止盈平仓）
+      - 盘口单边极度失衡 (主流币 >= 5.5x, 黄金等薄流动性 >= 12.0x)：暂停逆势接刀方向的新开仓，避免假摔/常规波动频繁撤单
     """
     default_out = {
         "best_bid": 0.0,
@@ -98,21 +99,30 @@ def analyze_l2_microstructure(
         except (TypeError, ValueError):
             continue
 
+    sym = (coin or "ETH").strip().upper()
+    eff_spread = 0.0035 if sym == "PAXG" else float(max_spread_pct)
+    if imbalance_ratio is not None and imbalance_ratio > 0:
+        eff_ratio = float(imbalance_ratio)
+    elif sym == "PAXG":
+        eff_ratio = 12.0  # PAXG 黄金代币在 Hyperliquid 上盘口较薄，常规 5x~8x 属于正常微结构，12x 以上才视作真实失衡
+    else:
+        eff_ratio = 5.5   # ETH / BTC 提升至 5.5x，过滤 3x~4x 常规微波动，避免机器人反复撤挂单错失成交
+
     halt_buy = False
     halt_sell = False
     reasons: List[str] = []
 
-    if spread_pct >= max_spread_pct:
+    if spread_pct >= eff_spread:
         halt_buy = True
         halt_sell = True
-        reasons.append(f"盘口点差异常扩大 ({spread_pct*100:.2f}% >= {max_spread_pct*100:.2f}%)")
+        reasons.append(f"盘口点差异常扩大 ({spread_pct*100:.2f}% >= {eff_spread*100:.2f}%)")
 
-    if bid_depth_usd > 0 and ask_depth_usd >= bid_depth_usd * imbalance_ratio:
+    if bid_depth_usd > 0 and ask_depth_usd >= bid_depth_usd * eff_ratio:
         halt_buy = True
-        reasons.append(f"L2 卖压失衡 ({ask_depth_usd/bid_depth_usd:.1f}x) 暂停新开多接刀")
-    elif ask_depth_usd > 0 and bid_depth_usd >= ask_depth_usd * imbalance_ratio:
+        reasons.append(f"L2 卖压极端失衡 ({ask_depth_usd/bid_depth_usd:.1f}x) 暂停新开多接刀")
+    elif ask_depth_usd > 0 and bid_depth_usd >= ask_depth_usd * eff_ratio:
         halt_sell = True
-        reasons.append(f"L2 买盘失衡 ({bid_depth_usd/ask_depth_usd:.1f}x) 暂停逆势开空")
+        reasons.append(f"L2 买盘极端失衡 ({bid_depth_usd/ask_depth_usd:.1f}x) 暂停逆势开空")
 
     return {
         "best_bid": best_bid,
@@ -256,16 +266,16 @@ def analyze_grid_regime(candles: List[Dict[str, Any]]) -> Dict[str, Any]:
 
 
 def _rung_cumulative_pct(m: int, step_pct: float, inner_dense: bool = False) -> float:
-    """计算第 m 档累计偏离百分比（支持内密外疏结构：1档 0.60x 下探至 0.35% 吃高频，外档逐级拉宽防瀑布）"""
+    """计算第 m 档累计偏离百分比（支持内密外疏结构：1档 0.50x 下探至 0.28%~0.30% 吃微波动，外档逐级拉宽防瀑布）"""
     if m <= 0:
         return 0.0
     if not inner_dense:
         return sum(step_pct * (1.0 + 0.08 * min(j, 6)) for j in range(m))
-    dense_mults = (0.60, 0.94, 1.15, 1.35, 1.55, 1.75)
+    dense_mults = (0.50, 0.88, 1.15, 1.45, 1.75, 2.05)
     total = 0.0
     for j in range(m):
         mult = dense_mults[min(j, len(dense_mults) - 1)]
-        rung_step = max(0.0035, step_pct * mult) if j == 0 else max(0.0048, step_pct * mult)
+        rung_step = max(0.0028, step_pct * mult) if j == 0 else max(0.0045, step_pct * mult)
         total += rung_step
     return total
 
