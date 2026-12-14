@@ -1240,38 +1240,45 @@ export function MonitorView({
                 </div>
               </div>
 
-              {/* 顶部两模式切换 Tab */}
-              <div className="inline-flex rounded-lg border border-slate-800 bg-slate-900/90 p-1 self-start lg:self-auto">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setActiveStrategyMode('lp_hedge');
-                    setProfileNotice(null);
-                  }}
-                  className={`px-3 py-1.5 rounded-md text-xs transition-colors whitespace-nowrap shrink-0 ${
-                    activeStrategyMode === 'lp_hedge'
-                      ? 'bg-emerald-500 text-slate-950 font-semibold shadow-sm'
-                      : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  对冲做市现金牛 (Uniswap V3 + HL)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setActiveStrategyMode('hl_grid');
-                    setProfileNotice(null);
-                  }}
-                  className={`px-3 py-1.5 rounded-md text-xs transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
-                    activeStrategyMode === 'hl_grid'
-                      ? 'bg-emerald-500 text-slate-950 font-semibold shadow-sm'
-                      : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  <Zap className="h-3 w-3 shrink-0" />
-                  机构级纯 Maker 动态网格
-                </button>
-              </div>
+              {/* 模式状态展示：实盘 hl_grid 网格模式下直通双资产网格控制中心，隐去无关 LP 选项 */}
+              {isGridMode ? (
+                <div className="inline-flex items-center gap-2 rounded-lg border border-emerald-500/40 bg-emerald-950/40 px-3.5 py-1.5 text-xs text-emerald-300 font-semibold self-start lg:self-auto shadow-sm">
+                  <Zap className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
+                  当前实盘模式 · 机构级纯 Maker 动态网格 (双资产低回撤)
+                </div>
+              ) : (
+                <div className="inline-flex rounded-lg border border-slate-800 bg-slate-900/90 p-1 self-start lg:self-auto">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveStrategyMode('lp_hedge');
+                      setProfileNotice(null);
+                    }}
+                    className={`px-3 py-1.5 rounded-md text-xs transition-colors whitespace-nowrap shrink-0 ${
+                      activeStrategyMode === 'lp_hedge'
+                        ? 'bg-emerald-500 text-slate-950 font-semibold shadow-sm'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    对冲做市现金牛 (Uniswap V3 + HL)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveStrategyMode('hl_grid');
+                      setProfileNotice(null);
+                    }}
+                    className={`px-3 py-1.5 rounded-md text-xs transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
+                      activeStrategyMode === 'hl_grid'
+                        ? 'bg-emerald-500 text-slate-950 font-semibold shadow-sm'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    <Zap className="h-3 w-3 shrink-0" />
+                    机构级纯 Maker 动态网格
+                  </button>
+                </div>
+              )}
             </div>
 
             {activeStrategyMode === 'hl_grid' ? (
@@ -2090,7 +2097,7 @@ export function MonitorView({
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-800/80 font-mono tabular-nums text-xs sm:text-sm">
-              {(Boolean(stablePool?.nft_id) || (cfg?.allocPcts.stable ?? 0) > 0) && (
+              {!isGridMode && (Boolean(stablePool?.nft_id) || (cfg?.allocPcts.stable ?? 0) > 0) && (
                 <tr>
                   <td className="py-3 pr-4 font-sans text-slate-200">
                     策略一 · USDC/USDT 稳健池 {stablePool?.nft_id ? `(#${stablePool.nft_id})` : ''}

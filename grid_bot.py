@@ -606,6 +606,11 @@ class AutonomousMakerGridBot:
         if not self.auto_resume or self.halted_since_ts is None:
             return False
 
+        # 保护本金最后防线：若因组合峰值硬止损 (DRAWDOWN_STOP) 或强平高危 (EMERGENCY_FLATTEN) 停机，
+        # 说明策略已执行严格止损护盘，绝不可自动静默重开并继续承受亏损！必须由用户亲自人工确认并在看板重启。
+        if "DRAWDOWN_STOP" in str(self.halted_reason) or "EMERGENCY_FLATTEN" in str(self.halted_reason):
+            return False
+
         now_ts = time.time()
         try:
             hl = self._fetch_hl_portfolio_state([self.coin])
